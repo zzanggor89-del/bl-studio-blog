@@ -3615,6 +3615,19 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("상태 vs", prompt["prompt"])
         self.assertNotIn("비교하는 두 개", prompt["prompt"])
 
+    def test_zeroid_cover_does_not_invent_medicine_pills_from_cosmetic_terms(self) -> None:
+        result = app.build_representative_image_prompt(
+            "제로이드MD",
+            "제로이드MD 크림과 로션, 어떤 피부에 맞는 선택일까?",
+            [],
+        )
+
+        self.assertEqual(result["intendedText"][0], "제로이드MD 크림 vs 로션")
+        self.assertEqual(result["scenePurpose"], "personal_care_context_cover")
+        self.assertNotIn("중성 의약품 제형", result["prompt"])
+        self.assertIn("알약·캡슐·정제·약병·약 포장·의약품 표식", result["prompt"])
+        self.assertNotIn("referenceImageUrls", result["prompt"])
+
     def test_official_drug_cover_preserves_verified_product_geometry(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",

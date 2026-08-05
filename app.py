@@ -11833,12 +11833,22 @@ def build_representative_image_prompt(
     comparison = extract_explicit_comparison_subjects(clean_title)
     medicine_terms = (
         "피나스테리드", "두타스테리드", "미녹시딜", "탈모약", "치료제",
-        "의약품", "복용", "부작용", "효능", "연고", "크림", "겔", "캡슐",
+        "의약품", "처방약", "복용", "경구제", "알약", "정제", "캡슐",
+        "연질캡슐", "주사제",
     )
-    is_medicine_topic = any(term in cover_corpus for term in medicine_terms)
     is_official_drug = any(
         isinstance(item, dict) and str(item.get("collectionProvider") or "").startswith("MFDS ")
         for item in (sources or [])
+    )
+    # Words such as 크림, 로션, 효과, 효능, and 부작용 are also common in
+    # cosmetics and skin-care articles.  They must not promote an editorial
+    # cover into a medicine scene on their own.  An MFDS record remains the
+    # authoritative medicine signal; otherwise only unambiguous medicine
+    # terms may select the medicine branch.
+    is_medicine_topic = is_official_drug or any(term in cover_corpus for term in medicine_terms)
+    is_personal_care_topic = any(
+        term in cover_corpus
+        for term in ("제로이드", "로션", "보습", "피부", "스킨케어", "화장품", "크림", "민감성", "건조")
     )
     visual_identity = official_drug_visual_identity(sources, clean_keyword)
     candidate_reference_urls = list(visual_identity["referenceImageUrls"])
@@ -11861,10 +11871,10 @@ def build_representative_image_prompt(
         if has_reference_candidate
         else "dosage_form_only"
     )
-    if comparison and is_medicine_topic:
+    if comparison and (is_medicine_topic or is_personal_care_topic):
         left_subject, right_subject = comparison
         cover_title = f"{left_subject} vs {right_subject}"
-        sublabel = "차이 · 효과 · 선택 기준"
+        sublabel = "차이 · 효과 · 선택 기준" if is_medicine_topic else "차이 · 사용감 · 선택 기준"
     else:
         cover_title = clean_keyword
         sublabel = "효능 · 사용법 · 주의사항" if is_official_drug else "핵심 내용과 확인할 점"
@@ -11946,6 +11956,14 @@ def build_representative_image_prompt(
                 "확인되지 않은 펌프병·스킨케어 병·튜브를 실제 제품인 것처럼 크게 그리지 않는다. "
                 "효과 전후, 치료 결과, 환부 확대, 상처나 혈액은 표현하지 않는다."
             )
+    elif is_personal_care_topic and comparison:
+        product_clause = (
+            f"오른쪽에는 ‘{comparison[0]}’와 ‘{comparison[1]}’의 사용감 차이를 상징하는 "
+            "비브랜드 제형 텍스처 스와치와 차분한 피부 관리 맥락만 배치한다. "
+            "실제 제품 포장·튜브·펌프병·브랜드·라벨을 추측해 재현하지 않으며, "
+            "알약·캡슐·정제·약병·약 포장·의약품 표식은 절대 넣지 않는다. "
+            "피부에 바르는 과장된 광고 장면이나 치료 전후 비교는 사용하지 않는다."
+        )
     elif is_medicine_topic and comparison:
         product_clause = (
             f"오른쪽에는 ‘{comparison[0]}’와 ‘{comparison[1]}’의 차이를 상징하는 두 개의 "
@@ -11959,6 +11977,12 @@ def build_representative_image_prompt(
             "오른쪽에는 주제와 관련된 한국 성인의 현실적인 생활 장면과 중성적인 의약품 제형을 함께 배치한다. "
             "실제 브랜드 포장처럼 보이는 가짜 상표·제조사·함량·바코드는 만들지 않고, "
             "치료 전후 비교나 과장된 효과를 표현하지 않는다."
+        )
+    elif is_personal_care_topic:
+        product_clause = (
+            "오른쪽에는 제품 포장이나 약을 재현하지 않고, 비브랜드 제형 텍스처 스와치와 "
+            "차분한 피부 관리 맥락만 보여준다. 알약·캡슐·정제·약병·약 포장·의약품 표식, "
+            "가짜 브랜드·라벨·로고는 절대 넣지 않는다."
         )
     else:
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
@@ -12028,7 +12052,15 @@ def build_representative_image_prompt(
         "dosageLabel": visual_identity["dosageLabel"] if is_official_drug else "",
         "routeKind": visual_identity["routeKind"] if is_official_drug else "",
         "containerType": visual_identity["containerType"] if is_official_drug else "",
-        "scenePurpose": "official_product_cover" if has_reference_candidate else "dosage_form_guide_cover",
+        "scenePurpose": (
+            "official_product_cover"
+            if is_official_drug and has_reference_candidate
+            else "dosage_form_guide_cover"
+            if is_official_drug
+            else "personal_care_context_cover"
+            if is_personal_care_topic
+            else "editorial_cover"
+        ),
         "thumbnailSafeArea": {
             "canvasAspectRatio": "1:1",
             "safeWidthPct": 88,
