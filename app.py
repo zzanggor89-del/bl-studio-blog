@@ -15595,6 +15595,35 @@ def _merge_platform_audit_gate(draft: dict[str, Any], bundle: dict[str, Any], re
     return result
 
 
+def activate_ready_manifest_from_lineage(
+    article_id: str,
+    manifest: dict[str, Any],
+    *,
+    platforms: tuple[str, ...] = ("naver", "tistory"),
+) -> dict[str, Any]:
+    """Activate a READY revision against the actual active pointer.
+
+    Manifest lineage may include an immutable planning revision that was never
+    active. It must not be confused with the active-pointer predecessor used by
+    CAS. A real active revision still has to match the manifest lineage, so a
+    concurrent repair cannot be overwritten silently.
+    """
+    target_hash = str(manifest.get("manifestRevisionId") or "")
+    lineage_parent = str(manifest.get("previousManifestRevisionId") or "")
+    active = JOB_STORE.active_image_revision(article_id)
+    active_hash = str(active.get("manifestRevisionId") or "")
+    pointer_version = int(active.get("pointerVersion") or 0)
+    if active_hash and active_hash != target_hash and lineage_parent != active_hash:
+        raise RuntimeError("concurrent image manifest activation")
+    return JOB_STORE.activate_image_revision(
+        article_id,
+        target_hash,
+        expected_pointer_version=pointer_version,
+        expected_previous_manifest_hash=active_hash,
+        platforms=platforms,
+    )
+
+
 def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     prepared = dict(draft)
     prepared["content"] = reflow_markdown_paragraphs(
@@ -15633,10 +15662,8 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
     saved["imageManifestReadiness"] = readiness
     if readiness.get("ready"):
-        active_manifest = JOB_STORE.activate_image_revision(
-            str(saved["id"]),
-            str(manifest.get("manifestRevisionId") or ""),
-            expected_previous_manifest_hash=str(manifest.get("previousManifestRevisionId") or ""),
+        active_manifest = activate_ready_manifest_from_lineage(
+            str(saved["id"]), manifest,
             platforms=("naver", "tistory"),
         )
         saved["imageManifest"] = active_manifest

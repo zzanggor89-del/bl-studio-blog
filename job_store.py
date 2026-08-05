@@ -1216,12 +1216,15 @@ class JobStore:
                     (article_id,),
                 ).fetchone()
                 current_version = int(pointer["pointer_version"]) if pointer else 0
-                if expected_pointer_version is not None and int(expected_pointer_version) != current_version:
-                    raise RuntimeError("concurrent image manifest activation")
                 previous_hash = str(pointer["manifest_revision_hash"] or "") if pointer else ""
+                # A retried request that already activated this exact immutable
+                # revision is successful, even if its remembered pointer version
+                # is now stale because of that first activation.
                 if previous_hash == manifest_revision_hash:
                     connection.commit()
                     return self.active_image_revision(article_id)
+                if expected_pointer_version is not None and int(expected_pointer_version) != current_version:
+                    raise RuntimeError("concurrent image manifest activation")
                 if expected_previous_manifest_hash is not None and str(expected_previous_manifest_hash) != previous_hash:
                     raise RuntimeError("concurrent image manifest activation")
                 if previous_hash and previous_hash != manifest_revision_hash:

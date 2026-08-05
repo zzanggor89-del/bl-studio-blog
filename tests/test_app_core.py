@@ -5580,6 +5580,56 @@ class ImageRevisionStoreTests(unittest.TestCase):
             with store._session() as connection:
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM outbox_events").fetchone()[0], 2)
 
+    def test_activation_retry_of_same_revision_is_idempotent_with_stale_cas(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            first = store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            retried = store.activate_image_revision(
+                "article", "manifest-a",
+                expected_pointer_version=0,
+                expected_previous_manifest_hash="",
+            )
+            self.assertEqual(first["manifestRevisionId"], retried["manifestRevisionId"])
+            self.assertEqual(retried["pointerVersion"], 1)
+
+    def test_inactive_planning_parent_is_not_used_as_active_pointer_cas(self) -> None:
+        manifest = {
+            "manifestRevisionId": "ready-manifest",
+            "previousManifestRevisionId": "inactive-planning-manifest",
+        }
+        with (
+            patch.object(app.JOB_STORE, "active_image_revision", return_value={}),
+            patch.object(
+                app.JOB_STORE, "activate_image_revision",
+                return_value={"manifestRevisionId": "ready-manifest", "pointerVersion": 1},
+            ) as activate,
+        ):
+            result = app.activate_ready_manifest_from_lineage("article", manifest)
+        self.assertEqual(result["manifestRevisionId"], "ready-manifest")
+        activate.assert_called_once_with(
+            "article", "ready-manifest",
+            expected_pointer_version=0,
+            expected_previous_manifest_hash="",
+            platforms=("naver", "tistory"),
+        )
+
+    def test_lineage_helper_rejects_a_real_concurrent_active_revision(self) -> None:
+        manifest = {
+            "manifestRevisionId": "ready-manifest",
+            "previousManifestRevisionId": "expected-active",
+        }
+        with (
+            patch.object(
+                app.JOB_STORE, "active_image_revision",
+                return_value={"manifestRevisionId": "other-active", "pointerVersion": 4},
+            ),
+            patch.object(app.JOB_STORE, "activate_image_revision") as activate,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "concurrent image manifest activation"):
+                app.activate_ready_manifest_from_lineage("article", manifest)
+        activate.assert_not_called()
+
     def test_concurrent_repairs_only_one_can_replace_expected_empty_pointer(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             db_path = Path(temporary) / "store.db"
