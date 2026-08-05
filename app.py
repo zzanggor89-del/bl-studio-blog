@@ -16145,6 +16145,20 @@ def sync_platform_variant_images(parent: dict[str, Any], variant: dict[str, Any]
             })
             existing[asset_id] = placement
         synced["imagePlacementsV2"] = list(existing.values())
+        for field in ("generatedImages", "imagePrompts"):
+            remapped_rows: list[dict[str, Any]] = []
+            for item in synced.get(field) or []:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                asset_id = str(row.get("assetId") or row.get("id") or "").strip()
+                placement = existing.get(asset_id)
+                if placement and not row.get("isRepresentative"):
+                    row["sectionId"] = str(placement.get("targetSectionId") or row.get("sectionId") or "")
+                    row["sourceSectionId"] = str(placement.get("sourceSectionId") or row.get("sourceSectionId") or "")
+                    row["platformRewriteRemapped"] = bool(placement.get("platformRewriteRemapped"))
+                remapped_rows.append(row)
+            synced[field] = remapped_rows
     return synced
 
 

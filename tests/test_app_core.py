@@ -5969,6 +5969,8 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         placements = {item["assetId"]: item for item in synced["imagePlacementsV2"]}
         self.assertEqual([placements[asset_id]["targetSectionId"] for asset_id in asset_ids], [target_ids[0], target_ids[2], target_ids[4]])
         self.assertTrue(all(placements[asset_id]["platformRewriteRemapped"] for asset_id in asset_ids))
+        images = {item["assetId"]: item for item in synced["generatedImages"]}
+        self.assertEqual([images[asset_id]["sectionId"] for asset_id in asset_ids], [target_ids[0], target_ids[2], target_ids[4]])
 
     def _draft(self) -> dict:
         sources = [{
