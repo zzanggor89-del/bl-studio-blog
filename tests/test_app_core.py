@@ -5464,6 +5464,11 @@ class ImageManifestRevisionTests(unittest.TestCase):
         source = (app.ROOT / "app.py").read_text(encoding="utf-8")
         self.assertIn('not post.get("document") or not post.get("imageManifest")', source)
 
+    def test_sqlite_article_metadata_persists_manifest_revision(self) -> None:
+        source = (app.ROOT / "job_store.py").read_text(encoding="utf-8")
+        self.assertIn('"imageManifest": draft.get("imageManifest") or {}', source)
+        self.assertIn('"productIdentitySet": draft.get("productIdentitySet") or {}', source)
+
 
 class CanonicalPlatformRendererTests(unittest.TestCase):
     def _draft(self) -> dict:

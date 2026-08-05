@@ -711,7 +711,14 @@ class JobStore:
                     article_id, str(draft.get("keyword") or ""), article_title,
                     "high" if any(claim.get("riskLevel") == "high" for claim in claims) else "normal",
                     content_state, revision,
-                    _json({"freshnessAudit": bundle.get("freshnessAudit"), "seoAudit": bundle.get("seoAudit"), "qualityGate": gate}),
+                    _json({
+                        "freshnessAudit": bundle.get("freshnessAudit"),
+                        "seoAudit": bundle.get("seoAudit"),
+                        "qualityGate": gate,
+                        "productIdentitySet": draft.get("productIdentitySet") or {},
+                        "imageManifest": draft.get("imageManifest") or {},
+                        "representativeAssetId": str(draft.get("representativeAssetId") or ""),
+                    }),
                     str(draft.get("createdAt") or now), now,
                 ),
             )
