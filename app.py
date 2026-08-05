@@ -18049,6 +18049,12 @@ def request_tistory_platform_rewrite(
     section order, headings, and opening structure may change. A failed or
     overly similar rewrite is never replaced with the Naver body.
     """
+    profile = config_data().get("ai") if isinstance(config_data().get("ai"), dict) else {}
+    parent_title = str(canonical_document.get("title") or draft.get("title") or "").strip()
+    parent_content = str(draft.get("annotatedContent") or draft.get("content") or "").strip()
+    claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", parent_content))
+    if is_ymyl_topic(str(draft.get("keyword") or ""), str(draft.get("intent") or ""), parent_content) and not claim_ids:
+        raise ValueError("tistory_independent_rewrite_claim_contract_unavailable")
     api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
     if not api_key:
         raise ValueError("tistory_independent_rewrite_provider_unavailable")
@@ -18057,12 +18063,6 @@ def request_tistory_platform_rewrite(
         or os.environ.get("BLOGFLOW_DEEPSEEK_BASE_URL")
         or "https://api.deepseek.com"
     ).rstrip("/")
-    profile = config_data().get("ai") if isinstance(config_data().get("ai"), dict) else {}
-    parent_title = str(canonical_document.get("title") or draft.get("title") or "").strip()
-    parent_content = str(draft.get("annotatedContent") or draft.get("content") or "").strip()
-    claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", parent_content))
-    if is_ymyl_topic(str(draft.get("keyword") or ""), str(draft.get("intent") or ""), parent_content) and not claim_ids:
-        raise ValueError("tistory_independent_rewrite_claim_contract_unavailable")
     claim_contract = "\n".join(f"- {claim_id}" for claim_id in claim_ids) or "- 명시 Claim ID 없음"
     tistory_policy = platform_policy("tistory")
     minimum_chars = int(tistory_policy.minimum_chars)
