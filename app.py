@@ -11912,6 +11912,9 @@ def build_representative_image_prompt(
             "선크림", "선스크린", "자외선차단제", "spf",
         )
     )
+    is_sunscreen_topic = any(
+        term in cover_corpus for term in ("선크림", "선스크린", "자외선차단제", "spf")
+    )
     visual_identity = official_drug_visual_identity(sources, clean_keyword)
     # A hero is an informational layout, not a product-identity asset. Exact
     # product pixels belong to a separate body slot and are copied directly
@@ -12003,6 +12006,11 @@ def build_representative_image_prompt(
         )
     if is_personal_care_topic and not is_official_drug:
         cover_subject_clause = (
+            "정사각형 캔버스 오른쪽 35~45% 영역의 주 피사체는 뚜껑과 튜브 몸체가 명확히 보이는 큰 선크림 튜브 3D 일러스트 하나여야 한다. "
+            "튜브를 방패·물방울·자외선 화살표·피부 단면·크림 스와치로 대체하지 않는다. 방패나 화살표는 보조 아이콘으로도 크게 넣지 않는다. "
+            "실제 제품 사진과 혼동되지 않는 비브랜드 카테고리 용기이며, 인물이 피부에 제품을 바르거나 용기를 들고 있는 장면은 넣지 않는다. "
+            if is_sunscreen_topic
+            else
             "정사각형 캔버스의 오른쪽 절반에는 실제 제품 사진과 혼동되지 않는 비브랜드 카테고리 용기 일러스트를 충분히 크게 배치한다. "
             "크림 스와치 대신 제품 유형 자체가 한눈에 보이게 하고, 인물이 피부에 제품을 바르거나 용기를 들고 있는 장면은 넣지 않는다. "
         )
@@ -12028,7 +12036,8 @@ def build_representative_image_prompt(
     cover_negative_prompt = (
         "fake brand, fake label, logo, manufacturer name, dosage text, barcode, exact product package imitation, "
         "product photograph, cream smear as dominant subject, lotion swatch as dominant subject, product applied to skin, "
-        "person holding product, tablet, capsule, pill bottle, medicine blister, watermark, before-and-after claim"
+        "person holding product, shield as dominant subject, UV arrows as dominant subject, water droplet as dominant subject, "
+        "tablet, capsule, pill bottle, medicine blister, watermark, before-and-after claim"
         if is_personal_care_topic and not is_official_drug
         else ""
     )
@@ -12042,9 +12051,27 @@ def build_representative_image_prompt(
         "assetRole": REPRESENTATIVE_IMAGE_ROLE,
         "slotId": "representative_cover",
         "renderer": "deterministic_editorial_v2",
-        "visualSubjects": [clean_keyword, "대표 카드", sublabel],
-        "dominantSubject": clean_keyword,
-        "dominantSubjectEn": "editorial cover card",
+        "visualSubjects": [
+            clean_keyword,
+            "큰 비브랜드 선크림 튜브 일러스트" if is_sunscreen_topic and not is_official_drug else "대표 카드",
+            sublabel,
+        ],
+        "requiredObjects": (
+            ["뚜껑과 몸체가 보이는 큰 비브랜드 선크림 튜브 1개"]
+            if is_sunscreen_topic and not is_official_drug else []
+        ),
+        "forbiddenObjects": (
+            ["주 피사체인 방패", "주 피사체인 자외선 화살표", "주 피사체인 크림 스와치"]
+            if is_sunscreen_topic and not is_official_drug else []
+        ),
+        "dominantSubject": (
+            "큰 비브랜드 선크림 튜브 일러스트"
+            if is_sunscreen_topic and not is_official_drug else clean_keyword
+        ),
+        "dominantSubjectEn": (
+            "large unbranded sunscreen tube illustration"
+            if is_sunscreen_topic and not is_official_drug else "editorial cover card"
+        ),
         "sectionEvidence": clean_title[:180] or clean_keyword,
         "visibleText": f"{cover_title} / {sublabel}",
         "intendedText": [cover_title, sublabel],

@@ -4098,6 +4098,10 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("비브랜드 제형 텍스처 스와치", cover["prompt"])
         self.assertIn("cream smear as dominant subject", cover["negativePrompt"])
         self.assertNotIn("blank generic tube", cover["negativePrompt"])
+        self.assertIn("오른쪽 35~45%", cover["prompt"])
+        self.assertIn("선크림 튜브 1개", cover["requiredObjects"][0])
+        self.assertIn("shield as dominant subject", cover["negativePrompt"])
+        self.assertEqual(cover["dominantSubjectEn"], "large unbranded sunscreen tube illustration")
 
     def test_ambiguous_topical_form_requires_mfds_match_before_drug_block(self) -> None:
         keyword = "애크논 크림"
