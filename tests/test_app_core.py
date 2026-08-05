@@ -3329,6 +3329,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("넓은 빈 여백을 만들지 않는다", prompt["prompt"])
         self.assertIn("Black Han Sans", prompt["prompt"])
         self.assertIn("폭이 좁고 각진 초굵은 한글 디스플레이 서체", prompt["prompt"])
+        self.assertIn("화면의 45~55%", prompt["prompt"])
+        self.assertIn("작은 카드 격자로 나열하지 않는다", prompt["prompt"])
 
     def test_mfds_product_records_with_shared_catalogue_url_are_not_deduplicated(self) -> None:
         sources = [
