@@ -15754,6 +15754,40 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
         )
         saved["imageManifest"] = active_manifest
         saved["representativeAssetId"] = image_manifest_representative_asset_id(active_manifest)
+    # Platform variants share immutable image assets and the active manifest,
+    # but own their renderer-specific placement projection. Refresh every
+    # variant after parent activation so a cached Tistory package cannot retain
+    # stale section IDs or an older cover-only manifest.
+    refreshed_variants = (
+        saved.get("platformVariants")
+        if isinstance(saved.get("platformVariants"), dict)
+        else {}
+    )
+    for variant_name, variant in list(refreshed_variants.items()):
+        if not isinstance(variant, dict):
+            continue
+        platform_name = "tistory" if str(variant_name).lower() == "tistory" else "naver"
+        synced_variant = sync_platform_variant_images(saved, variant)
+        synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
+        synced_variant, variant_bundle = finalize_platform_evidence_contract(
+            synced_variant,
+            platform_name,
+            article_id=str(saved["id"]),
+        )
+        append_source_review_warning(
+            synced_variant,
+            platform_name,
+            final_contract_blockers(variant_bundle),
+        )
+        _persist_v3_revision(
+            str(saved["id"]),
+            synced_variant,
+            variant_bundle,
+            platform_name,
+            shared_ledger=False,
+        )
+        refreshed_variants[variant_name] = synced_variant
+    saved["platformVariants"] = refreshed_variants
     posts = read_json(POSTS_FILE, [])
     posts = [item for item in posts if item.get("id") != saved["id"]]
     posts.insert(0, saved)

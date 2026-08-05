@@ -3271,6 +3271,10 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                 },
             ],
             "imagePrompts": [],
+            "imageManifest": {
+                "manifestRevisionId": "new-manifest",
+                "slots": [{"slotId": "hero", "layoutRole": "hero", "selectedBinding": {"assetId": "new-cover"}}],
+            },
         }
         variant = {
             "keyword": "로섹스겔",
@@ -3284,6 +3288,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                     "localPath": "old-cover.png",
                 }
             ],
+            "imageManifest": {"manifestRevisionId": "old-manifest", "slots": []},
         }
 
         synced = app.sync_platform_variant_images(parent, variant)
@@ -3292,6 +3297,15 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual([item["id"] for item in synced["generatedImages"]], ["new-cover", "body-1"])
         self.assertTrue(synced["generatedImages"][0]["isRepresentative"])
         self.assertEqual(synced["generatedImages"][0]["placementStatus"], "representative")
+        self.assertEqual(synced["imageManifest"]["manifestRevisionId"], "new-manifest")
+
+    def test_draft_save_refreshes_platform_variants_after_manifest_activation(self) -> None:
+        source = inspect.getsource(app.save_draft_record)
+        activation = source.index("activate_ready_manifest_from_lineage")
+        variant_sync = source.index("sync_platform_variant_images(saved, variant)")
+        variant_persist = source.index("shared_ledger=False")
+        self.assertLess(activation, variant_sync)
+        self.assertLess(variant_sync, variant_persist)
 
     def test_medicine_comparison_cover_uses_both_subjects_and_rich_editorial_direction(self) -> None:
         prompt = app.build_representative_image_prompt(
@@ -5475,6 +5489,27 @@ class ImageManifestRevisionTests(unittest.TestCase):
             self.assertTrue(slot["negativePrompt"])
             self.assertEqual(slot["requiredCount"], 1)
             self.assertIn("validation", slot)
+
+    def test_verified_product_hero_preserves_direct_source_mode(self) -> None:
+        manifest = app.build_image_manifest_revision(
+            article_id="article-cosmetic",
+            document_revision_id="doc-cosmetic",
+            identity_set=app.build_product_identity_set("제로이드 선크림", "제품 확인", []),
+            prompts=[{
+                "role": "representative",
+                "slotId": "representative_cover",
+                "prompt": "공식 제품 원본을 보존한 정보형 커버",
+                "sourceAssetMode": "direct_verified_product_asset",
+                "sourceAsset": "https://official.example/product.jpg",
+                "sourceAssetVerified": True,
+            }],
+            assets=[],
+            required_body_count=3,
+        )
+        hero = manifest["slots"][0]
+        self.assertEqual(hero["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(hero["sourceAsset"], "https://official.example/product.jpg")
+        self.assertEqual(hero["productionMode"], "deterministic_verified_product_composite")
 
     def test_tablet_comparison_never_uses_softgel_or_eve_pro_template(self) -> None:
         sources = [

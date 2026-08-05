@@ -309,7 +309,17 @@ def build_image_manifest_revision(
         source_asset: Any = None
         production_mode = "generated_scene"
         fallback_reason = ""
-        if not hero and semantic_intent == "product_identity" and verified_assets:
+        verified_hero_source = _clean(raw.get("sourceAsset"))
+        if (
+            hero
+            and _clean(raw.get("sourceAssetMode")) == "direct_verified_product_asset"
+            and raw.get("sourceAssetVerified") is True
+            and verified_hero_source
+        ):
+            source_mode = "direct_verified_product_asset"
+            source_asset = verified_hero_source
+            production_mode = "deterministic_verified_product_composite"
+        elif not hero and semantic_intent == "product_identity" and verified_assets:
             source_mode = "direct_verified_product_asset"
             source_asset = verified_assets[0].get("asset")
             production_mode = "direct_copy"
