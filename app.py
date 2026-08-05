@@ -93,7 +93,6 @@ from platform_editorial_policy import (
     resolve_platform_category,
 )
 from image_manifest import (
-    activate_image_manifest,
     build_image_manifest_revision,
     build_product_identity_set,
     image_manifest_bound_asset_ids,
@@ -13372,6 +13371,12 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         f"{canvas_rule}다음 장면 지시를 정확히 따르세요. {prompt}. "
         f"{text_rule} {crop_rule}{reference_rule}"
     )
+    negative_prompt = visual_only_prompt(str(payload.get("negativePrompt") or ""))
+    if negative_prompt:
+        final_prompt += (
+            "\n\n[필수 금지 요소] 다음 요소는 어떤 형태로도 생성하거나 암시하지 마세요: "
+            f"{negative_prompt}. 금지 요소가 필요한 장면이라면 제품을 그리지 말고 상황·도구·환경만 표현하세요."
+        )
     uses_chat = model.startswith("gemini-") or model == "gpt-4o-image"
     request_headers = {
         "Authorization": f"Bearer {api_key}",
@@ -14002,19 +14007,15 @@ def _image_retry_payload(payload: dict[str, Any], reasons: list[str]) -> dict[st
     return retry
 
 
-def _mark_image_superseded(asset: dict[str, Any], replacement_id: str, reasons: list[str]) -> None:
-    identifier = str(asset.get("id") or asset.get("assetId") or "")
-    if not identifier:
-        return
-    records = read_json(ASSETS_FILE, [])
-    changed = False
-    for record in records:
-        if isinstance(record, dict) and str(record.get("id") or record.get("assetId") or "") == identifier:
-            record.update({"status": "rejected_after_pixel_audit", "replacementAssetId": replacement_id, "rejectionReasons": reasons})
-            changed = True
-            break
-    if changed:
-        write_json(ASSETS_FILE, records[:300])
+def _mark_image_superseded(asset: dict[str, Any], replacement_id: str, reasons: list[str]) -> dict[str, Any]:
+    """Return an append-only binding event; immutable asset rows are never edited."""
+    return {
+        "eventType": "manifest_binding_replaced",
+        "assetId": str(asset.get("id") or asset.get("assetId") or ""),
+        "replacementAssetId": str(replacement_id or ""),
+        "rejectionReasons": [str(item) for item in reasons],
+        "createdAt": now_iso(),
+    }
 
 
 def _prepare_image_for_contract(asset: dict[str, Any], *, article_id: str = "") -> dict[str, Any]:
@@ -14147,6 +14148,11 @@ def _generate_image_with_provider_retries(
             safety_rewritten = True
             continue
         if failure_kind == "transient":
+            failure_detail = _image_failure_text(result)
+            if re.search(r"timed?\s*out|timeout|read operation timed out|connection reset|remote end closed", failure_detail, flags=re.IGNORECASE):
+                result["executionState"] = "ambiguous_outcome"
+                result["automaticRetrySuppressed"] = True
+                break
             continue
         break
 
@@ -14156,7 +14162,7 @@ def _generate_image_with_provider_retries(
     return result
 
 
-def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
+def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
     if (
         payload.get("sourceAssetRequired")
         and str(payload.get("sourceAssetMode") or "") == "direct_verified_product_asset"
@@ -14211,6 +14217,68 @@ def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         reasons,
     )
     return regenerated
+
+
+def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute one manifest slot as an idempotent saga around the paid call."""
+    article_id = str(payload.get("articleId") or "").strip()
+    manifest_id = str(payload.get("manifestRevisionId") or "").strip()
+    slot_id = str(payload.get("manifestSlotId") or "").strip()
+    if not (article_id and manifest_id and slot_id):
+        return _generate_image_asset_impl(payload)
+    request_projection = {
+        "manifestRevisionId": manifest_id,
+        "slotId": slot_id,
+        "provider": configured_image_provider(),
+        "model": str(payload.get("model") or configured_image_model()),
+        "prompt": str(payload.get("prompt") or ""),
+        "negativePrompt": str(payload.get("negativePrompt") or ""),
+        "sourceAssetMode": str(payload.get("sourceAssetMode") or ""),
+        "sourceAsset": payload.get("sourceAssetFile") or payload.get("referenceImageUrls") or [],
+    }
+    request_hash = hashlib.sha256(
+        json.dumps(request_projection, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    idempotency_key = f"image:{article_id}:{manifest_id}:{slot_id}:{request_hash}"
+    execution = JOB_STORE.begin_image_execution(
+        article_id, manifest_id, slot_id,
+        operation="direct_copy" if payload.get("sourceAssetRequired") else "generate_and_validate",
+        idempotency_key=idempotency_key, request_hash=request_hash,
+    )
+    if not execution.get("created"):
+        return {
+            "status": "failed",
+            "message": "같은 이미지 요청이 이미 실행되었거나 결과 확인이 필요합니다.",
+            "executionState": str(execution.get("state") or "ambiguous_outcome"),
+            "idempotencyKey": idempotency_key,
+        }
+    try:
+        result = _generate_image_asset_impl(payload)
+    except Exception as exc:
+        JOB_STORE.finish_image_execution(idempotency_key, "failed", error={"message": str(exc)})
+        raise
+    status = str(result.get("status") or "failed").lower()
+    detail = _image_failure_text(result)
+    if str(result.get("executionState") or "") == "ambiguous_outcome":
+        state = "ambiguous_outcome"
+    elif status == "generated" and result.get("manualImageReviewRequired"):
+        state = "human_hold"
+    elif status == "generated":
+        state = "validated"
+    elif status in {"rejected", "rejected_after_pixel_audit"}:
+        state = "rejected"
+    elif re.search(r"timed?\s*out|timeout|response.*lost|connection reset", detail, flags=re.IGNORECASE):
+        state = "ambiguous_outcome"
+    else:
+        state = "failed"
+    JOB_STORE.finish_image_execution(
+        idempotency_key, state,
+        asset_id=str(result.get("assetId") or result.get("id") or ""),
+        error={} if state == "validated" else {"message": detail},
+    )
+    result["imageExecutionState"] = state
+    result["idempotencyKey"] = idempotency_key
+    return result
 
 
 def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
@@ -15558,6 +15626,18 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     # SQLite is the durable source of truth.  Only update the compatibility
     # JSON snapshot after the complete transaction succeeds.
     _persist_v3_revision(str(saved["id"]), saved, bundle, platform, shared_ledger=True)
+    manifest = saved.get("imageManifest") if isinstance(saved.get("imageManifest"), dict) else {}
+    readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
+    saved["imageManifestReadiness"] = readiness
+    if readiness.get("ready"):
+        active_manifest = JOB_STORE.activate_image_revision(
+            str(saved["id"]),
+            str(manifest.get("manifestRevisionId") or ""),
+            expected_previous_manifest_hash=str(manifest.get("previousManifestRevisionId") or ""),
+            platforms=("naver", "tistory"),
+        )
+        saved["imageManifest"] = active_manifest
+        saved["representativeAssetId"] = image_manifest_representative_asset_id(active_manifest)
     posts = read_json(POSTS_FILE, [])
     posts = [item for item in posts if item.get("id") != saved["id"]]
     posts.insert(0, saved)
@@ -15764,26 +15844,20 @@ def sync_platform_variant_images(parent: dict[str, Any], variant: dict[str, Any]
     if not parent_images:
         return synced
     for item in parent_images:
-        item["sourceSectionId"] = str(item.get("sectionId") or "")
-        item["sectionId"] = ""
-    for item in parent_prompts:
-        item["sourceSectionId"] = str(item.get("sectionId") or "")
-        item["sectionId"] = ""
-    mapped_images, mapped_prompts = _map_shared_images_to_content(
-        parent_images,
-        str(synced.get("content") or ""),
-        parent_prompts,
-        str(parent.get("keyword") or synced.get("keyword") or ""),
-    )
+        item["isRepresentative"] = (
+            str(item.get("role") or item.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE
+        )
+        item["placementStatus"] = "representative" if item["isRepresentative"] else "bound"
     representative = next(
         (
-            item for item in mapped_images
+            item for item in parent_images
             if str(item.get("role") or item.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE
         ),
         None,
     )
-    synced["generatedImages"] = mapped_images
-    synced["imagePrompts"] = mapped_prompts
+    synced["generatedImages"] = parent_images
+    synced["imagePrompts"] = parent_prompts
+    synced["imageManifest"] = dict(parent.get("imageManifest") or {})
     synced["representativeAssetId"] = str(
         parent.get("representativeAssetId")
         or (representative or {}).get("id")
@@ -15911,7 +15985,31 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
             sources=hydrated_sources,
         )
         provider = "local-deterministic-editorial-v2"
-        image_result = generate_image_assets({"prompts": prompts})
+        current_bundle = JOB_STORE.article_bundle(draft_id)
+        active_before = JOB_STORE.active_image_revision(draft_id)
+        identity = build_product_identity_set(
+            str(draft.get("keyword") or ""), str(draft.get("title") or ""), hydrated_sources,
+        )
+        planning_manifest = build_image_manifest_revision(
+            article_id=draft_id,
+            document_revision_id=str(current_bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
+            identity_set=identity,
+            prompts=prompts,
+            assets=[],
+            required_body_count=requested_count,
+            previous_manifest=active_before or None,
+        )
+        JOB_STORE.persist_image_revision(draft_id, identity, planning_manifest)
+        planning_readiness = image_manifest_readiness(planning_manifest)
+        if planning_readiness.get("state") == "human_hold":
+            results.append({
+                "id": draft_id, "title": draft.get("title"), "status": "human_hold",
+                "error": "제품 식별에 필요한 발행 권리 확인 원본이 없어 이미지 API를 호출하지 않았습니다.",
+                "manifestRevisionId": planning_manifest.get("manifestRevisionId"),
+            })
+            continue
+        generation_prompts = image_manifest_generation_prompts(planning_manifest)
+        image_result = generate_image_assets({"prompts": generation_prompts})
         assets = [item for item in (image_result.get("assets") or []) if item.get("status") == "generated"]
         expected_asset_count = requested_count + 1
         if len(assets) != expected_asset_count:
@@ -15922,7 +16020,7 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
                 "error": f"대표 이미지 1장과 본문 이미지 {requested_count}장 중 {len(assets)}장만 생성되어 기존 이미지를 유지했습니다.",
             })
             continue
-        draft["imagePrompts"] = prompts
+        draft["imagePrompts"] = generation_prompts
         draft["generatedImages"] = assets
         representative = next(
             (item for item in assets if str(item.get("role") or item.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE),
@@ -15931,6 +16029,7 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         draft["representativeAssetId"] = str((representative or {}).get("id") or "")
         draft["requestedImageCount"] = requested_count
         draft["imagePromptProvider"] = provider
+        draft["imageManifest"] = active_before or {}
         draft = enrich_draft(draft)
         posts = [draft if str(item.get("id") or "") == draft_id else item for item in posts]
         draft["updatedAt"] = now_iso()
@@ -15938,14 +16037,9 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in variants.items():
             if not isinstance(variant, dict):
                 continue
-            variant_images, variant_prompts = _map_shared_images_to_content(
-                assets,
-                str(variant.get("content") or ""),
-                prompts,
-                str(variant.get("keyword") or draft.get("keyword") or ""),
-            )
-            variant["generatedImages"] = variant_images
-            variant["imagePrompts"] = variant_prompts
+            variant["generatedImages"] = [dict(item) for item in assets]
+            variant["imagePrompts"] = [dict(item) for item in generation_prompts]
+            variant["imageManifest"] = dict(draft.get("imageManifest") or {})
             variant["requestedImageCount"] = requested_count
             variant["imagePromptProvider"] = provider
             variant["imageAssetSetId"] = draft.get("imageAssetSetId") or f"{draft_id}:images"
@@ -15954,6 +16048,21 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         draft["platformVariants"] = variants
         draft, parent_bundle = _attach_v3_contract(draft, "naver", article_id=draft_id)
         _persist_v3_revision(draft_id, draft, parent_bundle, "naver", shared_ledger=True)
+        final_manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+        final_readiness = image_manifest_readiness(final_manifest) if final_manifest else {"ready": False}
+        if not final_readiness.get("ready"):
+            results.append({
+                "id": draft_id, "title": draft.get("title"), "status": "failed",
+                "error": "재생성 결과가 READY manifest를 충족하지 않아 기존 활성 이미지를 유지했습니다.",
+                "manifestReadiness": final_readiness,
+            })
+            continue
+        draft["imageManifest"] = JOB_STORE.activate_image_revision(
+            draft_id, str(final_manifest.get("manifestRevisionId") or ""),
+            expected_pointer_version=int(active_before.get("pointerVersion") or 0),
+            expected_previous_manifest_hash=str(active_before.get("manifestRevisionId") or ""),
+        )
+        JOB_STORE.update_image_projection(draft_id, identity, draft["imageManifest"])
         refreshed_variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
@@ -16202,6 +16311,51 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
                         identity,
                         reference_context,
                     )
+            active_manifest = JOB_STORE.active_image_revision(draft_id)
+            if not active_manifest:
+                raise ValueError("활성 이미지 manifest가 없어 해당 슬롯만 안전하게 재생성할 수 없습니다.")
+            identity_set = draft.get("productIdentitySet") if isinstance(draft.get("productIdentitySet"), dict) else build_product_identity_set(
+                str(draft.get("keyword") or ""), str(draft.get("title") or ""), list(draft.get("sources") or []),
+            )
+            repair_prompts: list[dict[str, Any]] = []
+            replaced_prompt = False
+            for planned in prompts:
+                same_role = str(planned.get("role") or planned.get("assetRole") or "") == str(current.get("role") or current.get("assetRole") or "")
+                same_section = str(planned.get("sectionId") or "") == str(current.get("sectionId") or "")
+                if not replaced_prompt and same_role and (is_representative or same_section):
+                    repair_prompts.append(dict(prompt_payload))
+                    replaced_prompt = True
+                else:
+                    repair_prompts.append(dict(planned))
+            if not replaced_prompt:
+                repair_prompts.append(dict(prompt_payload))
+            repair_manifest = build_image_manifest_revision(
+                article_id=draft_id,
+                document_revision_id=str((JOB_STORE.article_bundle(draft_id) or {}).get("revisionHash") or draft.get("revisionHashV2") or ""),
+                identity_set=identity_set,
+                prompts=repair_prompts,
+                assets=[item for position, item in enumerate(images) if position != index],
+                required_body_count=max(3, len([
+                    item for item in repair_prompts
+                    if str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+                ])),
+                previous_manifest=active_manifest,
+            )
+            target_slot = next((
+                slot for slot in (repair_manifest.get("slots") or [])
+                if str(slot.get("legacyRole") or "") == str(prompt_payload.get("role") or prompt_payload.get("assetRole") or "")
+                and (is_representative or str(slot.get("sectionId") or "") == str(prompt_payload.get("sectionId") or ""))
+            ), None)
+            if not target_slot:
+                raise ValueError("재생성할 manifest 슬롯을 찾지 못했습니다.")
+            if (target_slot.get("validation") or {}).get("visual") == "human_hold":
+                JOB_STORE.persist_image_revision(draft_id, identity_set, repair_manifest)
+                raise ValueError("제품 식별에 필요한 발행 권리 확인 원본이 없어 이미지 API를 호출하지 않았습니다.")
+            JOB_STORE.persist_image_revision(draft_id, identity_set, repair_manifest)
+            prompt_payload = next(
+                item for item in image_manifest_generation_prompts(repair_manifest)
+                if str(item.get("manifestSlotId") or "") == str(target_slot.get("slotId") or "")
+            )
             generated = generate_image_asset(prompt_payload)
             if generated.get("status") != "generated":
                 raise ValueError(str(generated.get("message") or "이미지 재생성에 실패했습니다."))
@@ -16261,6 +16415,9 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
 
     draft["generatedImages"] = sorted(images, key=lambda item: int(item.get("order") or 0))
     draft["imagePrompts"] = prompts
+    active_projection = JOB_STORE.active_image_revision(draft_id)
+    if active_projection:
+        draft["imageManifest"] = active_projection
     if action == "regenerate" and is_representative:
         variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
         draft["platformVariants"] = {
@@ -16628,6 +16785,9 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     }
     if payload.get("generateImages", True):
         notify("images", f"대표 이미지 1장 + 본문 이미지 {image_count}장 생성 중")
+        # Persist the immutable draft manifest before any external image call.
+        # Provider execution is then recorded as a saga outside this DB transaction.
+        _persist_v3_revision(str(draft.get("id") or ""), draft, naver_bundle, "naver", shared_ledger=True)
         manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
         generation_prompts = image_manifest_generation_prompts(manifest) if manifest else list(draft.get("imagePrompts") or [])
         draft["imagePrompts"] = generation_prompts
@@ -16671,15 +16831,14 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
         manifest_readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
         draft["imageManifestReadiness"] = manifest_readiness
-        if image_package.get("complete") and manifest_readiness.get("ready"):
-            draft["imageManifest"] = activate_image_manifest(
-                manifest,
-                expected_previous_revision_id=str(manifest.get("previousManifestRevisionId") or ""),
-            )
-        else:
+        # Manifest readiness is the single activation authority.  The legacy
+        # image-package result remains diagnostic only.
+        image_package["complete"] = bool(manifest_readiness.get("ready"))
+        image_package["manifestReadiness"] = manifest_readiness
+        if not manifest_readiness.get("ready"):
             draft["imagePreparationBlocked"] = True
-            image_package["complete"] = False
-            image_package["manifestReadiness"] = manifest_readiness
+        else:
+            draft.pop("imagePreparationBlocked", None)
         checkpoint("images", {"draftId": draft.get("id"), "images": generated_images, "document": draft.get("document")})
     notify("quality", "중복·출처·글 구조 점검 중")
     draft["checks"] = run_checks(draft)
@@ -17718,6 +17877,8 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
     }
     variant = sync_platform_variant_images(draft, variant)
     variant = enrich_draft(variant)
+    variant["productIdentitySet"] = dict(draft.get("productIdentitySet") or {})
+    variant["imageManifest"] = dict(draft.get("imageManifest") or {})
     variants[platform] = variant
     draft["platformVariants"] = variants
     return variant
@@ -18436,6 +18597,69 @@ def migrate_content_contract_v6_evidence_image_v2() -> dict[str, Any]:
         "posts": migrated_posts, "variants": migrated_variants, "queueReset": queue_reset,
         "backup": str(backup_dir), "alreadyApplied": False,
     }
+
+
+def migrate_image_revision_pointer_v1() -> dict[str, Any]:
+    """Backfill image-only revisions without rewriting evidence or publish queues."""
+    migration_name = "image-revision-pointer-v1"
+    if JOB_STORE.migration_done(migration_name):
+        return {"imported": 0, "activated": 0, "held": 0, "skipped": 0, "alreadyApplied": True}
+    timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    backup_dir = DATA / "backups" / f"{migration_name}-{timestamp}"
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    if POSTS_FILE.exists():
+        shutil.copy2(POSTS_FILE, backup_dir / POSTS_FILE.name)
+    JOB_STORE.backup_database(backup_dir / JOB_DB_FILE.name)
+    posts = read_json(POSTS_FILE, [])
+    imported = activated = held = skipped = 0
+    for index, raw in enumerate(posts):
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        article_id = str(raw.get("id") or "").strip()
+        article_bundle = JOB_STORE.article_bundle(article_id) if article_id else {}
+        if not article_bundle:
+            skipped += 1
+            continue
+        shadow = enrich_draft(raw)
+        identity = shadow.get("productIdentitySet") if isinstance(shadow.get("productIdentitySet"), dict) else {}
+        shadow_manifest = shadow.get("imageManifest") if isinstance(shadow.get("imageManifest"), dict) else {}
+        current_revision = str(article_bundle.get("revisionHash") or shadow_manifest.get("documentRevisionId") or "")
+        manifest = build_image_manifest_revision(
+            article_id=article_id,
+            document_revision_id=current_revision,
+            identity_set=identity,
+            prompts=[item for item in (shadow.get("imagePrompts") or []) if isinstance(item, dict)],
+            assets=[item for item in (shadow.get("imageAssetsV2") or []) if isinstance(item, dict)],
+            required_body_count=max(3, len([
+                item for item in (shadow.get("imagePrompts") or [])
+                if isinstance(item, dict) and str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+            ])),
+            previous_manifest=raw.get("imageManifest") if isinstance(raw.get("imageManifest"), dict) else None,
+        )
+        JOB_STORE.persist_image_revision(article_id, identity, manifest)
+        readiness = image_manifest_readiness(manifest)
+        if readiness.get("ready"):
+            current_active = JOB_STORE.active_image_revision(article_id)
+            active_manifest = JOB_STORE.activate_image_revision(
+                article_id, str(manifest.get("manifestRevisionId") or ""),
+                expected_pointer_version=int(current_active.get("pointerVersion") or 0),
+                expected_previous_manifest_hash=str(current_active.get("manifestRevisionId") or ""),
+            )
+            manifest = active_manifest
+            activated += 1
+        elif readiness.get("state") == "human_hold":
+            held += 1
+        raw["productIdentitySet"] = identity
+        raw["imageManifest"] = manifest
+        raw["imageManifestReadiness"] = readiness
+        raw["representativeAssetId"] = image_manifest_representative_asset_id(manifest) or str(raw.get("representativeAssetId") or "")
+        JOB_STORE.update_image_projection(article_id, identity, manifest)
+        posts[index] = raw
+        imported += 1
+    write_json(POSTS_FILE, posts)
+    JOB_STORE.mark_migration(migration_name)
+    return {"imported": imported, "activated": activated, "held": held, "skipped": skipped, "backup": str(backup_dir), "alreadyApplied": False}
 
 
 def reconcile_published_editor_jobs() -> int:
@@ -19661,11 +19885,13 @@ class AppHandler(BaseHTTPRequestHandler):
                         "assets": refreshed_bundle.get("imageAssets") or [],
                         "placements": refreshed_bundle.get("imagePlacements") or [],
                     }
-                    active_manifest = (
-                        refreshed_draft.get("imageManifest")
-                        if isinstance(refreshed_draft.get("imageManifest"), dict)
-                        else {}
-                    )
+                    active_manifest = JOB_STORE.active_image_revision(draft_id)
+                    if not active_manifest:
+                        return json_response(self, {
+                            "error": "활성 이미지 manifest가 없어 에디터 전송을 중단했습니다.",
+                            "code": "active_image_manifest_missing",
+                        }, 409)
+                    canonical_draft["imageManifest"] = active_manifest
                     bound_asset_ids = set(image_manifest_bound_asset_ids(active_manifest))
                     if bound_asset_ids:
                         image_contract = {
@@ -19698,7 +19924,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 rendered = {}
                 editor_package: dict[str, Any] = {}
                 input_manifest_audit = {}
+                active_manifest_hash = str((active_manifest if current_post else {}).get("manifestRevisionId") or "")
                 if canonical_bundle.get("document"):
+                    if active_manifest_hash:
+                        JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "running")
                     canonical_tags = canonical_draft.get("tags") if isinstance(canonical_draft.get("tags"), list) else []
                     canonical_sources = canonical_draft.get("sources") if isinstance(canonical_draft.get("sources"), list) else []
                     # Build the manifest from the exact public document that will
@@ -19739,6 +19968,8 @@ class AppHandler(BaseHTTPRequestHandler):
                         body_image_count=body_image_count,
                     )
                     if package_issues:
+                        if active_manifest_hash:
+                            JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error={"issues": package_issues})
                         return json_response(self, {
                             "error": "플랫폼 준비 필수 조건을 충족하지 못했습니다.",
                             "platformIssues": package_issues,
@@ -19759,6 +19990,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     }
                     input_manifest_audit = verify_render_manifest(rendered.get("manifest") or {}, observed)
                     if not input_manifest_audit.get("passed") and bool(payload.get("autoPublish")):
+                        if active_manifest_hash:
+                            JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error=input_manifest_audit)
                         return json_response(self, {
                             "error": "승인된 구조 문서와 에디터 전송 자료가 일치하지 않습니다.",
                             "manifestAudit": input_manifest_audit,
@@ -19811,6 +20044,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 JOB_STORE.update_job(editor_job["id"], progress=82)
                 transfer["jobId"] = editor_job["id"]
                 write_editor_transfer(platform, transfer)
+                if active_manifest_hash:
+                    JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "verified")
+                    JOB_STORE.complete_outbox_event(f"render:{draft_id}:{active_manifest_hash}:{platform}")
                 return json_response(self, {"ok": True, "createdAt": transfer["createdAt"], "jobId": editor_job["id"]})
             if parsed.path == "/api/server-browser/open":
                 state = server_browser_status()
@@ -20616,6 +20852,7 @@ def main() -> None:
     migrate_content_contract_v4()
     migrate_content_contract_v3_sqlite_v1()
     migrate_content_contract_v6_evidence_image_v2()
+    migrate_image_revision_pointer_v1()
     migrate_pending_queue_policy_v2()
     migrate_empty_heading_false_positives_v3()
     reconcile_published_editor_jobs()

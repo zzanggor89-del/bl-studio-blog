@@ -1448,7 +1448,7 @@ def image_fit_score(asset: dict[str, Any], placement: dict[str, Any], section: d
     subject = _semantic_overlap(asset.get("subject"), section.get("semanticIntent") or section.get("heading"))
     purpose = _semantic_overlap(asset.get("scenePurpose"), section.get("semanticIntent") or section.get("heading"))
     actual = _semantic_overlap(asset.get("actualDescription"), f"{asset.get('semanticIntent')} {section.get('semanticIntent')}") if asset.get("actualDescription") else 0.0
-    layout = float(placement.get("platformLayoutScore", 1.0) or 0.0)
+    layout = float(placement.get("platformLayoutScore") or 0.0)
     duplicate_penalty = 0.0
     for other in adjacent_assets or []:
         if perceptual_distance(str(asset.get("perceptualHash") or ""), str(other.get("perceptualHash") or "")) <= 8:
@@ -1559,7 +1559,6 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
     placements: list[dict[str, Any]] = []
     generated_images = [item for item in (draft.get("generatedImages") or []) if isinstance(item, dict)]
     section_ids = {str(section.get("sectionId") or "") for section in sections}
-    claimed_fallback_sections: set[str] = set()
     for index, raw in enumerate(generated_images):
         if not isinstance(raw, dict):
             continue
@@ -1575,49 +1574,7 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
         ))
         source_section_id = "" if is_representative else str(raw.get("sectionId") or "")
         target_id = source_section_id
-        platform_rewrite_remapped = (not is_representative) and target_id not in section_ids and bool(sections)
-        if not is_representative and target_id not in section_ids:
-            ranked = sorted(
-                ((_semantic_overlap(semantic_intent, f"{section.get('heading')} {section.get('semanticIntent')}"), section) for section in sections),
-                key=lambda row: row[0], reverse=True,
-            )
-            # Platform variants intentionally use different headings and
-            # section IDs.  An image generated for the shared article must not
-            # disappear merely because the rewritten Tistory heading has low
-            # literal token overlap. Prefer a meaningful unused match; when
-            # none is confident, preserve reading order by spreading images
-            # across the platform document.
-            meaningful = next(
-                (
-                    row for row in ranked
-                    if row[0] >= 0.12
-                    and str(row[1].get("sectionId") or "") not in claimed_fallback_sections
-                ),
-                None,
-            )
-            if meaningful:
-                target_id = str(meaningful[1].get("sectionId") or "")
-            elif sections:
-                spread_index = min(
-                    len(sections) - 1,
-                    max(0, round((index + 1) * len(sections) / (len(generated_images) + 1)) - 1),
-                )
-                ordered_candidates = [
-                    sections[(spread_index + offset) % len(sections)]
-                    for offset in range(len(sections))
-                ]
-                fallback = next(
-                    (
-                        section for section in ordered_candidates
-                        if str(section.get("sectionId") or "") not in claimed_fallback_sections
-                    ),
-                    ordered_candidates[0],
-                )
-                target_id = str(fallback.get("sectionId") or "")
-            else:
-                target_id = ""
-        if target_id:
-            claimed_fallback_sections.add(target_id)
+        platform_rewrite_remapped = False
         normalized = inspect_image_asset({
             **raw,
             "assetId": asset_id,
@@ -1637,7 +1594,7 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
                 "sourceSectionId": source_section_id,
                 "platformRewriteRemapped": platform_rewrite_remapped,
                 "afterBlockId": str(raw.get("afterBlockId") or ""),
-                "platformLayoutScore": float(raw.get("platformLayoutScore") or 1.0),
+                "platformLayoutScore": float(raw.get("platformLayoutScore") or 0.0),
                 "caption": str(raw.get("caption") or ""),
                 "alt": str(raw.get("alt") or ""),
             })

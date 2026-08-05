@@ -6,6 +6,7 @@ import os
 import inspect
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -2944,14 +2945,15 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("노인 식단", corpus)
         self.assertIn("채소와 통곡물", corpus)
 
-    def test_ui_sends_selectable_image_count_and_uses_semantic_anchors(self) -> None:
+    def test_ui_sends_selectable_image_count_and_requires_manifest_anchors(self) -> None:
         root = Path(app.ROOT)
         html = (root / "static" / "index.html").read_text(encoding="utf-8")
         script = (root / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn('id="gen-image-count"', html)
         self.assertIn('id="bulk-image-count"', html)
         self.assertIn("imageCount:", script)
-        self.assertIn("semanticImageAnchors", script)
+        self.assertNotIn("semanticImageAnchors", script)
+        self.assertIn("이미지 manifest sectionId가 현재 문서에 없습니다", script)
 
     def test_empty_job_history_is_rendered_before_signature_short_circuit(self) -> None:
         script = (Path(app.ROOT) / "static" / "app.js").read_text(encoding="utf-8")
@@ -3177,7 +3179,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("targetText:'__BLOGFLOW_TOP__'", frontend)
         self.assertIn("본문 첫 이미지 + 플랫폼 대표 이미지로 사용", frontend)
         self.assertIn("const manifestSlots = Array.isArray(draft.imageManifest?.slots)", frontend)
-        self.assertIn("const assets = manifestSlots.length ? manifestAssets", frontend)
+        self.assertIn("return manifestAssets.map", frontend)
         self.assertNotIn("...(draft.generatedImages || []), ...(draft.imageAssetsV2 || [])", frontend)
         self.assertIn("topPlacement = expected === '__BLOGFLOW_TOP__'", desktop)
         self.assertIn('"isRepresentative": anchor.get("isRepresentative") is True', desktop)
@@ -4249,11 +4251,14 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         with patch.object(app, "read_json", return_value=[draft]), patch.object(
             app, "generate_image_asset", return_value=generated
         ), patch.object(app, "save_draft_record", side_effect=lambda item: item):
-            result = app.update_draft_image({
-                "draftId": "draft-cover",
-                "imageId": "old-cover",
-                "action": "regenerate",
-            })
+            with patch.object(app.JOB_STORE, "active_image_revision", return_value={"manifestRevisionId": "active", "pointerVersion": 1, "slots": []}), patch.object(
+                app.JOB_STORE, "persist_image_revision", return_value="repair"
+            ), patch.object(app.JOB_STORE, "article_bundle", return_value={"revisionHash": "doc"}):
+                result = app.update_draft_image({
+                    "draftId": "draft-cover",
+                    "imageId": "old-cover",
+                    "action": "regenerate",
+                })
 
         self.assertEqual(result["post"]["representativeAssetId"], "new-cover")
         self.assertEqual(result["post"]["generatedImages"][0]["id"], "new-cover")
@@ -4305,18 +4310,22 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         ), patch.object(app, "generate_image_asset", return_value=generated) as generate, patch.object(
             app, "save_draft_record", side_effect=lambda item: item
         ):
-            result = app.update_draft_image({
-                "draftId": "draft-body",
-                "imageId": "old-body",
-                "action": "regenerate",
-            })
+            with patch.object(app.JOB_STORE, "active_image_revision", return_value={"manifestRevisionId": "active", "pointerVersion": 1, "slots": []}), patch.object(
+                app.JOB_STORE, "persist_image_revision", return_value="repair"
+            ), patch.object(app.JOB_STORE, "article_bundle", return_value={"revisionHash": "doc"}):
+                result = app.update_draft_image({
+                    "draftId": "draft-body",
+                    "imageId": "old-body",
+                    "action": "regenerate",
+                })
 
         self.assertEqual(result["post"]["generatedImages"][0]["id"], "new-body")
         payload = generate.call_args.args[0]
         self.assertIsInstance(payload, dict)
         self.assertEqual(payload["referenceImageUrls"], [])
         self.assertEqual(payload["referenceMode"], "context_with_separate_product_asset")
-        self.assertEqual(payload["productIdentityMode"], "context_with_separate_product_asset")
+        self.assertEqual(payload["productIdentityMode"], "context_without_recreated_product")
+        self.assertEqual(payload["sourceAssetMode"], "context_only")
         self.assertEqual(payload["dosageKind"], "dry_syrup")
         self.assertEqual(payload["routeKind"], "oral")
         self.assertEqual(payload["containerType"], "")
@@ -5333,13 +5342,14 @@ class ImageManifestRevisionTests(unittest.TestCase):
                 self.assertEqual(subject["domain"], "medicinal_product")
                 self.assertEqual(subject["physicalForm"], physical_form)
                 self.assertEqual(subject["route"], route)
-                self.assertEqual(subject["publicationRights"]["status"], "allowed")
+                self.assertEqual(subject["publicationRights"]["status"], "unknown")
+                self.assertEqual(subject["publicationRights"]["basis"], "official_source_rights_unverified")
 
     def test_manifest_splits_layout_semantics_and_uses_only_canonical_source_modes(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고",
             "베아로반연고 사용 전 확인",
-            [self._source("베아로반연고", "연고")],
+            [{**self._source("베아로반연고", "연고"), "publicationRights": "allowed"}],
         )
         prompts = [
             {"role": "representative", "slotId": "representative_cover", "prompt": "정보형 대표 커버"},
@@ -5410,7 +5420,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertEqual(manifest["slots"][0]["semanticIntent"], "warning")
         self.assertEqual(manifest["slots"][0]["sourceAssetMode"], "context_only")
 
-    def test_partial_manifest_cannot_activate_and_complete_manifest_can(self) -> None:
+    def test_partial_and_complete_manifest_readiness_are_distinct(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [
             {"role": "representative", "slotId": "hero", "prompt": "대표"},
@@ -5424,8 +5434,6 @@ class ImageManifestRevisionTests(unittest.TestCase):
             required_body_count=3,
         )
         self.assertEqual(partial["readiness"]["state"], "partial")
-        with self.assertRaises(ValueError):
-            app.activate_image_manifest(partial)
         complete_assets = [
             {"id": f"asset-{item['slotId']}", "slotId": item["slotId"], "role": item["role"], "sectionId": item.get("sectionId", ""), "status": "generated"}
             for item in prompts
@@ -5435,7 +5443,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
             prompts=prompts, assets=complete_assets, required_body_count=3,
         )
         self.assertEqual(complete["readiness"]["state"], "ready")
-        self.assertEqual(app.activate_image_manifest(complete)["lifecycle"], "active")
+        self.assertTrue(complete["readiness"]["ready"])
 
     def test_keyword_job_marks_blocked_platforms_blocked_not_completed(self) -> None:
         source = inspect.getsource(app._run_keyword_pipeline_job)
@@ -5448,6 +5456,22 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn("draft.imageManifest?.slots", source)
         self.assertIn("selectedBinding?.assetId", source)
         self.assertIn("!draft.imageManifest ?", source)
+        self.assertNotIn("function semanticImageAnchors", source)
+        self.assertIn("활성 이미지 manifest가 없어 에디터 패키지를 만들 수 없습니다", source)
+        self.assertIn("이미지 manifest sectionId가 현재 문서에 없습니다", source)
+
+    def test_provider_prompt_applies_manifest_negative_constraints(self) -> None:
+        source = inspect.getsource(app.laozhang_image_asset)
+        self.assertIn("[필수 금지 요소]", source)
+        self.assertIn('payload.get("negativePrompt")', source)
+
+    def test_ambiguous_provider_timeout_is_not_automatically_retried(self) -> None:
+        failed = {"status": "failed", "message": "read operation timed out"}
+        with patch.object(app, "_request_image_from_provider", return_value=failed) as provider:
+            result = app._generate_image_with_provider_retries("laozhang", {"prompt": "안전한 보관 장면"})
+        self.assertEqual(provider.call_count, 1)
+        self.assertTrue(result["automaticRetrySuppressed"])
+        self.assertEqual(result["executionState"], "ambiguous_outcome")
 
     def test_local_verified_product_asset_satisfies_paid_api_contract(self) -> None:
         issues = app._image_prompt_contract_issues([{
@@ -5468,6 +5492,128 @@ class ImageManifestRevisionTests(unittest.TestCase):
         source = (app.ROOT / "job_store.py").read_text(encoding="utf-8")
         self.assertIn('"imageManifest": draft.get("imageManifest") or {}', source)
         self.assertIn('"productIdentitySet": draft.get("productIdentitySet") or {}', source)
+
+
+class ImageRevisionStoreTests(unittest.TestCase):
+    def _store(self, db_path: Path) -> JobStore:
+        store = JobStore(db_path)
+        store.save_article_bundle("article", {"id": "article", "title": "제목"}, {
+            "revisionHash": "doc-1",
+            "document": {"schemaVersion": 3, "revisionHash": "doc-1", "blocks": []},
+            "qualityGateV2": {"state": "manual_hold"},
+            "sourceRecords": [], "evidenceItems": [], "claimLedger": {"claims": []},
+        })
+        return store
+
+    def _identity(self) -> dict:
+        return {"schemaVersion": 1, "revisionId": "identity-1", "subjects": []}
+
+    def _manifest(self, revision: str) -> dict:
+        slots = []
+        for index, (slot_id, layout) in enumerate((("hero", "hero"), ("usage", "body"), ("warning", "body"), ("storage", "body"))):
+            slots.append({
+                "slotId": slot_id, "layoutRole": layout,
+                "semanticIntent": "context" if layout == "hero" else slot_id,
+                "sectionId": "" if layout == "hero" else f"sec-{slot_id}",
+                "sourcePolicy": "context_only", "sourceAssetMode": "context_only",
+                "productionMode": "generated_scene", "executionState": "validated",
+                "selectedBinding": {"assetId": f"asset-{revision}-{slot_id}", "immutableAsset": True},
+                "validation": {"visual": "passed", "placement": "passed"},
+            })
+        return {
+            "schemaVersion": 1, "manifestRevisionId": revision,
+            "documentRevisionId": "doc-1", "identityRevisionId": "identity-1",
+            "previousManifestRevisionId": "", "lifecycle": "draft",
+            "coveragePolicy": {"requiredHeroCount": 1, "requiredBodyCount": 3},
+            "readiness": {"state": "ready", "ready": True}, "slots": slots,
+        }
+
+    def test_ready_activation_is_atomic_and_enqueues_same_revision_for_both_platforms(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            manifest = self._manifest("manifest-a")
+            store.persist_image_revision("article", self._identity(), manifest)
+            active = store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            self.assertEqual(active["manifestRevisionId"], "manifest-a")
+            with store._session() as connection:
+                renders = connection.execute(
+                    "SELECT platform, manifest_revision_hash FROM platform_render_executions ORDER BY platform"
+                ).fetchall()
+                outbox_count = connection.execute("SELECT COUNT(*) FROM outbox_events").fetchone()[0]
+            self.assertEqual([(row["platform"], row["manifest_revision_hash"]) for row in renders], [("naver", "manifest-a"), ("tistory", "manifest-a")])
+            self.assertEqual(outbox_count, 2)
+            store.activate_image_revision("article", "manifest-a")
+            store.persist_image_revision("article", self._identity(), active)
+            with store._session() as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM outbox_events").fetchone()[0], 2)
+
+    def test_concurrent_repairs_only_one_can_replace_expected_empty_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            db_path = Path(temporary) / "store.db"
+            first = self._store(db_path)
+            second = JobStore(db_path)
+            for revision in ("manifest-a", "manifest-b"):
+                first.persist_image_revision("article", self._identity(), self._manifest(revision))
+            def activate(revision: str) -> str:
+                try:
+                    second.activate_image_revision(
+                        "article", revision, expected_pointer_version=0,
+                        expected_previous_manifest_hash="",
+                    )
+                    return "ok"
+                except RuntimeError:
+                    return "conflict"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(activate, ("manifest-a", "manifest-b")))
+            self.assertEqual(sorted(outcomes), ["conflict", "ok"])
+
+    def test_outbox_failure_rolls_back_active_pointer_and_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            with store._session() as connection:
+                connection.execute(
+                    """CREATE TRIGGER fail_render_outbox BEFORE INSERT ON outbox_events
+                    WHEN NEW.event_type='platform_render_requested' BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+                )
+            with self.assertRaises(Exception):
+                store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            self.assertEqual(store.active_image_revision("article"), {})
+            with store._session() as connection:
+                lifecycle = connection.execute(
+                    "SELECT lifecycle FROM image_manifest_revisions WHERE manifest_revision_hash='manifest-a'"
+                ).fetchone()[0]
+                self.assertEqual(lifecycle, "draft")
+
+    def test_image_execution_idempotency_blocks_duplicate_paid_request(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            first = store.begin_image_execution(
+                "article", "manifest-a", "hero", operation="generate_and_validate",
+                idempotency_key="image-key", request_hash="request-hash",
+            )
+            second = store.begin_image_execution(
+                "article", "manifest-a", "hero", operation="generate_and_validate",
+                idempotency_key="image-key", request_hash="request-hash",
+            )
+            self.assertTrue(first["created"])
+            self.assertFalse(second["created"])
+            self.assertTrue(store.finish_image_execution("image-key", "ambiguous_outcome", error={"message": "timeout"}))
+
+    def test_unknown_mfds_rights_puts_essential_product_visual_on_human_hold(self) -> None:
+        identity = app.build_product_identity_set(
+            "베아로반연고", "베아로반연고 식별",
+            [{"collectionProvider": "MFDS DrugPrdtPrmsnInfoService07", "itemName": "베아로반연고", "dosageForm": "연고", "referenceImageUrl": "https://example.test/mfds.png"}],
+        )
+        manifest = app.build_image_manifest_revision(
+            article_id="article", document_revision_id="doc", identity_set=identity,
+            prompts=[{"role": "detail", "scenePurpose": "dosage_form_identity", "sectionId": "sec", "prompt": "제품 식별"}],
+            assets=[], required_body_count=3,
+        )
+        self.assertTrue(manifest["productVisualEssential"])
+        self.assertEqual(manifest["readiness"]["state"], "human_hold")
+        self.assertIn("verified_product_asset_required", manifest["slots"][0]["validation"]["issues"])
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):

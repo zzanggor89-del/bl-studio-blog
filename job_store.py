@@ -269,6 +269,111 @@ class JobStore:
                     PRIMARY KEY(article_id, platform, asset_id),
                     FOREIGN KEY(article_id, asset_id) REFERENCES image_assets(article_id, asset_id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS product_identity_revisions (
+                    article_id TEXT NOT NULL,
+                    identity_revision_hash TEXT NOT NULL,
+                    parent_revision_hash TEXT NOT NULL DEFAULT '',
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    created_at TEXT NOT NULL,
+                    created_by TEXT NOT NULL DEFAULT 'pipeline',
+                    PRIMARY KEY(article_id, identity_revision_hash),
+                    FOREIGN KEY(article_id) REFERENCES articles(article_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS image_manifest_revisions (
+                    article_id TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    parent_manifest_revision_hash TEXT NOT NULL DEFAULT '',
+                    document_revision_hash TEXT NOT NULL,
+                    identity_revision_hash TEXT NOT NULL,
+                    lifecycle TEXT NOT NULL CHECK(lifecycle IN ('draft','active','superseded','abandoned')),
+                    readiness TEXT NOT NULL CHECK(readiness IN ('incomplete','partial','ready','human_hold','failed')),
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    created_at TEXT NOT NULL,
+                    activated_at TEXT NOT NULL DEFAULT '',
+                    superseded_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(article_id, manifest_revision_hash),
+                    FOREIGN KEY(article_id) REFERENCES articles(article_id) ON DELETE CASCADE,
+                    FOREIGN KEY(article_id, identity_revision_hash)
+                        REFERENCES product_identity_revisions(article_id, identity_revision_hash)
+                );
+                CREATE INDEX IF NOT EXISTS idx_image_manifest_readiness
+                    ON image_manifest_revisions(article_id, readiness, lifecycle);
+                CREATE TABLE IF NOT EXISTS manifest_slot_bindings (
+                    article_id TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    slot_id TEXT NOT NULL,
+                    slot_order INTEGER NOT NULL CHECK(slot_order >= 0),
+                    layout_role TEXT NOT NULL CHECK(layout_role IN ('hero','body')),
+                    semantic_intent TEXT NOT NULL,
+                    target_section_id TEXT NOT NULL DEFAULT '',
+                    source_policy TEXT NOT NULL CHECK(source_policy IN ('direct_verified_product_asset','reference_asset','context_only')),
+                    production_mode TEXT NOT NULL CHECK(production_mode IN ('direct_copy','deterministic_composite','generated_scene')),
+                    binding_state TEXT NOT NULL CHECK(binding_state IN ('unbound','validated','rejected','human_hold')),
+                    selected_asset_id TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    PRIMARY KEY(article_id, manifest_revision_hash, slot_id),
+                    FOREIGN KEY(article_id, manifest_revision_hash)
+                        REFERENCES image_manifest_revisions(article_id, manifest_revision_hash) ON DELETE CASCADE
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_manifest_one_hero
+                    ON manifest_slot_bindings(article_id, manifest_revision_hash)
+                    WHERE layout_role='hero';
+                CREATE TABLE IF NOT EXISTS article_active_manifests (
+                    article_id TEXT PRIMARY KEY,
+                    manifest_revision_hash TEXT NOT NULL,
+                    pointer_version INTEGER NOT NULL CHECK(pointer_version >= 1),
+                    activated_at TEXT NOT NULL,
+                    FOREIGN KEY(article_id, manifest_revision_hash)
+                        REFERENCES image_manifest_revisions(article_id, manifest_revision_hash)
+                );
+                CREATE TABLE IF NOT EXISTS image_execution_records (
+                    execution_id TEXT PRIMARY KEY,
+                    article_id TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    slot_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL CHECK(state IN ('pending','running','validated','rejected','human_hold','ambiguous_outcome','failed')),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    asset_id TEXT NOT NULL DEFAULT '',
+                    request_hash TEXT NOT NULL,
+                    error_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(article_id, manifest_revision_hash, slot_id)
+                        REFERENCES manifest_slot_bindings(article_id, manifest_revision_hash, slot_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS platform_render_executions (
+                    article_id TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    platform TEXT NOT NULL CHECK(platform IN ('naver','tistory')),
+                    state TEXT NOT NULL CHECK(state IN ('queued','running','rendered','verified','failed')),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    error_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(article_id, manifest_revision_hash, platform),
+                    FOREIGN KEY(article_id, manifest_revision_hash)
+                        REFERENCES image_manifest_revisions(article_id, manifest_revision_hash) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS outbox_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_key TEXT NOT NULL UNIQUE,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    state TEXT NOT NULL CHECK(state IN ('pending','processing','processed','dead_letter')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at TEXT NOT NULL,
+                    locked_by TEXT NOT NULL DEFAULT '',
+                    locked_at TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_due
+                    ON outbox_events(state, available_at, event_id);
                 CREATE TABLE IF NOT EXISTS human_reviews (
                     review_id TEXT PRIMARY KEY,
                     article_id TEXT NOT NULL,
@@ -722,6 +827,10 @@ class JobStore:
                     str(draft.get("createdAt") or now), now,
                 ),
             )
+            identity = draft.get("productIdentitySet") if isinstance(draft.get("productIdentitySet"), dict) else {}
+            manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+            if identity.get("revisionId") and manifest.get("manifestRevisionId"):
+                self._persist_image_revision_rows(connection, article_id, identity, manifest, now=now)
             connection.execute("DELETE FROM claim_evidence WHERE article_id = ?", (article_id,))
             connection.execute("DELETE FROM claims WHERE article_id = ?", (article_id,))
             connection.execute("DELETE FROM evidence_items WHERE article_id = ?", (article_id,))
@@ -880,10 +989,11 @@ class JobStore:
                 if not asset_id:
                     continue
                 connection.execute(
-                    """INSERT OR REPLACE INTO image_assets(article_id, asset_id,
+                    """INSERT INTO image_assets(article_id, asset_id,
                     concept_id, local_path, semantic_intent, subject, scene_purpose,
                     prompt_hash, perceptual_hash, actual_description, ocr_text, status, payload_json)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(article_id, asset_id) DO NOTHING""",
                     (
                         article_id, asset_id, str(asset.get("conceptId") or ""),
                         str(asset.get("localPath") or asset.get("path") or ""),
@@ -930,6 +1040,424 @@ class JobStore:
             "assets": [_decode(row["payload_json"], {}) for row in asset_rows],
             "placements": placements,
         }
+
+    # ------------------------------------------------------------------
+    # Immutable image revisions, active pointer, render execution, outbox
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _persist_image_revision_rows(
+        connection: sqlite3.Connection,
+        article_id: str,
+        identity: dict[str, Any],
+        manifest: dict[str, Any],
+        *,
+        now: str,
+    ) -> str:
+        identity_hash = str(identity.get("revisionId") or "").strip()
+        manifest_hash = str(manifest.get("manifestRevisionId") or "").strip()
+        if not identity_hash or not manifest_hash:
+            raise ValueError("identity/manifest revision id is required")
+        identity_payload = _json(identity)
+        manifest_payload = _json(manifest)
+        existing_identity = connection.execute(
+            "SELECT payload_json FROM product_identity_revisions WHERE article_id=? AND identity_revision_hash=?",
+            (article_id, identity_hash),
+        ).fetchone()
+        if existing_identity and str(existing_identity["payload_json"]) != identity_payload:
+            raise ValueError("immutable product identity revision payload conflict")
+        connection.execute(
+            """INSERT INTO product_identity_revisions(
+                article_id, identity_revision_hash, parent_revision_hash, schema_version,
+                payload_json, created_at, created_by
+            ) VALUES(?, ?, ?, ?, ?, ?, 'pipeline') ON CONFLICT DO NOTHING""",
+            (
+                article_id, identity_hash, str(identity.get("previousRevisionId") or ""),
+                int(identity.get("schemaVersion") or 1), identity_payload, now,
+            ),
+        )
+        readiness = manifest.get("readiness") if isinstance(manifest.get("readiness"), dict) else {}
+        readiness_state = str(readiness.get("state") or "incomplete")
+        immutable_manifest = {
+            key: value for key, value in manifest.items()
+            if key not in {"pointerVersion", "activatedAt", "supersededAt"}
+        }
+        immutable_manifest.update({"lifecycle": "draft", "readiness": readiness})
+        immutable_manifest_payload = _json(immutable_manifest)
+        existing_manifest = connection.execute(
+            "SELECT payload_json FROM image_manifest_revisions WHERE article_id=? AND manifest_revision_hash=?",
+            (article_id, manifest_hash),
+        ).fetchone()
+        if existing_manifest:
+            existing_payload = _decode(existing_manifest["payload_json"], {})
+            existing_payload["lifecycle"] = "draft"
+            if _json(existing_payload) != immutable_manifest_payload:
+                raise ValueError("immutable image manifest revision payload conflict")
+        connection.execute(
+            """INSERT INTO image_manifest_revisions(
+                article_id, manifest_revision_hash, parent_manifest_revision_hash,
+                document_revision_hash, identity_revision_hash, lifecycle, readiness,
+                payload_json, created_at
+            ) VALUES(?, ?, ?, ?, ?, 'draft', ?, ?, ?) ON CONFLICT DO NOTHING""",
+            (
+                article_id, manifest_hash, str(manifest.get("previousManifestRevisionId") or ""),
+                str(manifest.get("documentRevisionId") or ""), identity_hash,
+                readiness_state, immutable_manifest_payload, now,
+            ),
+        )
+        for slot_order, slot in enumerate(manifest.get("slots") or []):
+            if not isinstance(slot, dict):
+                continue
+            slot_id = str(slot.get("slotId") or "").strip()
+            if not slot_id:
+                raise ValueError("manifest slot id is required")
+            binding = slot.get("selectedBinding") if isinstance(slot.get("selectedBinding"), dict) else {}
+            execution_state = str(slot.get("executionState") or "pending")
+            binding_state = (
+                "human_hold" if (slot.get("validation") or {}).get("visual") == "human_hold"
+                else "rejected" if execution_state == "rejected"
+                else "validated" if binding.get("assetId") and execution_state == "validated"
+                else "unbound"
+            )
+            connection.execute(
+                """INSERT INTO manifest_slot_bindings(
+                    article_id, manifest_revision_hash, slot_id, slot_order, layout_role,
+                    semantic_intent, target_section_id, source_policy, production_mode,
+                    binding_state, selected_asset_id, payload_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                (
+                    article_id, manifest_hash, slot_id, slot_order,
+                    str(slot.get("layoutRole") or "body"), str(slot.get("semanticIntent") or "context"),
+                    str(slot.get("sectionId") or ""), str(slot.get("sourcePolicy") or slot.get("sourceAssetMode") or "context_only"),
+                    str(slot.get("productionMode") or "generated_scene"), binding_state,
+                    str(binding.get("assetId") or ""), _json(slot),
+                ),
+            )
+        return manifest_hash
+
+    def persist_image_revision(
+        self, article_id: str, identity: dict[str, Any], manifest: dict[str, Any]
+    ) -> str:
+        now = _now_iso()
+        with self._lock, self._session() as connection:
+            return self._persist_image_revision_rows(connection, str(article_id), identity, manifest, now=now)
+
+    def update_image_projection(
+        self, article_id: str, identity: dict[str, Any], manifest: dict[str, Any]
+    ) -> bool:
+        with self._lock, self._session() as connection:
+            row = connection.execute("SELECT metadata_json FROM articles WHERE article_id=?", (str(article_id),)).fetchone()
+            if not row:
+                return False
+            metadata = _decode(row["metadata_json"], {})
+            metadata["productIdentitySet"] = identity
+            metadata["imageManifest"] = manifest
+            metadata["representativeAssetId"] = next((
+                str(((slot.get("selectedBinding") or {}).get("assetId") or ""))
+                for slot in (manifest.get("slots") or []) if slot.get("layoutRole") == "hero"
+            ), "")
+            result = connection.execute(
+                "UPDATE articles SET metadata_json=?, updated_at=? WHERE article_id=?",
+                (_json(metadata), _now_iso(), str(article_id)),
+            )
+            return result.rowcount == 1
+
+    def activate_image_revision(
+        self,
+        article_id: str,
+        manifest_revision_hash: str,
+        *,
+        expected_pointer_version: int | None = None,
+        expected_previous_manifest_hash: str | None = None,
+        platforms: Iterable[str] = ("naver", "tistory"),
+    ) -> dict[str, Any]:
+        """Atomically CAS the active READY manifest and enqueue platform renders."""
+        article_id = str(article_id or "").strip()
+        manifest_revision_hash = str(manifest_revision_hash or "").strip()
+        now = _now_iso()
+        with self._lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                manifest_row = connection.execute(
+                    """SELECT readiness, lifecycle, document_revision_hash, payload_json
+                    FROM image_manifest_revisions WHERE article_id=? AND manifest_revision_hash=?""",
+                    (article_id, manifest_revision_hash),
+                ).fetchone()
+                if not manifest_row:
+                    raise ValueError("image manifest revision not found")
+                if str(manifest_row["readiness"]) != "ready":
+                    raise ValueError("READY가 아닌 이미지 manifest는 활성화할 수 없습니다.")
+                slot_rows = connection.execute(
+                    """SELECT layout_role, binding_state, selected_asset_id
+                    FROM manifest_slot_bindings WHERE article_id=? AND manifest_revision_hash=?""",
+                    (article_id, manifest_revision_hash),
+                ).fetchall()
+                manifest_payload = _decode(manifest_row["payload_json"], {})
+                required_body = max(3, int(((manifest_payload.get("coveragePolicy") or {}).get("requiredBodyCount") or 3)))
+                hero_count = sum(str(row["layout_role"]) == "hero" for row in slot_rows)
+                body_count = sum(str(row["layout_role"]) == "body" for row in slot_rows)
+                invalid_bindings = [
+                    row for row in slot_rows
+                    if str(row["binding_state"]) != "validated" or not str(row["selected_asset_id"] or "")
+                ]
+                if hero_count != 1 or body_count < required_body or invalid_bindings:
+                    raise ValueError("manifest slot coverage/binding constraint failed")
+                article_row = connection.execute(
+                    "SELECT current_revision_hash FROM articles WHERE article_id=?", (article_id,)
+                ).fetchone()
+                if not article_row:
+                    raise ValueError("article not found")
+                document_hash = str(manifest_row["document_revision_hash"] or "")
+                current_hash = str(article_row["current_revision_hash"] or "")
+                if document_hash and current_hash and document_hash != current_hash:
+                    raise ValueError("document revision changed before image activation")
+                pointer = connection.execute(
+                    "SELECT manifest_revision_hash, pointer_version FROM article_active_manifests WHERE article_id=?",
+                    (article_id,),
+                ).fetchone()
+                current_version = int(pointer["pointer_version"]) if pointer else 0
+                if expected_pointer_version is not None and int(expected_pointer_version) != current_version:
+                    raise RuntimeError("concurrent image manifest activation")
+                previous_hash = str(pointer["manifest_revision_hash"] or "") if pointer else ""
+                if previous_hash == manifest_revision_hash:
+                    connection.commit()
+                    return self.active_image_revision(article_id)
+                if expected_previous_manifest_hash is not None and str(expected_previous_manifest_hash) != previous_hash:
+                    raise RuntimeError("concurrent image manifest activation")
+                if previous_hash and previous_hash != manifest_revision_hash:
+                    connection.execute(
+                        """UPDATE image_manifest_revisions SET lifecycle='superseded', superseded_at=?
+                        WHERE article_id=? AND manifest_revision_hash=? AND lifecycle='active'""",
+                        (now, article_id, previous_hash),
+                    )
+                connection.execute(
+                    """UPDATE image_manifest_revisions SET lifecycle='active', activated_at=?
+                    WHERE article_id=? AND manifest_revision_hash=? AND readiness='ready'""",
+                    (now, article_id, manifest_revision_hash),
+                )
+                if pointer:
+                    result = connection.execute(
+                        """UPDATE article_active_manifests
+                        SET manifest_revision_hash=?, pointer_version=pointer_version+1, activated_at=?
+                        WHERE article_id=? AND pointer_version=?""",
+                        (manifest_revision_hash, now, article_id, current_version),
+                    )
+                    if result.rowcount != 1:
+                        raise RuntimeError("concurrent image manifest activation")
+                    pointer_version = current_version + 1
+                else:
+                    connection.execute(
+                        """INSERT INTO article_active_manifests(
+                        article_id, manifest_revision_hash, pointer_version, activated_at
+                        ) VALUES(?, ?, 1, ?)""",
+                        (article_id, manifest_revision_hash, now),
+                    )
+                    pointer_version = 1
+                for platform in dict.fromkeys(str(item) for item in platforms if str(item) in {"naver", "tistory"}):
+                    event_key = f"render:{article_id}:{manifest_revision_hash}:{platform}"
+                    connection.execute(
+                        """INSERT INTO platform_render_executions(
+                            article_id, manifest_revision_hash, platform, state, attempt_count,
+                            idempotency_key, error_json, created_at, updated_at
+                        ) VALUES(?, ?, ?, 'queued', 0, ?, '{}', ?, ?) ON CONFLICT DO NOTHING""",
+                        (article_id, manifest_revision_hash, platform, event_key, now, now),
+                    )
+                    connection.execute(
+                        """INSERT INTO outbox_events(
+                            event_key, event_type, payload_json, state, attempts, available_at,
+                            created_at, updated_at
+                        ) VALUES(?, 'platform_render_requested', ?, 'pending', 0, ?, ?, ?)
+                        ON CONFLICT(event_key) DO NOTHING""",
+                        (event_key, _json({"articleId": article_id, "manifestRevisionId": manifest_revision_hash, "platform": platform}), now, now, now),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+        active = self.active_image_revision(article_id)
+        active["pointerVersion"] = pointer_version
+        return active
+
+    def active_image_revision(self, article_id: str) -> dict[str, Any]:
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                """SELECT m.payload_json, p.pointer_version, p.activated_at
+                FROM article_active_manifests p JOIN image_manifest_revisions m
+                  ON m.article_id=p.article_id AND m.manifest_revision_hash=p.manifest_revision_hash
+                WHERE p.article_id=?""",
+                (str(article_id),),
+            ).fetchone()
+        if not row:
+            return {}
+        manifest = _decode(row["payload_json"], {})
+        manifest["lifecycle"] = "active"
+        manifest["pointerVersion"] = int(row["pointer_version"])
+        manifest["activatedAt"] = str(row["activated_at"] or "")
+        return manifest
+
+    def transition_platform_render(
+        self, article_id: str, manifest_revision_hash: str, platform: str, state: str, *, error: dict[str, Any] | None = None
+    ) -> bool:
+        if state not in {"queued", "running", "rendered", "verified", "failed"}:
+            raise ValueError("invalid platform render state")
+        with self._lock, self._session() as connection:
+            result = connection.execute(
+                """UPDATE platform_render_executions SET state=?,
+                attempt_count=attempt_count+CASE WHEN ?='running' THEN 1 ELSE 0 END,
+                error_json=?, updated_at=?
+                WHERE article_id=? AND manifest_revision_hash=? AND platform=?""",
+                (state, state, _json(error), _now_iso(), article_id, manifest_revision_hash, platform),
+            )
+            return result.rowcount == 1
+
+    def begin_image_execution(
+        self,
+        article_id: str,
+        manifest_revision_hash: str,
+        slot_id: str,
+        *,
+        operation: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        execution_id = str(uuid.uuid4())
+        with self._lock, self._session() as connection:
+            inserted = connection.execute(
+                """INSERT INTO image_execution_records(
+                    execution_id, article_id, manifest_revision_hash, slot_id, operation,
+                    idempotency_key, state, attempt_count, asset_id, request_hash,
+                    error_json, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, 'running', 1, '', ?, '{}', ?, ?)
+                ON CONFLICT(idempotency_key) DO NOTHING""",
+                (execution_id, article_id, manifest_revision_hash, slot_id, operation, idempotency_key, request_hash, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM image_execution_records WHERE idempotency_key=?", (idempotency_key,)
+            ).fetchone()
+        item = dict(row) if row else {}
+        item["created"] = bool(inserted.rowcount) if row else False
+        return item
+
+    def finish_image_execution(
+        self,
+        idempotency_key: str,
+        state: str,
+        *,
+        asset_id: str = "",
+        error: dict[str, Any] | None = None,
+    ) -> bool:
+        if state not in {"validated", "rejected", "human_hold", "ambiguous_outcome", "failed"}:
+            raise ValueError("invalid image execution state")
+        with self._lock, self._session() as connection:
+            result = connection.execute(
+                """UPDATE image_execution_records SET state=?, asset_id=?, error_json=?, updated_at=?
+                WHERE idempotency_key=? AND state IN ('pending','running')""",
+                (state, str(asset_id), _json(error), _now_iso(), str(idempotency_key)),
+            )
+            return result.rowcount == 1
+
+    def claim_outbox_event(self, worker_id: str) -> dict[str, Any]:
+        """Lease one due event. Replays are idempotent by unique event_key."""
+        now = _now_iso()
+        with self._lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """SELECT * FROM outbox_events
+                    WHERE state='pending' AND available_at<=?
+                    ORDER BY event_id LIMIT 1""",
+                    (now,),
+                ).fetchone()
+                if not row:
+                    connection.commit()
+                    return {}
+                updated = connection.execute(
+                    """UPDATE outbox_events SET state='processing', locked_by=?, locked_at=?,
+                    attempts=attempts+1, updated_at=? WHERE event_id=? AND state='pending'""",
+                    (str(worker_id), now, now, int(row["event_id"])),
+                )
+                if updated.rowcount != 1:
+                    connection.rollback()
+                    return {}
+                connection.commit()
+                item = dict(row)
+                item["payload"] = _decode(item.pop("payload_json", "{}"), {})
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                return item
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+
+    def finish_outbox_event(
+        self, event_id: int, *, success: bool, error: str = "", retryable: bool = True, max_attempts: int = 5
+    ) -> bool:
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                "SELECT attempts FROM outbox_events WHERE event_id=? AND state='processing'", (int(event_id),)
+            ).fetchone()
+            if not row:
+                return False
+            attempts = int(row["attempts"] or 0)
+            state = "processed" if success else "pending" if retryable and attempts < max_attempts else "dead_letter"
+            available_at = (
+                datetime.now(timezone.utc).astimezone() + timedelta(seconds=min(3600, 2 ** min(attempts, 10)))
+            ).isoformat(timespec="seconds")
+            result = connection.execute(
+                """UPDATE outbox_events SET state=?, available_at=?, locked_by='', locked_at='',
+                last_error=?, updated_at=? WHERE event_id=? AND state='processing'""",
+                (state, available_at, str(error)[:1000], _now_iso(), int(event_id)),
+            )
+            return result.rowcount == 1
+
+    def complete_outbox_event(self, event_key: str) -> bool:
+        with self._lock, self._session() as connection:
+            result = connection.execute(
+                """UPDATE outbox_events SET state='processed', locked_by='', locked_at='',
+                updated_at=? WHERE event_key=? AND state<>'processed'""",
+                (_now_iso(), str(event_key)),
+            )
+            return result.rowcount == 1
+
+    def backfill_image_revisions(self) -> dict[str, int]:
+        """Idempotently import compatibility metadata; evidence tables are untouched."""
+        imported = active = skipped = 0
+        with self._lock, self._session() as connection:
+            rows = connection.execute("SELECT article_id, metadata_json FROM articles").fetchall()
+            for row in rows:
+                metadata = _decode(row["metadata_json"], {})
+                identity = metadata.get("productIdentitySet") if isinstance(metadata.get("productIdentitySet"), dict) else {}
+                manifest = metadata.get("imageManifest") if isinstance(metadata.get("imageManifest"), dict) else {}
+                if not identity.get("revisionId") or not manifest.get("manifestRevisionId"):
+                    skipped += 1
+                    continue
+                self._persist_image_revision_rows(connection, str(row["article_id"]), identity, manifest, now=_now_iso())
+                imported += 1
+        for row in rows:
+            metadata = _decode(row["metadata_json"], {})
+            identity = metadata.get("productIdentitySet") if isinstance(metadata.get("productIdentitySet"), dict) else {}
+            manifest = metadata.get("imageManifest") if isinstance(metadata.get("imageManifest"), dict) else {}
+            legacy_mfds_rights = any(
+                str(((asset.get("publicationRights") or {}).get("basis") or "")) == "operator_policy_mfds"
+                for subject in (identity.get("subjects") or []) if isinstance(subject, dict)
+                for asset in (subject.get("officialAssets") or []) if isinstance(asset, dict)
+            )
+            if legacy_mfds_rights:
+                continue
+            if manifest.get("manifestRevisionId") and (manifest.get("readiness") or {}).get("state") == "ready":
+                try:
+                    self.activate_image_revision(str(row["article_id"]), str(manifest["manifestRevisionId"]), expected_pointer_version=0)
+                    active += 1
+                except RuntimeError:
+                    pass
+                except ValueError:
+                    pass
+        return {"imported": imported, "activated": active, "skipped": skipped}
 
     def find_near_duplicate_images(self, perceptual_hash: str, *, exclude_article_id: str = "", max_distance: int = 6, limit: int = 20) -> list[dict[str, Any]]:
         """Return previously persisted images that are visually near-identical.

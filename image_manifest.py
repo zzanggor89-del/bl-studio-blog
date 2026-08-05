@@ -107,13 +107,13 @@ def _container(source: dict[str, Any], physical_form: str) -> str:
 
 def _publication_rights(source: dict[str, Any], *, local_asset: bool, mfds: bool) -> dict[str, Any]:
     explicit = _clean(source.get("publicationRights") or source.get("licenseStatus")).lower()
-    allowed = local_asset or mfds or explicit in {"allowed", "approved", "licensed", "operator_owned"}
+    allowed = local_asset or explicit in {"allowed", "approved", "licensed", "operator_owned"}
     return {
         "status": "allowed" if allowed else "unknown",
         "basis": (
             "operator_uploaded"
             if local_asset
-            else "operator_policy_mfds"
+            else "official_source_rights_unverified"
             if mfds
             else explicit or "not_verified"
         ),
@@ -282,6 +282,20 @@ def build_image_manifest_revision(
     verified_assets = _verified_assets(identity_set)
     subjects = identity_set.get("subjects") or []
     physical_form = _clean((subjects[0] if subjects else {}).get("physicalForm")) or "unknown"
+    def visual_identity_required(item: dict[str, Any]) -> bool:
+        if _clean(item.get("role") or item.get("assetRole")).lower() in {"representative", "cover", "hero"}:
+            return False
+        intent = _semantic_intent(item, hero=False)
+        if intent == "product_identity":
+            return True
+        corpus = " ".join(_clean(item.get(key)).lower() for key in ("slotId", "scenePurpose", "section", "prompt"))
+        return intent == "comparison" and any(
+            term in corpus for term in ("paired_identity", "dosage_form", "외형", "모양", "제형", "식별", "package", "appearance")
+        )
+
+    product_visual_essential = any(
+        visual_identity_required(item) for item in prompts if isinstance(item, dict)
+    )
     slots: list[dict[str, Any]] = []
     for index, raw in enumerate(item for item in prompts if isinstance(item, dict)):
         legacy_role = _clean(raw.get("role") or raw.get("assetRole"))
@@ -342,6 +356,12 @@ def build_image_manifest_revision(
                 "bindingRevisionId": _stable_id("imagebinding", [slot_id, asset_id, document_revision_id]),
                 "immutableAsset": True,
             }
+        if not hero and visual_identity_required(raw) and not verified_assets:
+            execution_state = "human_hold"
+            validation["source"] = "human_hold"
+            validation["visual"] = "human_hold"
+            validation["issues"].append("verified_product_asset_required")
+            fallback_reason = "product_visual_essential_without_publishable_asset"
         compatibility_role = "hero" if hero else semantic_intent
         slots.append({
             "slotId": slot_id,
@@ -369,6 +389,7 @@ def build_image_manifest_revision(
         "articleId": _clean(article_id),
         "documentRevisionId": _clean(document_revision_id),
         "identityRevisionId": _clean(identity_set.get("revisionId")),
+        "productVisualEssential": product_visual_essential,
         "coveragePolicy": {"requiredHeroCount": 1, "requiredBodyCount": max(3, int(required_body_count or 3))},
         "slots": slots,
     }
@@ -411,7 +432,7 @@ def image_manifest_readiness(manifest: dict[str, Any]) -> dict[str, Any]:
     coverage_complete = len(hero) == required_hero and len(body) >= required_body and len(bound) == len(slots)
     if rejected or placement_failures:
         state = "failed"
-    elif coverage_complete and holds:
+    elif holds:
         state = "human_hold"
     elif coverage_complete:
         state = "ready"
@@ -442,6 +463,8 @@ def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str
         source_asset = slot.get("sourceAsset")
         urls = source_asset if isinstance(source_asset, list) else [source_asset] if isinstance(source_asset, str) and source_asset.startswith(("http://", "https://")) else []
         legacy.update({
+            "articleId": manifest.get("articleId"),
+            "manifestRevisionId": manifest.get("manifestRevisionId"),
             "manifestSlotId": slot.get("slotId"),
             "sourceAssetMode": mode,
             "sourceAssetRequired": mode == "direct_verified_product_asset",
@@ -478,17 +501,3 @@ def image_manifest_representative_asset_id(manifest: dict[str, Any]) -> str:
         ),
         "",
     )
-
-
-def activate_image_manifest(
-    manifest: dict[str, Any],
-    *,
-    expected_previous_revision_id: str = "",
-) -> dict[str, Any]:
-    readiness = image_manifest_readiness(manifest)
-    if not readiness.get("ready"):
-        raise ValueError("READY가 아닌 이미지 manifest는 활성화할 수 없습니다.")
-    actual_previous = _clean(manifest.get("previousManifestRevisionId"))
-    if expected_previous_revision_id and actual_previous != _clean(expected_previous_revision_id):
-        raise ValueError("이미지 manifest 활성 revision 경쟁이 감지되었습니다.")
-    return {**manifest, "lifecycle": "active", "readiness": readiness}

@@ -1712,49 +1712,6 @@ function markdownBlocks(markdown) {
   return blocks.slice(0, 90);
 }
 
-function imageAnchorTokens(value) {
-  const stop = new Set(['본문','내용','핵심','정리','방법','기준','단계','주의사항','자주','묻는','질문','faq','이미지','장면','모습','관련','위한','대한','실제','일상','관리']);
-  return [...new Set((String(value || '').toLowerCase().match(/[가-힣]{2,}|[a-z]{3,}|\d+/g) || []).filter((token) => !stop.has(token)))];
-}
-
-function semanticImageAnchors(blocks, images, keyword = '') {
-  const contexts = [];
-  let current = null;
-  blocks.forEach((block) => {
-    if (block.kind === 'heading') {
-      current = {heading:block.text.trim(), text:block.text.trim()};
-      contexts.push(current);
-    } else if (current) current.text += ` ${block.text || ''}`;
-  });
-  const usedHeadings = new Set();
-  return images.map((image, index) => {
-    const section = String(image.section || '').replace(/\s+/g, ' ').trim();
-    const exact = contexts.find((item) => {
-      const candidate = item.heading.replace(/\s+/g, ' ').trim();
-      return section && !usedHeadings.has(item.heading) && (candidate === section || candidate.includes(section) || section.includes(candidate));
-    });
-    let target = exact?.heading || '';
-    if (!target) {
-      const source = [section, image.alt, image.scene, ...(image.visualSubjects || []), keyword].join(' ');
-      const sourceTokens = imageAnchorTokens(source);
-      const ranked = contexts.map((item, contextIndex) => {
-        const headingTokens = imageAnchorTokens(item.heading);
-        const contextTokens = new Set(imageAnchorTokens(item.text));
-        const score = sourceTokens.reduce((sum, token) => sum + (contextTokens.has(token) ? 2 : 0) + (headingTokens.includes(token) ? 3 : 0), 0);
-        return {item, contextIndex, score};
-      }).sort((a, b) => (b.score - a.score) || (a.contextIndex - b.contextIndex));
-      const semantic = ranked.find((entry) => entry.score > 0 && !usedHeadings.has(entry.item.heading));
-      target = semantic?.item.heading || '';
-    }
-    if (!target && contexts.length) {
-      const evenlySpaced = Math.min(contexts.length - 1, Math.max(0, Math.round(((index + 1) * contexts.length) / (images.length + 1)) - 1));
-      target = contexts[evenlySpaced].heading;
-    }
-    if (target) usedHeadings.add(target);
-    return {file:image.file, section:image.section || '', alt:image.alt || image.section || keyword, targetText:target, aiGenerated:image.aiGenerated !== false};
-  });
-}
-
 function structuredEditorBlocks(documentModel) {
   const output = [];
   const add = (source, suffix, payload) => output.push({
@@ -1812,6 +1769,7 @@ function contractImages(draft) {
     });
   const placements = new Map((draft.imagePlacementsV2 || []).map((item) => [String(item.assetId || ''), item]));
   const manifestSlots = Array.isArray(draft.imageManifest?.slots) ? draft.imageManifest.slots : [];
+  if (!manifestSlots.length) throw new Error('활성 이미지 manifest가 없어 에디터 패키지를 만들 수 없습니다.');
   const manifestAssets = manifestSlots.map((slot) => {
     const assetId = String(slot?.selectedBinding?.assetId || '');
     const asset = assetsById.get(assetId);
@@ -1830,8 +1788,7 @@ function contractImages(draft) {
       isRepresentative:slot.layoutRole === 'hero',
     };
   }).filter(Boolean);
-  const assets = manifestSlots.length ? manifestAssets : [...assetsById.values()];
-  return assets.map((asset) => {
+  return manifestAssets.map((asset) => {
     const assetId = String(asset.assetId || asset.id || '');
     const placement = placements.get(assetId) || {};
     return {...asset, ...placement, id:asset.id || assetId, assetId, file:asset.file || asset.localPath || asset.path || '', sectionId:placement.targetSectionId || asset.sectionId || ''};
@@ -1846,16 +1803,17 @@ function buildEditorPackage(draft) {
   // Low-fit, orphaned, or unverified assets remain in the review inspector but
   // never enter a live editor package.
   const images = contractImages(draft);
+  const hasManifest = Array.isArray(draft.imageManifest?.slots) && draft.imageManifest.slots.length > 0;
   const manifestHeroId = String((draft.imageManifest?.slots || []).find((slot) => slot?.layoutRole === 'hero')?.selectedBinding?.assetId || '');
   const representativeId = manifestHeroId || String(draft.representativeAssetId || '');
   const representative = images.find((image) => String(image.assetId || image.id || '') === representativeId)
     || images.find((image) => image.isRepresentative === true || ['representative','cover'].includes(String(image.role || image.assetRole || '').toLowerCase()));
   const bodyImages = images.filter((image) => image !== representative);
-  const semanticAnchors = semanticImageAnchors(blocks, bodyImages, draft.keyword || '');
+  if (hasManifest && !representative) throw new Error('활성 이미지 manifest의 대표 이미지 binding을 찾지 못했습니다.');
   const bodyAnchors = bodyImages.map((image) => {
     const exactBlock = image.sectionId ? blocks.find((block) => block.kind === 'heading' && block.sectionId === image.sectionId) : null;
-    const fallback = semanticAnchors.find((item) => item.file === image.file) || {};
-    return {assetId:image.assetId || image.id || '', file:image.file, sectionId:image.sectionId || '', afterBlockId:image.afterBlockId || '', section:image.section || '', alt:image.alt || image.section || draft.keyword || '', targetText:exactBlock?.text.trim() || fallback.targetText || '', aiGenerated:image.aiGenerated !== false};
+    if (hasManifest && !exactBlock) throw new Error(`이미지 manifest sectionId가 현재 문서에 없습니다: ${image.sectionId || '(empty)'}`);
+    return {assetId:image.assetId || image.id || '', file:image.file, sectionId:image.sectionId || '', afterBlockId:image.afterBlockId || '', section:image.section || '', alt:image.alt || image.section || draft.keyword || '', targetText:exactBlock?.text.trim() || '', aiGenerated:image.aiGenerated !== false};
   });
   const representativeAnchor = representative ? {
     assetId:representative.assetId || representative.id || '',
