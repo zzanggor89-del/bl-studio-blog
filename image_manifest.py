@@ -293,7 +293,7 @@ def build_image_manifest_revision(
             term in corpus for term in ("paired_identity", "dosage_form", "외형", "모양", "제형", "식별", "package", "appearance")
         )
 
-    product_visual_essential = any(
+    product_visual_essential = bool(verified_assets) and any(
         visual_identity_required(item) for item in prompts if isinstance(item, dict)
     )
     slots: list[dict[str, Any]] = []
@@ -302,6 +302,13 @@ def build_image_manifest_revision(
         hero = legacy_role in {"representative", "cover", "hero"} or raw.get("isRepresentative") is True
         layout_role = "hero" if hero else "body"
         semantic_intent = _semantic_intent(raw, hero=hero)
+        requested_semantic_intent = semantic_intent
+        missing_identity_asset = not hero and visual_identity_required(raw) and not verified_assets
+        if missing_identity_asset:
+            # A product identity slot is only truthful when a publishable, verified
+            # source asset exists.  Otherwise fulfil the section with a context
+            # scene instead of blocking the article or asking AI to invent a pack.
+            semantic_intent = "context"
         slot_id = _clean(raw.get("manifestSlotId") or raw.get("slotId")) or _stable_id(
             "imageslot", [article_id, document_revision_id, index, layout_role, semantic_intent, raw.get("sectionId")]
         )
@@ -332,8 +339,8 @@ def build_image_manifest_revision(
             source_mode = "direct_verified_product_asset"
             source_asset = [item.get("asset") for item in verified_assets[:2]]
             production_mode = "deterministic_composite"
-        elif not hero and semantic_intent == "product_identity":
-            fallback_reason = "verified_product_asset_missing"
+        elif missing_identity_asset:
+            fallback_reason = "verified_product_asset_missing_context_fallback"
         candidate = asset_by_slot.get(slot_id) or asset_by_role.get(legacy_role)
         selected_binding = None
         execution_state = "pending"
@@ -366,18 +373,13 @@ def build_image_manifest_revision(
                 "bindingRevisionId": _stable_id("imagebinding", [slot_id, asset_id, document_revision_id]),
                 "immutableAsset": True,
             }
-        if not hero and visual_identity_required(raw) and not verified_assets:
-            execution_state = "human_hold"
-            validation["source"] = "human_hold"
-            validation["visual"] = "human_hold"
-            validation["issues"].append("verified_product_asset_required")
-            fallback_reason = "product_visual_essential_without_publishable_asset"
         compatibility_role = "hero" if hero else semantic_intent
         slots.append({
             "slotId": slot_id,
             "role": compatibility_role,
             "layoutRole": layout_role,
             "semanticIntent": semantic_intent,
+            "requestedSemanticIntent": requested_semantic_intent,
             "sectionId": "" if hero else _clean(raw.get("sectionId")),
             "subjectRefs": [item.get("subjectId") for item in subjects if item.get("subjectId")],
             "productType": physical_form,
@@ -453,6 +455,7 @@ def image_manifest_readiness(manifest: dict[str, Any]) -> dict[str, Any]:
     return {
         "state": state,
         "ready": state == "ready",
+        "coverageComplete": coverage_complete,
         "requiredHeroCount": required_hero,
         "requiredBodyCount": required_body,
         "heroCount": len(hero),
@@ -489,6 +492,22 @@ def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str
             legacy["referenceImagePageUrls"] = []
             legacy["referenceProvenance"] = ""
             legacy["productIdentityMode"] = "context_without_recreated_product"
+        if str(slot.get("fallbackReason") or "").endswith("context_fallback"):
+            legacy["role"] = "context"
+            legacy["semanticIntent"] = "context"
+            legacy["visualIntent"] = "context"
+            legacy["scenePurpose"] = "context_without_product"
+            legacy["prompt"] = (
+                f"{str(slot.get('prompt') or legacy.get('prompt') or '').strip()} "
+                "Verified product artwork is unavailable. Show only a truthful editorial context "
+                "scene for this section, such as a usage checklist, consultation, hygiene tools, "
+                "or storage environment. Do not show any medicine package, tube, bottle, tablet, "
+                "capsule, logo, brand name, label, or invented product."
+            ).strip()
+            legacy["negativePrompt"] = (
+                f"{str(slot.get('negativePrompt') or '').strip()}, fake package, invented label, "
+                "unbranded tube, medicine bottle, product mockup, logo, brand text"
+            ).strip(", ")
         prompts.append(legacy)
     return prompts
 

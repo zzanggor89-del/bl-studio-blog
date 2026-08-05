@@ -5654,12 +5654,24 @@ class ImageManifestRevisionTests(unittest.TestCase):
         )
         self.assertEqual(complete["readiness"]["state"], "ready")
         self.assertTrue(complete["readiness"]["ready"])
+        self.assertTrue(complete["readiness"]["coverageComplete"])
 
     def test_keyword_job_marks_blocked_platforms_blocked_not_completed(self) -> None:
         source = inspect.getsource(app._run_keyword_pipeline_job)
         self.assertIn("blocked_platforms", source)
         self.assertIn('status="blocked"', source)
         self.assertLess(source.index("elif blocked_platforms"), source.rindex('status="completed"'))
+
+    def test_keyword_job_marks_complete_image_review_as_waiting_review(self) -> None:
+        source = inspect.getsource(app._run_keyword_pipeline_job)
+        self.assertIn("review_platforms", source)
+        self.assertIn('status="waiting_review"', source)
+        self.assertIn("이미지 생성 완료 · 시각 검토 대기", source)
+
+    def test_slot_repair_can_start_from_held_draft_manifest(self) -> None:
+        source = inspect.getsource(app.update_draft_image)
+        self.assertIn('draft.get("imageManifest")', source)
+        self.assertIn("activation still happens only after", source)
 
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -5925,19 +5937,28 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertTrue(store.finish_outbox_event(first["event_id"], success=False, error="invalid section", retryable=False))
             self.assertEqual(store.claim_outbox_event_by_key(event_key, "worker-3")["state"], "dead_letter")
 
-    def test_unknown_mfds_rights_puts_essential_product_visual_on_human_hold(self) -> None:
+    def test_unknown_mfds_rights_downgrades_product_identity_to_context(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고", "베아로반연고 식별",
             [{"collectionProvider": "MFDS DrugPrdtPrmsnInfoService07", "itemName": "베아로반연고", "dosageForm": "연고", "referenceImageUrl": "https://example.test/mfds.png"}],
         )
+        prompts = [{"role": "detail", "scenePurpose": "dosage_form_identity", "sectionId": "sec", "prompt": "제품 식별"}]
         manifest = app.build_image_manifest_revision(
             article_id="article", document_revision_id="doc", identity_set=identity,
-            prompts=[{"role": "detail", "scenePurpose": "dosage_form_identity", "sectionId": "sec", "prompt": "제품 식별"}],
+            prompts=prompts,
             assets=[], required_body_count=3,
         )
-        self.assertTrue(manifest["productVisualEssential"])
-        self.assertEqual(manifest["readiness"]["state"], "human_hold")
-        self.assertIn("verified_product_asset_required", manifest["slots"][0]["validation"]["issues"])
+        slot = manifest["slots"][0]
+        self.assertFalse(manifest["productVisualEssential"])
+        self.assertEqual(slot["requestedSemanticIntent"], "product_identity")
+        self.assertEqual(slot["semanticIntent"], "context")
+        self.assertEqual(slot["sourceAssetMode"], "context_only")
+        self.assertEqual(slot["fallbackReason"], "verified_product_asset_missing_context_fallback")
+        self.assertNotIn("verified_product_asset_required", slot["validation"]["issues"])
+        generated_prompt = app.image_manifest_generation_prompts(manifest)[0]
+        self.assertEqual(generated_prompt["scenePurpose"], "context_without_product")
+        self.assertEqual(generated_prompt["productIdentityMode"], "context_without_recreated_product")
+        self.assertIn("Do not show any medicine package", generated_prompt["prompt"])
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):

@@ -16609,7 +16609,18 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
                     )
             active_manifest = JOB_STORE.active_image_revision(draft_id)
             if not active_manifest:
-                raise ValueError("활성 이미지 manifest가 없어 해당 슬롯만 안전하게 재생성할 수 없습니다.")
+                draft_manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+                if (
+                    str(draft_manifest.get("articleId") or "") == draft_id
+                    and str(draft_manifest.get("manifestRevisionId") or "")
+                ):
+                    # A complete manifest can legitimately be held for this very
+                    # slot's visual review.  Use that immutable draft revision as
+                    # the repair base; activation still happens only after the
+                    # repaired revision passes readiness.
+                    active_manifest = draft_manifest
+                else:
+                    raise ValueError("재생성 기준 이미지 manifest가 없어 해당 슬롯만 안전하게 재생성할 수 없습니다.")
             identity_set = draft.get("productIdentitySet") if isinstance(draft.get("productIdentitySet"), dict) else build_product_identity_set(
                 str(draft.get("keyword") or ""), str(draft.get("title") or ""), list(draft.get("sources") or []),
             )
@@ -17125,13 +17136,17 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
             draft.pop("imagePreparationBlocked", None)
         draft = enrich_draft(draft)
         manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
-        manifest_readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
+        manifest_readiness = image_manifest_readiness(manifest) if manifest else {
+            "state": "incomplete", "ready": False, "coverageComplete": False,
+        }
         draft["imageManifestReadiness"] = manifest_readiness
-        # Manifest readiness is the single activation authority.  The legacy
-        # image-package result remains diagnostic only.
-        image_package["complete"] = bool(manifest_readiness.get("ready"))
+        # Coverage and review readiness are separate facts.  A complete set that
+        # needs a visual decision must never be reported as missing images.
+        image_package["complete"] = bool(manifest_readiness.get("coverageComplete"))
+        image_package["reviewRequired"] = manifest_readiness.get("state") == "human_hold"
+        image_package["reviewSlotIds"] = list(manifest_readiness.get("humanHoldSlotIds") or [])
         image_package["manifestReadiness"] = manifest_readiness
-        if not manifest_readiness.get("ready"):
+        if not image_package.get("complete"):
             draft["imagePreparationBlocked"] = True
         else:
             draft.pop("imagePreparationBlocked", None)
@@ -17145,6 +17160,11 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     platforms: dict[str, Any] = {}
     queue_items: list[dict[str, Any]] = []
     shared_schedule_at = str(payload.get("scheduleAt") or "").strip() or next_schedule_slot()
+    image_review_required = bool(image_package.get("reviewRequired"))
+    review_message = (
+        f"이미지 {int(image_package.get('representativeCount') or 1) + int(image_package.get('bodyImageCount') or 3)}장 생성 완료 · "
+        f"본문 이미지 {len(image_package.get('reviewSlotIds') or [])}장 시각 검토 필요"
+    )
     if "naver" in requested_platforms:
         if not image_package.get("complete"):
             platforms["naver"] = {
@@ -17152,6 +17172,11 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
                 "error": "대표 이미지 1장과 본문 이미지 3장을 모두 준비해야 합니다.",
                 "draftId": saved.get("id"),
                 "imagePackage": image_package,
+            }
+        elif image_review_required:
+            platforms["naver"] = {
+                "status": "review_required", "message": review_message,
+                "draftId": saved.get("id"), "imagePackage": image_package,
             }
         else:
             naver_queue = enqueue_draft(saved, shared_schedule_at, "naver")
@@ -17166,6 +17191,11 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
                 "error": "대표 이미지 1장과 본문 이미지 3장을 모두 준비해야 합니다.",
                 "draftId": saved.get("id"),
                 "imagePackage": image_package,
+            }
+        elif image_review_required:
+            platforms["tistory"] = {
+                "status": "review_required", "message": review_message,
+                "draftId": saved.get("id"), "imagePackage": image_package,
             }
         elif tistory_preparation_error:
             platforms["tistory"] = {
@@ -17210,10 +17240,11 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         "images": generated_images,
         "queue": queue_item,
         "platforms": platforms,
-        "pipelineStatus": "blocked" if any(
-            isinstance(item, dict) and item.get("status") == "blocked"
-            for item in platforms.values()
-        ) else "ready",
+        "pipelineStatus": (
+            "blocked" if any(isinstance(item, dict) and item.get("status") == "blocked" for item in platforms.values())
+            else "review_required" if any(isinstance(item, dict) and item.get("status") == "review_required" for item in platforms.values())
+            else "ready"
+        ),
         "publish": {
             "mode": "scheduled_auto" if bool((config_data().get("schedule") or {}).get("autoPublish")) else "manual_approval",
             "requiresUserClick": not bool((config_data().get("schedule") or {}).get("autoPublish")),
@@ -17265,6 +17296,11 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
             for platform, detail in (result.get("platforms") or {}).items()
             if isinstance(detail, dict) and detail.get("status") == "blocked"
         }
+        review_platforms = {
+            platform: detail
+            for platform, detail in (result.get("platforms") or {}).items()
+            if isinstance(detail, dict) and detail.get("status") == "review_required"
+        }
         if failed_platforms:
             failure_text = " · ".join(
                 f"{platform}: {str(detail.get('error') or '생성 실패')[:180]}"
@@ -17301,6 +17337,25 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 queueId="",
                 result=summary,
                 error=block_text,
+                finishedAt=now_iso(),
+            )
+        elif review_platforms:
+            review_text = " · ".join(
+                f"{platform}: {str(detail.get('message') or '이미지 시각 검토 필요')[:180]}"
+                for platform, detail in review_platforms.items()
+            )
+            JOB_STORE.update_job(
+                identifier,
+                status="waiting_review",
+                stage="review_ready",
+                stageLabel="이미지 생성 완료 · 시각 검토 대기",
+                progress=100,
+                completed=1,
+                title=str(result["draft"].get("title") or ""),
+                draftId=str(result["draft"].get("id") or ""),
+                queueId="",
+                result=summary,
+                error=review_text,
                 finishedAt=now_iso(),
             )
         else:
