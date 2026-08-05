@@ -3671,6 +3671,28 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(cleaned["imagePrompts"][0]["referenceImageUrls"], [])
         self.assertEqual(cleaned["imagePrompts"][0]["referenceMode"], "context_without_product")
 
+        official_url = "https://official.zeroid.test/easywash.jpg"
+        verified = app.sanitize_unverified_representative_references({
+            "sources": [{
+                "official": True,
+                "isOfficialSource": True,
+                "publicationRights": "allowed",
+                "officialProductImageUrl": official_url,
+            }],
+            "imagePrompts": [{
+                "role": "representative",
+                "sourceAssetMode": "direct_verified_product_asset",
+                "sourceAsset": official_url,
+                "sourceAssetVerified": True,
+                "referenceImageUrls": [official_url],
+            }],
+        })
+        self.assertEqual(
+            verified["imagePrompts"][0]["sourceAssetMode"],
+            "direct_verified_product_asset",
+        )
+        self.assertEqual(verified["imagePrompts"][0]["referenceImageUrls"], [official_url])
+
     def test_official_drug_cover_does_not_redraw_verified_product_geometry(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",

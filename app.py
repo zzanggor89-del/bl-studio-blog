@@ -12139,6 +12139,19 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
     )
     if has_official_drug:
         return draft
+    verified_product_urls = {
+        str(url).strip()
+        for source in sources
+        if isinstance(source, dict)
+        and bool(source.get("official") or source.get("isOfficialSource"))
+        and str(source.get("publicationRights") or source.get("licenseStatus") or "").strip().lower()
+        in {"allowed", "approved", "licensed", "operator_owned"}
+        for url in (
+            source.get("officialProductImageUrl"),
+            source.get("referenceImageUrl"),
+        )
+        if str(url or "").strip()
+    }
     result = copy.deepcopy(draft)
     for field in ("imagePrompts", "generatedImages"):
         items = result.get(field)
@@ -12146,6 +12159,20 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
             continue
         for item in items:
             if not isinstance(item, dict) or str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE:
+                continue
+            declared_assets = {
+                str(item.get("sourceAsset") or "").strip(),
+                *{
+                    str(url).strip()
+                    for url in (item.get("referenceImageUrls") or [])
+                    if str(url or "").strip()
+                },
+            }
+            if (
+                str(item.get("sourceAssetMode") or "") == "direct_verified_product_asset"
+                and item.get("sourceAssetVerified") is True
+                and bool((declared_assets - {""}) & verified_product_urls)
+            ):
                 continue
             item["referenceImageUrls"] = []
             item["referenceImagePageUrls"] = []
