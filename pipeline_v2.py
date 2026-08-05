@@ -1538,7 +1538,16 @@ def audit_images(assets: list[dict[str, Any]], placements: list[dict[str, Any]],
         if not representative:
             hard.append({"code": "representative_image_missing_asset"})
         else:
-            if (
+            verified_product_composite = (
+                representative.get("sourceAssetMode") == "direct_verified_product_asset"
+                and representative.get("sourceAssetVerified") is True
+                and representative.get("productionMode") == "deterministic_verified_product_composite"
+                and bool(str(representative.get("sourceAsset") or "").strip())
+                and bool(str(representative.get("referenceProvenance") or "").strip())
+                and representative.get("approved") is True
+                and representative.get("actualAuditStatus") == "inspected"
+            )
+            if not verified_product_composite and (
                 representative.get("referenceUsage") == "direct"
                 or representative.get("provider") == "MFDS official source"
                 or representative.get("sourceAssetRequired") is True

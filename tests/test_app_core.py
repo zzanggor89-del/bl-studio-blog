@@ -5533,6 +5533,43 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertEqual(hero["sourceAsset"], "https://official.example/product.jpg")
         self.assertEqual(hero["productionMode"], "deterministic_verified_product_composite")
 
+    def test_image_audit_allows_only_fully_verified_deterministic_product_cover(self) -> None:
+        verified = {
+            "assetId": "official-cover",
+            "role": "representative",
+            "isRepresentative": True,
+            "status": "approved",
+            "approved": True,
+            "actualAuditStatus": "inspected",
+            "sourceAssetMode": "direct_verified_product_asset",
+            "sourceAssetVerified": True,
+            "sourceAsset": "https://official.example/product.jpg",
+            "sourceAssetRequired": True,
+            "referenceUsage": "direct",
+            "referenceProvenance": "official manufacturer product page",
+            "productionMode": "deterministic_verified_product_composite",
+        }
+        allowed = app.audit_images(
+            [verified], [], [],
+            representative_asset_id="official-cover",
+            require_representative=True,
+        )
+        self.assertNotIn(
+            "representative_image_must_be_generated_cover",
+            {item["code"] for item in allowed["hardFailures"]},
+        )
+
+        unverified = {**verified, "sourceAssetVerified": False}
+        rejected = app.audit_images(
+            [unverified], [], [],
+            representative_asset_id="official-cover",
+            require_representative=True,
+        )
+        self.assertIn(
+            "representative_image_must_be_generated_cover",
+            {item["code"] for item in rejected["hardFailures"]},
+        )
+
     def test_tablet_comparison_never_uses_softgel_or_eve_pro_template(self) -> None:
         sources = [
             self._source("리보트릴정0.5mg", "정제", "https://example.test/05.png"),
