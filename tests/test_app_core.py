@@ -29,6 +29,11 @@ from pipeline_v2 import (
 
 
 class LocalApplicationTests(unittest.TestCase):
+    def test_category_mapping_does_not_treat_cosmetic_cream_as_medicine(self) -> None:
+        self.assertNotIn("의약품", app.matched_categories("제로이드 선크림"))
+        self.assertNotIn("의약품", app.matched_categories("핸드크림 사용법"))
+        self.assertIn("의약품", app.matched_categories("타이레놀정 복용법"))
+
     def test_numeric_tokens_normalize_official_amount_fields_and_thousands(self) -> None:
         self.assertIn(
             "200mg",

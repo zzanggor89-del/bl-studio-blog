@@ -3382,7 +3382,13 @@ def topic_options_with_ai(
 
 def matched_categories(keyword: str) -> list[str]:
     categories = (config_data().get("mappings") or {}).get("categories") or []
-    matches = [str(item.get("name")) for item in categories if any(str(term).lower() in keyword.lower() for term in (item.get("keywords") or []))]
+    confirmed_drug = looks_like_drug_topic(keyword)
+    matches = [
+        str(item.get("name"))
+        for item in categories
+        if not (str(item.get("id") or "") == "medicine" and not confirmed_drug)
+        and any(str(term).lower() in keyword.lower() for term in (item.get("keywords") or []))
+    ]
     return unique(matches) or [str((config_data().get("account") or {}).get("defaultCategory") or "기본 카테고리")]
 
 
