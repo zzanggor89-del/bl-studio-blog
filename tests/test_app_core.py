@@ -4096,6 +4096,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("선크림용 튜브 또는 용기", cover["prompt"])
         self.assertIn("크림을 짜 놓은 스와치", cover["prompt"])
         self.assertNotIn("비브랜드 제형 텍스처 스와치", cover["prompt"])
+        self.assertIn("cream smear as dominant subject", cover["negativePrompt"])
+        self.assertNotIn("blank generic tube", cover["negativePrompt"])
 
     def test_ambiguous_topical_form_requires_mfds_match_before_drug_block(self) -> None:
         keyword = "애크논 크림"

@@ -12025,8 +12025,16 @@ def build_representative_image_prompt(
         f"제목 문구는 정확히 ‘{cover_title}’, 보조 문구는 정확히 ‘{sublabel}’이다. "
         f"본문 제목의 실제 약속은 ‘{clean_title[:120]}’이며, 그 범위를 넘는 과장된 문구는 넣지 않는다. {product_clause}"
     )
+    cover_negative_prompt = (
+        "fake brand, fake label, logo, manufacturer name, dosage text, barcode, exact product package imitation, "
+        "product photograph, cream smear as dominant subject, lotion swatch as dominant subject, product applied to skin, "
+        "person holding product, tablet, capsule, pill bottle, medicine blister, watermark, before-and-after claim"
+        if is_personal_care_topic and not is_official_drug
+        else ""
+    )
     return {
         "prompt": prompt,
+        "negativePrompt": cover_negative_prompt,
         "alt": f"{clean_keyword} 글의 핵심 내용을 보여주는 대표 이미지",
         "section": "대표 이미지",
         "scene": f"{cover_title}와 {sublabel}을 한눈에 보여주는 의료 편집형 대표 커버",
