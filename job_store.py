@@ -1366,11 +1366,24 @@ class JobStore:
                 ON CONFLICT(idempotency_key) DO NOTHING""",
                 (execution_id, article_id, manifest_revision_hash, slot_id, operation, idempotency_key, request_hash, now, now),
             )
+            resumed = 0
+            if not inserted.rowcount:
+                # A definitive failure means no usable asset was produced.
+                # Retrying the same immutable request is safe after an
+                # operator fixes configuration; ambiguous/rejected outcomes
+                # remain locked to prevent duplicate paid calls.
+                resumed = connection.execute(
+                    """UPDATE image_execution_records
+                    SET state='running', attempt_count=attempt_count+1,
+                        error_json='{}', updated_at=?
+                    WHERE idempotency_key=? AND request_hash=? AND state='failed'""",
+                    (now, idempotency_key, request_hash),
+                ).rowcount
             row = connection.execute(
                 "SELECT * FROM image_execution_records WHERE idempotency_key=?", (idempotency_key,)
             ).fetchone()
         item = dict(row) if row else {}
-        item["created"] = bool(inserted.rowcount) if row else False
+        item["created"] = bool(inserted.rowcount or resumed) if row else False
         return item
 
     def finish_image_execution(

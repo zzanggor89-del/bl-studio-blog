@@ -5631,6 +5631,28 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertEqual(first["manifestRevisionId"], retried["manifestRevisionId"])
             self.assertEqual(retried["pointerVersion"], 1)
 
+    def test_definitively_failed_image_execution_can_resume_after_configuration_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest"))
+            first = store.begin_image_execution(
+                "article", "manifest", "hero",
+                operation="generate_and_validate",
+                idempotency_key="same-request",
+                request_hash="request-hash",
+            )
+            self.assertTrue(first["created"])
+            store.finish_image_execution("same-request", "failed", error={"message": "configuration"})
+            resumed = store.begin_image_execution(
+                "article", "manifest", "hero",
+                operation="generate_and_validate",
+                idempotency_key="same-request",
+                request_hash="request-hash",
+            )
+            self.assertTrue(resumed["created"])
+            self.assertEqual(resumed["state"], "running")
+            self.assertEqual(resumed["attempt_count"], 2)
+
     def test_inactive_planning_parent_is_not_used_as_active_pointer_cas(self) -> None:
         manifest = {
             "manifestRevisionId": "ready-manifest",
