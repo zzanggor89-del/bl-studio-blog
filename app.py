@@ -11985,7 +11985,7 @@ def build_representative_image_prompt(
         product_clause = (
             "오른쪽에는 제품 포장이나 약을 재현하지 않고, 비브랜드 제형 텍스처 스와치와 "
             "차분한 피부 관리 맥락만 보여준다. 알약·캡슐·정제·약병·약 포장·의약품 표식, "
-            "가짜 브랜드·라벨·로고는 절대 넣지 않는다."
+            "가짜 브랜드·라벨·로고, 광택 나는 채움형 타원 물체는 절대 넣지 않는다."
         )
     else:
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
@@ -12095,6 +12095,38 @@ def append_representative_image_prompt(
         if isinstance(item, dict) and str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
     ]
     return [build_representative_image_prompt(keyword, title, sources), *body]
+
+
+def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict[str, Any]:
+    """Remove stale product-reference metadata from non-official covers."""
+    if not isinstance(draft, dict):
+        return draft
+    sources = draft.get("sources") if isinstance(draft.get("sources"), list) else []
+    has_official_drug = any(
+        isinstance(item, dict) and str(item.get("collectionProvider") or "").startswith("MFDS ")
+        for item in sources
+    )
+    if has_official_drug:
+        return draft
+    result = copy.deepcopy(draft)
+    for field in ("imagePrompts", "generatedImages"):
+        items = result.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE:
+                continue
+            item["referenceImageUrls"] = []
+            item["referenceImagePageUrls"] = []
+            item["referenceProvenance"] = ""
+            item["referenceMode"] = "context_without_product"
+            item["referenceAnalysisStatus"] = "not_required"
+            item["referenceApplied"] = False
+            item["sourceAssetRequired"] = False
+            item["sourceAssetMode"] = "none"
+            if not str(item.get("scenePurpose") or "").strip() or item.get("scenePurpose") == "official_product_cover":
+                item["scenePurpose"] = "personal_care_context_cover"
+    return result
 
 
 def _visual_subject_similarity(left: list[str], right: list[str]) -> float:
@@ -15227,7 +15259,9 @@ def _attach_v3_contract(
     # Public content must be sanitized before the canonical bundle is built.
     # Otherwise an old documentV3 or platform variant can re-introduce an
     # internal-only evidence label/URL after the plain ``content`` was cleaned.
-    target = sanitize_nonpublic_citations_in_draft(dict(draft))
+    target = sanitize_unverified_representative_references(
+        sanitize_nonpublic_citations_in_draft(dict(draft))
+    )
     target["sources"] = [
         {
             **item,
