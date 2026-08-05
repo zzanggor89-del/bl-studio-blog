@@ -15707,6 +15707,40 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     if fatal_blockers:
         raise ValueError("최종 원고 계약 검증 실패: " + ", ".join(fatal_blockers[:6]))
     append_source_review_warning(saved, platform, blockers)
+    # Rebuild the immutable image revision against the exact final document
+    # hash. enrich_draft can run before prose normalization, so carrying its
+    # earlier documentRevisionId into activation creates a false stale-document
+    # conflict even when the image set itself is valid.
+    identity_set = (
+        saved.get("productIdentitySet")
+        if isinstance(saved.get("productIdentitySet"), dict)
+        else build_product_identity_set(
+            str(saved.get("keyword") or ""),
+            str(saved.get("title") or ""),
+            [item for item in (saved.get("sources") or []) if isinstance(item, dict)],
+        )
+    )
+    final_prompts = [
+        dict(item) for item in (saved.get("imagePrompts") or []) if isinstance(item, dict)
+    ]
+    final_assets = [
+        dict(item) for item in (saved.get("generatedImages") or []) if isinstance(item, dict)
+    ]
+    active_before_save = JOB_STORE.active_image_revision(str(saved["id"]))
+    saved["imageManifest"] = build_image_manifest_revision(
+        article_id=str(saved["id"]),
+        document_revision_id=str(bundle.get("revisionHash") or saved.get("revisionHashV2") or ""),
+        identity_set=identity_set,
+        prompts=final_prompts,
+        assets=final_assets,
+        required_body_count=max(3, len([
+            item for item in final_prompts
+            if str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+        ])),
+        previous_manifest=active_before_save or None,
+    )
+    saved["productIdentitySet"] = identity_set
+    JOB_STORE.persist_image_revision(str(saved["id"]), identity_set, saved["imageManifest"])
     # SQLite is the durable source of truth.  Only update the compatibility
     # JSON snapshot after the complete transaction succeeds.
     _persist_v3_revision(str(saved["id"]), saved, bundle, platform, shared_ledger=True)

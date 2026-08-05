@@ -4156,6 +4156,14 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         )
         self.assertEqual(app.fatal_final_contract_blockers(bundle), [])
 
+    def test_draft_save_rebuilds_manifest_against_final_document_before_persistence(self) -> None:
+        source = inspect.getsource(app.save_draft_record)
+        rebuild = source.index('saved["imageManifest"] = build_image_manifest_revision')
+        article_persist = source.index('_persist_v3_revision(str(saved["id"])')
+        self.assertLess(rebuild, article_persist)
+        self.assertIn('document_revision_id=str(bundle.get("revisionHash")', source)
+        self.assertIn('JOB_STORE.persist_image_revision(str(saved["id"])', source)
+
     def test_structural_final_contract_failure_still_blocks_persistence(self) -> None:
         bundle = {
             "qualityGateV2": {
