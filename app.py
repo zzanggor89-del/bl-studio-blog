@@ -11851,8 +11851,11 @@ def build_representative_image_prompt(
         for term in ("제로이드", "로션", "보습", "피부", "스킨케어", "화장품", "크림", "민감성", "건조")
     )
     visual_identity = official_drug_visual_identity(sources, clean_keyword)
-    candidate_reference_urls = list(visual_identity["referenceImageUrls"])
-    candidate_reference_page_urls = list(visual_identity.get("referenceImagePageUrls") or [])
+    # Collected blog thumbnails are discovery hints, not verified product
+    # assets. A representative cover may receive a product reference only
+    # from an exact MFDS record; personal-care covers stay product-free.
+    candidate_reference_urls = list(visual_identity["referenceImageUrls"]) if is_official_drug else []
+    candidate_reference_page_urls = list(visual_identity.get("referenceImagePageUrls") or []) if is_official_drug else []
     has_reference_candidate = bool(candidate_reference_urls or candidate_reference_page_urls)
     reference_context = (
         official_product_reference_visual_context(sources)
@@ -11962,7 +11965,7 @@ def build_representative_image_prompt(
             "비브랜드 제형 텍스처 스와치와 차분한 피부 관리 맥락만 배치한다. "
             "실제 제품 포장·튜브·펌프병·브랜드·라벨을 추측해 재현하지 않으며, "
             "알약·캡슐·정제·약병·약 포장·의약품 표식은 절대 넣지 않는다. "
-            "피부에 바르는 과장된 광고 장면이나 치료 전후 비교는 사용하지 않는다."
+            "인물이 피부에 제품을 바르는 장면, 과장된 광고 장면, 치료 전후 비교는 사용하지 않는다."
         )
     elif is_medicine_topic and comparison:
         product_clause = (
@@ -11999,6 +12002,11 @@ def build_representative_image_prompt(
     else:
         cover_subject_clause = (
             "정사각형 캔버스의 오른쪽 절반에는 인물과 핵심 대상을 충분히 크게 배치해 첫 화면에서 식별되게 한다. "
+        )
+    if is_personal_care_topic and not is_official_drug:
+        cover_subject_clause = (
+            "정사각형 캔버스의 오른쪽 절반에는 비브랜드 제형 텍스처 스와치와 피부 수분감을 상징하는 추상적 편집 요소를 충분히 크게 배치한다. "
+            "인물이 피부에 제품을 바르거나 제품 포장을 들고 있는 장면은 넣지 않는다. "
         )
     thumbnail_safe_area = (
         "완성 원본 자체가 1:1 정사각형이어야 하며 네이버 목록 썸네일에서 별도 크롭 없이 그대로 보여야 한다. "

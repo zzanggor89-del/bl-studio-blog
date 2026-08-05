@@ -3619,14 +3619,20 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         result = app.build_representative_image_prompt(
             "제로이드MD",
             "제로이드MD 크림과 로션, 어떤 피부에 맞는 선택일까?",
-            [],
+            [{
+                "title": "제로이드MD 크림 사용 후기",
+                "type": "blog",
+                "productReferenceImageUrl": "https://blogthumb.pstatic.net/unverified-zeroid.png",
+            }],
         )
 
         self.assertEqual(result["intendedText"][0], "제로이드MD 크림 vs 로션")
         self.assertEqual(result["scenePurpose"], "personal_care_context_cover")
+        self.assertEqual(result["referenceImageUrls"], [])
+        self.assertEqual(result["referenceMode"], "")
         self.assertNotIn("중성 의약품 제형", result["prompt"])
         self.assertIn("알약·캡슐·정제·약병·약 포장·의약품 표식", result["prompt"])
-        self.assertNotIn("referenceImageUrls", result["prompt"])
+        self.assertIn("인물이 피부에 제품을 바르거나 제품 포장을 들고 있는 장면은 넣지 않는다", result["prompt"])
 
     def test_official_drug_cover_preserves_verified_product_geometry(self) -> None:
         sources = [{
