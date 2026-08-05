@@ -18288,11 +18288,20 @@ def request_tistory_platform_rewrite(
 
     rewrite = request_projection()
     if float(rewrite.get("similarity") or 0) >= PLATFORM_BODY_SIMILARITY_LIMIT:
-        rewrite = request_projection(
+        distinct_blueprint = (
             "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
-            "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요.",
-            temperature=0.7,
+            "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요."
         )
+        try:
+            rewrite = request_projection(distinct_blueprint, temperature=0.7)
+        except ValueError as exc:
+            if "tistory_independent_rewrite_missing_claim_ids" not in str(exc):
+                raise
+            rewrite = request_projection(
+                f"{distinct_blueprint}\n아래 Claim ID 체크리스트의 모든 항목을 본문에 정확히 한 번 이상 넣으세요. "
+                "각 ID를 해당 설명 문장 끝에 붙이고 하나도 생략하지 마세요:\n{claim_contract}",
+                temperature=0.6,
+            )
     body_similarity = float(rewrite.get("similarity") or 0)
     if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
         raise ValueError(f"tistory_independent_rewrite_too_similar:{body_similarity:.4f}")

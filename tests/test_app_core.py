@@ -5705,6 +5705,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn("def request_projection", source)
         self.assertIn("선택 결론을 먼저 제시하고", source)
         self.assertIn("temperature=0.7", source)
+        self.assertIn("Claim ID 체크리스트의 모든 항목", source)
 
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
