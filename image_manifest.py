@@ -207,6 +207,10 @@ def _semantic_intent(prompt: dict[str, Any], *, hero: bool) -> str:
     purpose = _clean(prompt.get("scenePurpose")).lower()
     role = _clean(prompt.get("role") or prompt.get("assetRole")).lower()
     visual = _clean(prompt.get("visualIntent")).lower()
+    scene_corpus = " ".join(
+        _clean(prompt.get(key)).lower()
+        for key in ("scenePurpose", "scene", "section", "prompt")
+    )
     if visual == "comparison" or "comparison" in purpose or purpose in {"paired_identity", "primary_difference", "secondary_difference"}:
         return "comparison"
     if purpose in {"dosage_form_identity", "verified_product_identity"}:
@@ -215,10 +219,13 @@ def _semantic_intent(prompt: dict[str, Any], *, hero: bool) -> str:
         return "usage"
     if role == "environment" or "storage" in purpose:
         return "storage"
-    if role == "decision" or "warning" in purpose or "interaction" in purpose:
+    if (
+        role == "decision"
+        or "warning" in purpose
+        or "interaction" in purpose
+        or any(term in scene_corpus for term in ("consult", "상담", "의료진 확인"))
+    ):
         return "warning"
-    if role == "detail":
-        return "product_identity"
     return "context"
 
 

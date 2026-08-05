@@ -875,14 +875,39 @@ def enrich_draft(draft: dict[str, Any]) -> dict[str, Any]:
     )
     previous_manifest = result.get("imageManifest") if isinstance(result.get("imageManifest"), dict) else {}
     result["productIdentitySet"] = identity_set
+    manifest_assets = [dict(item) for item in (contract.get("imageAssets") or []) if isinstance(item, dict)]
+    placement_by_asset = {
+        _clean(item.get("assetId")): item
+        for item in (contract.get("imagePlacements") or [])
+        if isinstance(item, dict) and _clean(item.get("assetId"))
+    }
+    target_section_by_role: dict[str, str] = {}
+    for asset in manifest_assets:
+        asset_id = _clean(asset.get("assetId") or asset.get("id"))
+        placement = placement_by_asset.get(asset_id) or {}
+        target_section_id = _clean(placement.get("targetSectionId"))
+        if target_section_id:
+            asset["sectionId"] = target_section_id
+            role = _clean(asset.get("role") or asset.get("assetRole"))
+            if role:
+                target_section_by_role[role] = target_section_id
+    manifest_prompts = []
+    for item in (document.get("imagePlan") or []):
+        if not isinstance(item, dict):
+            continue
+        prompt = dict(item)
+        role = _clean(prompt.get("role") or prompt.get("assetRole"))
+        if role in target_section_by_role:
+            prompt["sectionId"] = target_section_by_role[role]
+        manifest_prompts.append(prompt)
     result["imageManifest"] = build_image_manifest_revision(
         article_id=str(result.get("id") or ""),
         document_revision_id=str(contract.get("revisionHash") or ""),
         identity_set=identity_set,
-        prompts=list(document.get("imagePlan") or []),
-        assets=list(document.get("images") or []),
+        prompts=manifest_prompts,
+        assets=manifest_assets,
         required_body_count=max(3, len([
-            item for item in (document.get("imagePlan") or [])
+            item for item in manifest_prompts
             if str(item.get("role") or item.get("assetRole") or "") != "representative"
         ])),
         previous_manifest=previous_manifest,

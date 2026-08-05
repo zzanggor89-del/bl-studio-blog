@@ -5390,6 +5390,26 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertEqual(prompts[0]["requiredObjects"][0].find("정제") >= 0, True)
         self.assertEqual(prompts[0]["allowedVisibleText"], [])
 
+    def test_consultation_detail_is_not_misclassified_as_product_identity(self) -> None:
+        identity = app.build_product_identity_set("제로이드MD", "피부 상태 확인", [])
+        manifest = app.build_image_manifest_revision(
+            article_id="article-consult",
+            document_revision_id="doc-consult",
+            identity_set=identity,
+            prompts=[{
+                "role": "detail",
+                "slotId": "consultation",
+                "scenePurpose": "topic_detail",
+                "scene": "피부 불편감에 대해 의료진과 상담하는 장면",
+                "sectionId": "sec-consult",
+                "prompt": "차분한 진료 상담 장면",
+            }],
+            assets=[],
+        )
+
+        self.assertEqual(manifest["slots"][0]["semanticIntent"], "warning")
+        self.assertEqual(manifest["slots"][0]["sourceAssetMode"], "context_only")
+
     def test_partial_manifest_cannot_activate_and_complete_manifest_can(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [
