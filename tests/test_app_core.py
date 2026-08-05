@@ -3636,12 +3636,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         )
 
         self.assertEqual(result["intendedText"][0], "제로이드MD 크림 vs 로션")
-        self.assertEqual(result["scenePurpose"], "personal_care_context_cover")
+        self.assertEqual(result["scenePurpose"], "personal_care_product_illustration_cover")
         self.assertEqual(result["referenceImageUrls"], [])
         self.assertEqual(result["referenceMode"], "context_without_product")
         self.assertNotIn("중성 의약품 제형", result["prompt"])
         self.assertIn("알약·캡슐·정제·약병·약 포장·의약품 표식", result["prompt"])
-        self.assertIn("인물이 피부에 제품을 바르거나 제품 포장을 들고 있는 장면은 넣지 않는다", result["prompt"])
+        self.assertIn("비브랜드 카테고리 용기", result["prompt"])
+        self.assertIn("크림을 짜 놓은 스와치", result["prompt"])
 
         cleaned = app.sanitize_unverified_representative_references({
             "keyword": "제로이드MD",
@@ -4089,6 +4090,12 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             "의약품 공식 근거를 확보하지 못했습니다",
             app.research_generation_blockers(keyword, "정보형", []),
         )
+
+        cover = app.build_representative_image_prompt(keyword, title, [])
+        self.assertEqual(cover["scenePurpose"], "personal_care_product_illustration_cover")
+        self.assertIn("선크림용 튜브 또는 용기", cover["prompt"])
+        self.assertIn("크림을 짜 놓은 스와치", cover["prompt"])
+        self.assertNotIn("비브랜드 제형 텍스처 스와치", cover["prompt"])
 
     def test_ambiguous_topical_form_requires_mfds_match_before_drug_block(self) -> None:
         keyword = "애크논 크림"
@@ -4551,7 +4558,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
     def test_valid_section_id_wins_over_semantic_image_remapping(self) -> None:
         content = "## 식사 구성\n채소와 통곡물을 함께 준비합니다.\n\n## 가벼운 활동\n식사 뒤 가볍게 걷습니다."
-        pinned_id = app.stable_section_id("가벼운 활동", 0)
+        pinned_id = app.stable_id("sec", "건강 관리", "가벼운 활동", 0)
         mapped, _ = app._map_shared_images_to_content(
             [{"id": "image-1", "sectionId": pinned_id, "alt": "식사 구성처럼 보이는 설명"}],
             content,

@@ -11665,7 +11665,7 @@ def _official_drug_comparison_claims(
         heading_occurrences[normalized_heading] = occurrence + 1
         claims.append({
             "id": f"claim-{hashlib.sha1(claim_seed.encode('utf-8')).hexdigest()[:12]}",
-            "sectionId": str(section.get("id") or stable_section_id(heading, occurrence)),
+            "sectionId": str(section.get("id") or stable_id("sec", keyword, heading, occurrence)),
             "section": heading,
             "excerpt": evidence,
             "claimType": claim_type,
@@ -11907,7 +11907,10 @@ def build_representative_image_prompt(
     is_medicine_topic = is_official_drug or any(term in cover_corpus for term in medicine_terms)
     is_personal_care_topic = any(
         term in cover_corpus
-        for term in ("제로이드", "로션", "보습", "피부", "스킨케어", "화장품", "크림", "민감성", "건조")
+        for term in (
+            "제로이드", "로션", "보습", "피부", "스킨케어", "화장품", "크림", "민감성", "건조",
+            "선크림", "선스크린", "자외선차단제", "spf",
+        )
     )
     visual_identity = official_drug_visual_identity(sources, clean_keyword)
     # A hero is an informational layout, not a product-identity asset. Exact
@@ -11958,11 +11961,12 @@ def build_representative_image_prompt(
             )
     elif is_personal_care_topic and comparison:
         product_clause = (
-            f"오른쪽에는 ‘{comparison[0]}’와 ‘{comparison[1]}’의 사용감 차이를 상징하는 "
-            "비브랜드 제형 텍스처 스와치와 차분한 피부 관리 맥락만 배치한다. "
-            "실제 제품 포장·튜브·펌프병·브랜드·라벨을 추측해 재현하지 않으며, "
+            f"오른쪽에는 ‘{comparison[0]}’와 ‘{comparison[1]}’의 제품 유형을 구분하는 "
+            "두 개의 비브랜드 카테고리 용기 일러스트를 배치한다. 실제 제품 사진이나 특정 제품 패키지의 재현이 아니라 "
+            "라벨·로고·제조사·함량·바코드가 전혀 없는 편집용 3D 일러스트여야 한다. "
             "알약·캡슐·정제·약병·약 포장·의약품 표식은 절대 넣지 않는다. "
-            "인물이 피부에 제품을 바르는 장면, 과장된 광고 장면, 치료 전후 비교는 사용하지 않는다."
+            "크림을 짜 놓은 스와치나 피부에 바른 제형을 주 피사체로 만들지 않고, 인물이 피부에 제품을 바르는 장면, "
+            "과장된 광고 장면, 치료 전후 비교는 사용하지 않는다."
         )
     elif is_medicine_topic and comparison:
         product_clause = (
@@ -11980,9 +11984,11 @@ def build_representative_image_prompt(
         )
     elif is_personal_care_topic:
         product_clause = (
-            "오른쪽에는 제품 포장이나 약을 재현하지 않고, 비브랜드 제형 텍스처 스와치와 "
-            "차분한 피부 관리 맥락만 보여준다. 알약·캡슐·정제·약병·약 포장·의약품 표식, "
-            "가짜 브랜드·라벨·로고, 광택 나는 채움형 타원 물체는 절대 넣지 않는다."
+            "오른쪽에는 주제의 제품 유형을 알아볼 수 있는 비브랜드 카테고리 용기 하나를 편집용 3D 일러스트로 보여준다. "
+            "선크림 주제라면 선크림용 튜브 또는 용기 형태를 사용하되, 실제 제로이드 제품이나 특정 브랜드 패키지를 "
+            "닮게 재현하지 않는다. 용기에는 라벨·로고·제조사·함량·바코드·읽을 수 있는 문자를 넣지 않는다. "
+            "크림을 짜 놓은 스와치나 피부에 발린 제형을 주 피사체로 만들지 않는다. "
+            "알약·캡슐·정제·약병·약 포장·의약품 표식과 인물이 제품을 피부에 바르는 장면은 절대 넣지 않는다."
         )
     else:
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
@@ -11997,8 +12003,8 @@ def build_representative_image_prompt(
         )
     if is_personal_care_topic and not is_official_drug:
         cover_subject_clause = (
-            "정사각형 캔버스의 오른쪽 절반에는 비브랜드 제형 텍스처 스와치와 피부 수분감을 상징하는 추상적 편집 요소를 충분히 크게 배치한다. "
-            "인물이 피부에 제품을 바르거나 제품 포장을 들고 있는 장면은 넣지 않는다. "
+            "정사각형 캔버스의 오른쪽 절반에는 실제 제품 사진과 혼동되지 않는 비브랜드 카테고리 용기 일러스트를 충분히 크게 배치한다. "
+            "크림 스와치 대신 제품 유형 자체가 한눈에 보이게 하고, 인물이 피부에 제품을 바르거나 용기를 들고 있는 장면은 넣지 않는다. "
         )
     thumbnail_safe_area = (
         "완성 원본 자체가 1:1 정사각형이어야 하며 네이버 목록 썸네일에서 별도 크롭 없이 그대로 보여야 한다. "
@@ -12055,7 +12061,7 @@ def build_representative_image_prompt(
         "scenePurpose": (
             "dosage_form_guide_cover"
             if is_official_drug
-            else "personal_care_context_cover"
+            else "personal_care_product_illustration_cover"
             if is_personal_care_topic
             else "editorial_cover"
         ),
@@ -15692,7 +15698,7 @@ def _image_semantic_tokens(value: Any) -> set[str]:
     }
 
 
-def _platform_content_sections(content: str) -> list[dict[str, Any]]:
+def _platform_content_sections(content: str, keyword: str = "") -> list[dict[str, Any]]:
     """Return eligible headings with their local text context for image matching."""
     sections: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
@@ -15715,7 +15721,7 @@ def _platform_content_sections(content: str) -> list[dict[str, Any]]:
                 "heading": heading,
                 "context": [],
                 "order": len(sections),
-                "sectionId": stable_section_id(heading, occurrence),
+                "sectionId": stable_id("sec", keyword, heading, occurrence),
             }
             sections.append(current)
             continue
@@ -15773,7 +15779,7 @@ def _map_shared_images_to_content(
         dict(item) for item in (prompts or [])
         if not (isinstance(item, dict) and str(item.get("role") or item.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE)
     ]
-    sections = _platform_content_sections(content)
+    sections = _platform_content_sections(content, keyword)
     if not sections:
         return representative_images + body_images, representative_prompts + body_prompts
     prompt_items = body_prompts
@@ -15794,10 +15800,9 @@ def _map_shared_images_to_content(
             ),
             None,
         )
-        # A valid sectionId is the document contract. Semantic matching is
-        # only a legacy fallback for assets produced before section IDs were
-        # stored; otherwise a platform-specific outline can move an image to
-        # the wrong section.
+        # A valid sectionId is the document contract. Older assets may be
+        # rebound only by an exact normalized heading match. Fuzzy semantic
+        # placement can silently attach an image to the wrong claim.
         if pinned_position is not None:
             section = sections[pinned_position]
             score = max(
@@ -15807,15 +15812,43 @@ def _map_shared_images_to_content(
             mapping_source = "sectionId"
             used.add(pinned_position)
         else:
-            candidates = [
-                (position, _shared_image_fit_score(combined, section, keyword), section)
-                for position, section in enumerate(sections)
-                if position not in used
-            ]
-            if not candidates:
-                candidates = [(_position, _shared_image_fit_score(combined, section, keyword), section) for _position, section in enumerate(sections)]
-            pinned_position, score, section = max(candidates, key=lambda row: row[1])
-            mapping_source = "legacy-semantic"
+            requested_heading = re.sub(
+                r"\s+", " ", str(image.get("section") or prompt.get("section") or "")
+            ).strip().casefold()
+            exact_position = next(
+                (
+                    position
+                    for position, candidate in enumerate(sections)
+                    if position not in used
+                    and re.sub(r"\s+", " ", str(candidate.get("heading") or "")).strip().casefold()
+                    == requested_heading
+                ),
+                None,
+            )
+            if exact_position is None:
+                if image:
+                    image.update({
+                        "placementStatus": "orphaned",
+                        "assetDecision": "review",
+                        "requiresRegeneration": True,
+                        "mappingSource": "unresolved",
+                        "order": index,
+                    })
+                    mapped_images.append(image)
+                if prompt:
+                    prompt.update({
+                        "placementStatus": "orphaned",
+                        "assetDecision": "review",
+                        "requiresRegeneration": True,
+                        "mappingSource": "unresolved",
+                        "order": index,
+                    })
+                    mapped_prompts.append(prompt)
+                continue
+            pinned_position = exact_position
+            section = sections[pinned_position]
+            score = _shared_image_fit_score(combined, section, keyword)
+            mapping_source = "exact-heading-migration"
             used.add(pinned_position)
         section_name = str(section.get("heading") or "")
         section_summary = str(section.get("context") or "")[:520]
