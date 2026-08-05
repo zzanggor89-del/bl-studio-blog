@@ -30,10 +30,20 @@ DRUG_TERMS = (
 # contains the substring ``크림``. Explicit medicine wording still wins.
 NON_DRUG_PRODUCT_TERMS = (
     "선크림", "선스크린", "썬크림", "썬스크린", "자외선 차단제", "자외선차단제",
-    "spf", "pa++", "화장품", "클렌저", "클렌징", "세안", "이지워시",
+    "spf", "pa++", "화장품", "스킨케어", "메이크업", "클렌저", "클렌징", "세안", "이지워시",
+    "핸드크림", "아이크림", "수분크림", "보습크림", "바디크림", "페이셜크림",
+    "바디로션", "페이스로션", "선로션", "에센스", "세럼", "토너", "샴푸", "린스",
+    "헤어", "네일", "세탁", "세정제", "살균제", "방향제",
 )
 EXPLICIT_DRUG_TERMS = (
     "의약품", "일반약", "전문의약품", "약품", "복용", "복용법", "투약", "용법", "용량", "허가사항",
+)
+UNAMBIGUOUS_DRUG_FORMS = (
+    "정제", "캡슐", "시럽", "현탁액", "점안액", "점이액", "주사", "과립", "좌제",
+)
+COMMON_NON_DRUG_JEONG_WORDS = (
+    "일정", "결정", "과정", "설정", "측정", "조정", "예정", "행정", "감정", "인정",
+    "규정", "재정", "가정", "교정", "추정", "선정", "확정", "판정", "사정",
 )
 
 EZN6_EVE_PRODUCT = "이지엔6이브연질캡슐"
@@ -70,23 +80,66 @@ def configured() -> bool:
     return bool(_service_key())
 
 
-def looks_like_drug_topic(keyword: str) -> bool:
+def _dosage_form_candidates(text: str) -> set[str]:
+    tokens = re.findall(r"[0-9a-z가-힣+]+", text)
+    matches: set[str] = set()
+    for token in tokens:
+        for form in sorted(DOSAGE_FORMS, key=len, reverse=True):
+            if token == form:
+                matches.add(form)
+                break
+            if not token.endswith(form):
+                continue
+            prefix = token[:-len(form)]
+            if len(prefix) < 2:
+                continue
+            if form == "정" and any(token.endswith(word) for word in COMMON_NON_DRUG_JEONG_WORDS):
+                continue
+            matches.add(form)
+            break
+    return matches
+
+
+def _contains_drug_term(text: str, term: str) -> bool:
+    # ``용법`` is a suffix of the ordinary word ``사용법``. Treat these short
+    # regulatory terms as words, while longer terms can safely match phrases.
+    if term in {"용법", "용량"}:
+        return term in re.findall(r"[0-9a-z가-힣]+", text)
+    return term in text
+
+
+def classify_drug_topic(keyword: str) -> str:
+    """Classify text as a confirmed drug topic, a candidate, or non-drug.
+
+    Dosage-form words shared with cosmetics and household products are only
+    candidates. They may be looked up in MFDS, but they must not trigger a
+    medicine-only evidence blocker unless official drug identity is found.
+    """
     text = re.sub(r"\s+", " ", str(keyword or "")).strip().lower()
     if not text:
-        return False
+        return "other"
     if _known_product_alias_queries(text):
-        return True
-    if any(term in text for term in NON_DRUG_PRODUCT_TERMS) and not any(
-        term in text for term in EXPLICIT_DRUG_TERMS
-    ):
-        return False
-    if any(term in text for term in DRUG_TERMS):
-        return True
-    for form in DOSAGE_FORMS:
-        index = text.find(form)
-        if index >= 2 and (index + len(form) == len(text) or text[index + len(form)] in " ,?"):
-            return True
-    return False
+        return "drug"
+    if any(_contains_drug_term(text, term) for term in EXPLICIT_DRUG_TERMS):
+        return "drug"
+    if any(term in text for term in NON_DRUG_PRODUCT_TERMS):
+        return "non_drug"
+    if any(_contains_drug_term(text, term) for term in DRUG_TERMS):
+        return "drug"
+    forms = _dosage_form_candidates(text)
+    if forms.intersection(UNAMBIGUOUS_DRUG_FORMS) or "정" in forms:
+        return "drug"
+    if forms:
+        return "candidate"
+    return "other"
+
+
+def may_be_drug_topic(keyword: str) -> bool:
+    return classify_drug_topic(keyword) in {"drug", "candidate"}
+
+
+def looks_like_drug_topic(keyword: str) -> bool:
+    return classify_drug_topic(keyword) == "drug"
 
 
 def _clean(value: Any, limit: int = 2400) -> str:
@@ -368,7 +421,7 @@ def _permit_sources(query: str, easy_rows: list[dict[str, Any]]) -> list[dict[st
 def collect_mfds_drug_sources(keyword: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     audit: dict[str, Any] = {
         "configured": configured(),
-        "eligible": looks_like_drug_topic(keyword),
+        "eligible": may_be_drug_topic(keyword),
         "provider": "식품의약품안전처 공공데이터",
         "queries": [],
         "resultCount": 0,

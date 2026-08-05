@@ -74,6 +74,7 @@ from drug_research import (
     drug_evidence_gap_queries,
     is_known_drug_alias,
     looks_like_drug_topic,
+    may_be_drug_topic,
     neutralize_unsupported_drug_title,
 )
 from public_content_policy import (
@@ -5874,7 +5875,7 @@ def ensure_official_drug_sources(
     """Rehydrate MFDS evidence before generation when an older source set lost it."""
     current = [item for item in (sources or []) if isinstance(item, dict)]
     lookup_text = canonical_drug_generation_keyword(f"{keyword} {title}".strip())
-    if not looks_like_drug_topic(lookup_text):
+    if not may_be_drug_topic(lookup_text):
         return current
     official = [item for item in current if is_mfds_drug_source(item)]
     compact = re.sub(r"[^0-9a-z가-힣]", "", lookup_text.casefold())
@@ -10634,7 +10635,9 @@ def research_generation_blockers(
     sources: list[dict[str, Any]],
 ) -> list[str]:
     """Stop high-risk writing before model and image spend when evidence is absent."""
-    drug_topic = looks_like_drug_topic(keyword)
+    drug_topic = looks_like_drug_topic(keyword) or any(
+        is_mfds_drug_source(item) for item in sources if isinstance(item, dict)
+    )
     if not (drug_topic or is_ymyl_topic(keyword, intent)):
         return []
     real_sources = [

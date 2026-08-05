@@ -324,7 +324,8 @@ class DrugResearchTests(unittest.TestCase):
         self.assertEqual(result["mode"], "daily-diverse")
 
     def test_dosage_form_topic_is_detected(self) -> None:
-        self.assertTrue(drug_research.looks_like_drug_topic("애크논 크림"))
+        self.assertFalse(drug_research.looks_like_drug_topic("애크논 크림"))
+        self.assertTrue(drug_research.may_be_drug_topic("애크논 크림"))
         self.assertTrue(drug_research.looks_like_drug_topic("독시사이클린 정 복용법"))
         self.assertTrue(drug_research.looks_like_drug_topic("아세트아미노펜 복용 전 확인사항"))
         self.assertTrue(drug_research.looks_like_drug_topic("이지엔 식스 비교"))
@@ -339,6 +340,22 @@ class DrugResearchTests(unittest.TestCase):
         )
         self.assertFalse(drug_research.looks_like_drug_topic("SPF50+ 자외선 차단제 부작용"))
         self.assertTrue(drug_research.looks_like_drug_topic("의약품 선크림 허가사항"))
+
+    def test_general_topics_and_cosmetics_are_not_confirmed_as_medicine(self) -> None:
+        for topic in (
+            "제주도 여행 일정 정하는 법",
+            "핸드크림 추천",
+            "바디로션 비교",
+            "액상 세탁세제 고르는 법",
+            "젤 네일 제거 방법",
+            "헤어 스프레이 사용법",
+        ):
+            with self.subTest(topic=topic):
+                self.assertFalse(drug_research.looks_like_drug_topic(topic))
+
+        for topic in ("타이레놀정", "독시사이클린 정 복용법", "인공눈물 점안액"):
+            with self.subTest(topic=topic):
+                self.assertTrue(drug_research.looks_like_drug_topic(topic))
 
     def test_ezn6_alias_expands_to_both_exact_comparison_products(self) -> None:
         candidates = drug_research._query_candidates("이지엔 식스 이브와 프로 비교")

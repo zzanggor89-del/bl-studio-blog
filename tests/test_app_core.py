@@ -4085,6 +4085,26 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             app.research_generation_blockers(keyword, "정보형", []),
         )
 
+    def test_ambiguous_topical_form_requires_mfds_match_before_drug_block(self) -> None:
+        keyword = "애크논 크림"
+        with patch.object(app, "collect_mfds_drug_sources", return_value=([], {})) as collect:
+            self.assertEqual(app.ensure_official_drug_sources(keyword, "사용 전 확인", []), [])
+        collect.assert_called_once()
+        self.assertNotIn(
+            "의약품 공식 근거를 확보하지 못했습니다",
+            app.research_generation_blockers(keyword, "정보형", []),
+        )
+
+        mfds_source = {
+            "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+            "type": "official",
+            "official": True,
+        }
+        self.assertIn(
+            "의약품 공식 근거를 확보하지 못했습니다",
+            app.research_generation_blockers(keyword, "정보형", [mfds_source]),
+        )
+
     def test_platform_final_validation_precedes_image_generation_in_pipeline(self) -> None:
         source = inspect.getsource(app.run_keyword_pipeline)
 
