@@ -5601,6 +5601,19 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertFalse(second["created"])
             self.assertTrue(store.finish_image_execution("image-key", "ambiguous_outcome", error={"message": "timeout"}))
 
+    def test_outbox_key_lease_prevents_duplicate_renderer_and_supports_dead_letter(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            event_key = "render:article:manifest-a:naver"
+            first = store.claim_outbox_event_by_key(event_key, "worker-1")
+            second = store.claim_outbox_event_by_key(event_key, "worker-2")
+            self.assertEqual(first["state"], "processing")
+            self.assertEqual(second["locked_by"], "worker-1")
+            self.assertTrue(store.finish_outbox_event(first["event_id"], success=False, error="invalid section", retryable=False))
+            self.assertEqual(store.claim_outbox_event_by_key(event_key, "worker-3")["state"], "dead_letter")
+
     def test_unknown_mfds_rights_puts_essential_product_visual_on_human_hold(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고", "베아로반연고 식별",

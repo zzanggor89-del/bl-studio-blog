@@ -1394,6 +1394,39 @@ class JobStore:
             finally:
                 connection.close()
 
+    def claim_outbox_event_by_key(self, event_key: str, worker_id: str) -> dict[str, Any]:
+        now = _now_iso()
+        with self._lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT * FROM outbox_events WHERE event_key=?", (str(event_key),)
+                ).fetchone()
+                if not row:
+                    connection.commit()
+                    return {}
+                state = str(row["state"])
+                if state == "pending":
+                    updated = connection.execute(
+                        """UPDATE outbox_events SET state='processing', locked_by=?, locked_at=?,
+                        attempts=attempts+1, updated_at=? WHERE event_id=? AND state='pending'""",
+                        (str(worker_id), now, now, int(row["event_id"])),
+                    )
+                    if updated.rowcount != 1:
+                        connection.rollback()
+                        return {}
+                    row = connection.execute("SELECT * FROM outbox_events WHERE event_id=?", (int(row["event_id"]),)).fetchone()
+                connection.commit()
+                item = dict(row)
+                item["payload"] = _decode(item.pop("payload_json", "{}"), {})
+                return item
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+
     def finish_outbox_event(
         self, event_id: int, *, success: bool, error: str = "", retryable: bool = True, max_attempts: int = 5
     ) -> bool:

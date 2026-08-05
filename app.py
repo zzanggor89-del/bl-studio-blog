@@ -19925,8 +19925,17 @@ class AppHandler(BaseHTTPRequestHandler):
                 editor_package: dict[str, Any] = {}
                 input_manifest_audit = {}
                 active_manifest_hash = str((active_manifest if current_post else {}).get("manifestRevisionId") or "")
+                render_outbox_event: dict[str, Any] = {}
                 if canonical_bundle.get("document"):
                     if active_manifest_hash:
+                        render_worker_id = f"editor-transfer:{uuid.uuid4()}"
+                        render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
+                            f"render:{draft_id}:{active_manifest_hash}:{platform}", render_worker_id,
+                        )
+                        if render_outbox_event.get("state") == "processing" and str(render_outbox_event.get("locked_by") or "") != render_worker_id:
+                            return json_response(self, {"error": "같은 manifest의 플랫폼 렌더가 이미 진행 중입니다."}, 409)
+                        if render_outbox_event.get("state") == "dead_letter":
+                            return json_response(self, {"error": "플랫폼 렌더가 수동 재처리 대기 상태입니다."}, 409)
                         JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "running")
                     canonical_tags = canonical_draft.get("tags") if isinstance(canonical_draft.get("tags"), list) else []
                     canonical_sources = canonical_draft.get("sources") if isinstance(canonical_draft.get("sources"), list) else []
@@ -19970,6 +19979,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     if package_issues:
                         if active_manifest_hash:
                             JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error={"issues": package_issues})
+                            if render_outbox_event.get("event_id"):
+                                JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=False, error="platform package contract failed", retryable=False)
                         return json_response(self, {
                             "error": "플랫폼 준비 필수 조건을 충족하지 못했습니다.",
                             "platformIssues": package_issues,
@@ -19992,6 +20003,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     if not input_manifest_audit.get("passed") and bool(payload.get("autoPublish")):
                         if active_manifest_hash:
                             JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error=input_manifest_audit)
+                            if render_outbox_event.get("event_id"):
+                                JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=False, error="render manifest verification failed", retryable=False)
                         return json_response(self, {
                             "error": "승인된 구조 문서와 에디터 전송 자료가 일치하지 않습니다.",
                             "manifestAudit": input_manifest_audit,
@@ -20046,7 +20059,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 write_editor_transfer(platform, transfer)
                 if active_manifest_hash:
                     JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "verified")
-                    JOB_STORE.complete_outbox_event(f"render:{draft_id}:{active_manifest_hash}:{platform}")
+                    if render_outbox_event.get("event_id") and render_outbox_event.get("state") == "processing":
+                        JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=True)
+                    else:
+                        JOB_STORE.complete_outbox_event(f"render:{draft_id}:{active_manifest_hash}:{platform}")
                 return json_response(self, {"ok": True, "createdAt": transfer["createdAt"], "jobId": editor_job["id"]})
             if parsed.path == "/api/server-browser/open":
                 state = server_browser_status()
