@@ -1300,6 +1300,35 @@ class JobStore:
         manifest["activatedAt"] = str(row["activated_at"] or "")
         return manifest
 
+    def image_revision_has_ancestor(
+        self,
+        article_id: str,
+        descendant_revision_hash: str,
+        ancestor_revision_hash: str,
+    ) -> bool:
+        """Return whether an immutable manifest descends from an active revision."""
+        descendant = str(descendant_revision_hash or "").strip()
+        ancestor = str(ancestor_revision_hash or "").strip()
+        if not descendant or not ancestor:
+            return False
+        seen: set[str] = set()
+        with self._lock, self._session() as connection:
+            current = descendant
+            while current and current not in seen:
+                if current == ancestor:
+                    return True
+                seen.add(current)
+                row = connection.execute(
+                    """SELECT parent_manifest_revision_hash
+                    FROM image_manifest_revisions
+                    WHERE article_id=? AND manifest_revision_hash=?""",
+                    (str(article_id), current),
+                ).fetchone()
+                if not row:
+                    return False
+                current = str(row["parent_manifest_revision_hash"] or "")
+        return False
+
     def transition_platform_render(
         self, article_id: str, manifest_revision_hash: str, platform: str, state: str, *, error: dict[str, Any] | None = None
     ) -> bool:

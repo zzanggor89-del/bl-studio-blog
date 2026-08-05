@@ -5626,6 +5626,34 @@ class ImageRevisionStoreTests(unittest.TestCase):
             platforms=("naver", "tistory"),
         )
 
+    def test_lineage_helper_accepts_active_grandparent_behind_planning_revision(self) -> None:
+        manifest = {
+            "manifestRevisionId": "ready-manifest",
+            "previousManifestRevisionId": "inactive-planning-manifest",
+        }
+        with (
+            patch.object(
+                app.JOB_STORE,
+                "active_image_revision",
+                return_value={"manifestRevisionId": "active-manifest", "pointerVersion": 3},
+            ),
+            patch.object(app.JOB_STORE, "image_revision_has_ancestor", return_value=True) as lineage,
+            patch.object(
+                app.JOB_STORE,
+                "activate_image_revision",
+                return_value={"manifestRevisionId": "ready-manifest", "pointerVersion": 4},
+            ) as activate,
+        ):
+            result = app.activate_ready_manifest_from_lineage("article", manifest)
+        self.assertEqual(result["manifestRevisionId"], "ready-manifest")
+        lineage.assert_called_once_with("article", "ready-manifest", "active-manifest")
+        activate.assert_called_once_with(
+            "article", "ready-manifest",
+            expected_pointer_version=3,
+            expected_previous_manifest_hash="active-manifest",
+            platforms=("naver", "tistory"),
+        )
+
     def test_lineage_helper_rejects_a_real_concurrent_active_revision(self) -> None:
         manifest = {
             "manifestRevisionId": "ready-manifest",
@@ -5637,6 +5665,7 @@ class ImageRevisionStoreTests(unittest.TestCase):
                 return_value={"manifestRevisionId": "other-active", "pointerVersion": 4},
             ),
             patch.object(app.JOB_STORE, "activate_image_revision") as activate,
+            patch.object(app.JOB_STORE, "image_revision_has_ancestor", return_value=False),
         ):
             with self.assertRaisesRegex(RuntimeError, "concurrent image manifest activation"):
                 app.activate_ready_manifest_from_lineage("article", manifest)

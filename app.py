@@ -15625,7 +15625,11 @@ def activate_ready_manifest_from_lineage(
     active = JOB_STORE.active_image_revision(article_id)
     active_hash = str(active.get("manifestRevisionId") or "")
     pointer_version = int(active.get("pointerVersion") or 0)
-    if active_hash and active_hash != target_hash and lineage_parent != active_hash:
+    active_is_ancestor = (
+        bool(active_hash)
+        and JOB_STORE.image_revision_has_ancestor(article_id, target_hash, active_hash)
+    )
+    if active_hash and active_hash != target_hash and lineage_parent != active_hash and not active_is_ancestor:
         raise RuntimeError("concurrent image manifest activation")
     return JOB_STORE.activate_image_revision(
         article_id,
