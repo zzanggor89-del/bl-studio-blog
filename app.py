@@ -39,7 +39,7 @@ from keyword_harvester import refresh_signal_catalog
 from keyword_intelligence import KeywordCatalog
 from keyword_insights import KeywordInsightStore, golden_score, smartblock_candidate
 from platforms import build_platform_registry
-from content_pipeline import audit_document_contract, enrich_draft, numeric_fact_tokens, numeric_mentions, stable_section_id
+from content_pipeline import audit_document_contract, enrich_draft, numeric_fact_tokens, numeric_mentions
 from pipeline_v2 import (
     HIGH_RISK_CLAIM_TYPES,
     audit_article_document,
@@ -15941,9 +15941,11 @@ def sync_platform_variant_images(parent: dict[str, Any], variant: dict[str, Any]
     return synced
 
 
-def _spread_images_across_content(images: list[dict[str, Any]], content: str) -> list[dict[str, Any]]:
+def _spread_images_across_content(
+    images: list[dict[str, Any]], content: str, keyword: str = ""
+) -> list[dict[str, Any]]:
     """Backward-compatible wrapper for callers that expect only mapped images."""
-    mapped, _ = _map_shared_images_to_content(images, content, [], "")
+    mapped, _ = _map_shared_images_to_content(images, content, [], keyword)
     return mapped
 
 
@@ -18774,7 +18776,7 @@ def migrate_related_link_image_anchors_v1() -> int:
         for field in ("imagePrompts", "generatedImages"):
             rows = [item for item in (draft.get(field) or []) if isinstance(item, dict)]
             if rows and any(any(marker in str(item.get("section") or "") for marker in related_markers) for item in rows):
-                draft[field] = _spread_images_across_content(rows, content)
+                draft[field] = _spread_images_across_content(rows, content, str(draft.get("keyword") or ""))
                 changed += 1
         variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
         for variant in variants.values():
@@ -18784,7 +18786,9 @@ def migrate_related_link_image_anchors_v1() -> int:
             for field in ("imagePrompts", "generatedImages"):
                 rows = [item for item in (variant.get(field) or []) if isinstance(item, dict)]
                 if rows and any(any(marker in str(item.get("section") or "") for marker in related_markers) for item in rows):
-                    variant[field] = _spread_images_across_content(rows, variant_content)
+                    variant[field] = _spread_images_across_content(
+                        rows, variant_content, str(variant.get("keyword") or draft.get("keyword") or "")
+                    )
                     changed += 1
     if changed:
         write_json(POSTS_FILE, posts)

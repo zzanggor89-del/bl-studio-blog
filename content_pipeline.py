@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from typing import Any
 
-from pipeline_v2 import build_pipeline_bundle
+from pipeline_v2 import build_pipeline_bundle, stable_id
 from image_manifest import build_image_manifest_revision, build_product_identity_set
 
 
@@ -125,9 +125,9 @@ def extract_evidence_items(sources: list[dict[str, Any]] | None, claims: list[di
     return result
 
 
-def stable_section_id(heading: str, occurrence: int = 0) -> str:
+def stable_section_id(heading: str, occurrence: int = 0, keyword: str = "") -> str:
     """Expose the same section identity used by the document model."""
-    return _identifier("sec", heading, occurrence)
+    return stable_id("sec", keyword, heading, occurrence)
 
 
 def _tokens(value: Any) -> set[str]:
@@ -343,7 +343,7 @@ def build_document_model(
             heading_key = _key(heading) or "section"
             occurrence = seen_headings[heading_key]
             seen_headings[heading_key] += 1
-            section_id = _identifier("sec", heading, occurrence)
+            section_id = stable_id("sec", keyword, heading, occurrence)
             current = {
                 "id": section_id,
                 "heading": heading,
@@ -469,7 +469,7 @@ def build_document_model(
     faq_group = {
         "type": "faq_group",
         "blockId": _identifier("faq-group", keyword, title),
-        "sectionId": _identifier("sec", "FAQ", 0),
+        "sectionId": stable_id("sec", keyword, "FAQ", 0),
         "items": [
             {
                 "faqId": item["id"],

@@ -4569,6 +4569,30 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(mapped[0]["sectionId"], pinned_id)
         self.assertEqual(mapped[0]["mappingSource"], "sectionId")
 
+    def test_legacy_document_and_canonical_ir_share_keyword_scoped_section_ids(self) -> None:
+        content = "## 첫 문단\n첫 문단의 충분한 설명입니다. 같은 이미지가 정확한 문단에 유지되는지 확인합니다.\n\n## 둘째 문단\n둘째 문단의 충분한 설명입니다. 플랫폼 렌더링에서도 같은 계약을 사용합니다."
+        draft = app.enrich_draft({
+            "id": "article-canonical-section",
+            "keyword": "제로이드 선크림",
+            "title": "제로이드 선크림 확인",
+            "content": content,
+            "outline": ["첫 문단", "둘째 문단"],
+            "sources": [],
+            "imagePrompts": [
+                {"role": "context", "section": "첫 문단", "sectionId": "legacy-first"},
+                {"role": "action", "section": "둘째 문단", "sectionId": "legacy-second"},
+            ],
+            "generatedImages": [
+                {"id": "image-first", "role": "context", "section": "첫 문단", "sectionId": "legacy-first", "status": "generated"},
+                {"id": "image-second", "role": "action", "section": "둘째 문단", "sectionId": "legacy-second", "status": "generated"},
+            ],
+        })
+        canonical_ids = {section["sectionId"] for section in draft["documentV3"]["sections"]}
+        legacy_ids = {section["id"] for section in draft["document"]["sections"]}
+        image_ids = {item["sectionId"] for item in draft["generatedImages"]}
+        self.assertEqual(legacy_ids, canonical_ids)
+        self.assertEqual(image_ids, canonical_ids)
+
     def test_long_content_profile_uses_real_visible_character_floor(self) -> None:
         profile = app.content_length_profile("long")
         self.assertEqual(profile["minimum"], 1800)
