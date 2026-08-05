@@ -1,0 +1,56 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# Local secrets and credentials
+data/local-secrets.json
+**/*secret*
+**/*credential*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+!configure-local-secrets.ps1
+!scripts/local-secrets.ps1
+
+# Runtime databases, browser profiles, sessions, and local state
+data/*
+!data/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.session
+**/Cookies*
+**/Trust Tokens*
+
+# Generated reports, captures, and one-off local inspection artifacts
+.codex*/
+.codex*
+.tmp-*/
+tmp/
+*.log
+*.out
+*.err
+
+# Bundled/runtime/build artifacts
+_runtime/
+.launcher/
+build/
+dist/
+*.exe
+node_modules/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

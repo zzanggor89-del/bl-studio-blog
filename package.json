@@ -1,0 +1,11 @@
+{
+  "name": "blogflow-server-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "server-browser": "node scripts/server-browser-worker.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.62.0"
+  }
+}
