@@ -11933,6 +11933,8 @@ def build_representative_image_prompt(
     else:
         cover_title = clean_keyword
         sublabel = "효능 · 사용법 · 주의사항" if is_official_drug else "핵심 내용과 확인할 점"
+    cover_title = re.sub(r"\s+", " ", cover_title).strip()[:30]
+    sublabel = re.sub(r"\s+", " ", sublabel).strip()[:18]
     if is_official_drug:
         if visual_identity["dosageKind"] in ORAL_LIQUID_DOSAGE_KINDS:
             product_clause = (
@@ -12027,11 +12029,12 @@ def build_representative_image_prompt(
         "네모 틀을 꽉 채우는 기하학적 초굵은 한글 고딕체를 사용한다. 지나치게 눌리고 모서리가 과장된 디스플레이체, "
         "얇고 둥근 일반 고딕, 명조체, 손글씨체, "
         "글자마다 폭과 스타일이 달라지는 장식체는 사용하지 않는다. "
-        f"한국어 제목 ‘{cover_title}’를 2~3줄로 크게 넣고, 핵심 단어 한 부분은 대비색으로 강조한다. "
+        f"한국어 제목 ‘{cover_title}’를 2~4줄로 화면 높이의 절반 가까이 크게 넣고, 핵심 단어 한 부분은 대비색으로 강조한다. "
         f"그 아래에는 보조 문구 ‘{sublabel}’를 굵은 색상 띠 안에 넣는다. {cover_subject_clause}"
         "제품·인물·주제 사진은 화면의 45~55%를 충분히 차지하게 하고 별도의 회색 카드나 작은 액자 안에 가두지 말며, "
-        "사진 배경과 편집 배경을 자연스럽게 연결한다. 하단에는 글에서 실제로 답하는 독자 질문이나 확인 항목 1~3개만 "
-        "아이콘과 굵은 문장으로 배치한다. 의미가 약한 일반 지표를 작은 카드 격자로 나열하지 않는다. "
+        "사진 배경과 편집 배경을 자연스럽게 연결한다. 하단에는 글자 없는 큰 선형 아이콘 3개만 배치한다. "
+        "제목과 보조 문구 외에는 설명 문장, 캡션, 아이콘 라벨, 작은 글씨를 절대 넣지 않는다. "
+        "의미가 약한 일반 지표를 작은 카드 격자로 나열하지 않는다. "
         "밝고 깨끗한 배경, 선명한 남색과 주제별 포인트색, 실제 사진과 "
         "편집 디자인이 자연스럽게 결합된 완성도 높은 구성으로 만든다. 지나치게 여백이 많거나 약병 하나만 놓인 "
         "미니멀 정물 카드로 만들지 않는다. 이미지 안의 한국어 문구는 아래 지정 문구만 사용한다. "
@@ -12081,6 +12084,13 @@ def build_representative_image_prompt(
         "sectionEvidence": clean_title[:180] or clean_keyword,
         "visibleText": f"{cover_title} / {sublabel}",
         "intendedText": [cover_title, sublabel],
+        "visibleTextBudget": {
+            "maxTextGroups": 2,
+            "headlineMaxChars": 30,
+            "sublabelMaxChars": 18,
+            "iconLabelsAllowed": False,
+            "smallCaptionsAllowed": False,
+        },
         "textFree": False,
         "allowText": True,
         "referenceImageUrls": reference_image_urls,

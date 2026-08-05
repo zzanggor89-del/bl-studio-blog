@@ -3331,6 +3331,10 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("네모 틀을 꽉 채우는 기하학적 초굵은 한글 고딕체", prompt["prompt"])
         self.assertIn("화면의 45~55%", prompt["prompt"])
         self.assertIn("작은 카드 격자로 나열하지 않는다", prompt["prompt"])
+        self.assertIn("글자 없는 큰 선형 아이콘 3개", prompt["prompt"])
+        self.assertEqual(prompt["visibleTextBudget"]["maxTextGroups"], 2)
+        self.assertFalse(prompt["visibleTextBudget"]["iconLabelsAllowed"])
+        self.assertFalse(prompt["visibleTextBudget"]["smallCaptionsAllowed"])
 
     def test_mfds_product_records_with_shared_catalogue_url_are_not_deduplicated(self) -> None:
         sources = [
