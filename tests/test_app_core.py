@@ -5531,7 +5531,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
         hero = manifest["slots"][0]
         self.assertEqual(hero["sourceAssetMode"], "direct_verified_product_asset")
         self.assertEqual(hero["sourceAsset"], "https://official.example/product.jpg")
-        self.assertEqual(hero["productionMode"], "deterministic_verified_product_composite")
+        self.assertEqual(hero["productionMode"], "deterministic_composite")
 
     def test_image_audit_allows_only_fully_verified_deterministic_product_cover(self) -> None:
         verified = {
@@ -5547,7 +5547,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
             "sourceAssetRequired": True,
             "referenceUsage": "direct",
             "referenceProvenance": "official manufacturer product page",
-            "productionMode": "deterministic_verified_product_composite",
+            "productionMode": "deterministic_composite",
         }
         allowed = app.audit_images(
             [verified], [], [],

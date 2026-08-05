@@ -318,7 +318,7 @@ def build_image_manifest_revision(
         ):
             source_mode = "direct_verified_product_asset"
             source_asset = verified_hero_source
-            production_mode = "deterministic_verified_product_composite"
+            production_mode = "deterministic_composite"
         elif not hero and semantic_intent == "product_identity" and verified_assets:
             source_mode = "direct_verified_product_asset"
             source_asset = verified_assets[0].get("asset")
