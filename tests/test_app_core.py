@@ -29,6 +29,14 @@ from pipeline_v2 import (
 
 
 class LocalApplicationTests(unittest.TestCase):
+    def test_platform_editor_reserves_popup_before_async_packaging_and_restores_button(self) -> None:
+        source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        open_editor = source[source.index("async function openEditor("):source.index("function previewHtml(")]
+        self.assertLess(open_editor.index("window.open('about:blank'"), open_editor.index("await getDraft(id)"))
+        self.assertIn("reservedEditorWindow", open_editor)
+        self.assertIn("} finally {", open_editor)
+        self.assertIn("triggerButton.disabled = false", open_editor)
+
     def test_category_mapping_does_not_treat_cosmetic_cream_as_medicine(self) -> None:
         self.assertNotIn("의약품", app.matched_categories("제로이드 선크림"))
         self.assertNotIn("의약품", app.matched_categories("핸드크림 사용법"))

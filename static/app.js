@@ -1861,14 +1861,14 @@ function buildEditorPackage(draft) {
   return {html:output.join(''), text:holder.textContent.trim(), blocks, images:usedImages, imageAnchors:anchors.filter((anchor) => used.has(anchor.file)), sourceBlockIds:sourceBlocks.map((block) => block.blockId || ''), sourceBlockTypeCounts};
 }
 
-async function launchPlatformEditor(platform, fallbackUrl) {
+async function launchPlatformEditor(platform, fallbackUrl, reservedWindow = null) {
   const nativeApi = window.pywebview?.api;
   if (nativeApi?.open_platform_editor) {
     const result = await nativeApi.open_platform_editor(platform);
     if (!result?.ok) throw new Error(result?.error || '플랫폼 편집기 호스트를 열지 못했습니다.');
     return result;
   }
-  const remoteWindow = window.open('about:blank', '_blank');
+  const remoteWindow = reservedWindow || window.open('about:blank', '_blank');
   try {
     const result = await api('/api/server-browser/open', {platform, mode:'draft'});
     const browserUrl = result.browserUrl || '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify';
@@ -1876,8 +1876,8 @@ async function launchPlatformEditor(platform, fallbackUrl) {
     else window.open(browserUrl, '_blank');
     return {...result, serverBrowser:true};
   } catch (error) {
-    if (remoteWindow) remoteWindow.close();
-    window.open(fallbackUrl, '_blank');
+    if (remoteWindow) remoteWindow.location.replace(fallbackUrl);
+    else window.open(fallbackUrl, '_blank');
     throw error;
   }
 }
@@ -1897,6 +1897,12 @@ function naverBlogSlug(value) {
 
 async function openEditor(id, platform, automation = {}, triggerButton = null) {
   const originalLabel = triggerButton?.textContent || '';
+  // Reserve the remote browser tab while this call still belongs to the
+  // user's click. Waiting for draft and image packaging first lets popup
+  // blockers discard the later window.open call.
+  const nativeEditorAvailable = Boolean(window.pywebview?.api?.open_platform_editor);
+  const reservedEditorWindow = nativeEditorAvailable ? null : window.open('about:blank', '_blank');
+  let editorLaunchAttempted = false;
   if (triggerButton) {
     triggerButton.disabled = true;
     triggerButton.textContent = '준비 중…';
@@ -1921,15 +1927,25 @@ async function openEditor(id, platform, automation = {}, triggerButton = null) {
     if (platform === 'naver') {
       const blogId = naverBlogSlug(state.config?.account?.blogId || state.config?.account?.blogUrl);
       if (!blogId) { setPage('settings'); throw new Error('네이버 블로그 ID를 먼저 저장하세요.'); }
-      await launchPlatformEditor('naver', `https://blog.naver.com/PostWriteForm.naver?blogId=${encodeURIComponent(blogId)}`);
+      editorLaunchAttempted = true;
+      await launchPlatformEditor('naver', `https://blog.naver.com/PostWriteForm.naver?blogId=${encodeURIComponent(blogId)}`, reservedEditorWindow);
     } else {
       const raw = String(state.config?.tistory?.blogUrl || state.config?.tistory?.blogName || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
       const host = raw.endsWith('.tistory.com') ? raw : `${raw}.tistory.com`;
       if (!raw) { setPage('settings'); throw new Error('티스토리 블로그 주소를 먼저 저장하세요.'); }
-      await launchPlatformEditor('tistory', `https://${host}/manage/newpost`);
+      editorLaunchAttempted = true;
+      await launchPlatformEditor('tistory', `https://${host}/manage/newpost`, reservedEditorWindow);
     }
     toast(automation.autoPublish ? `${platform === 'naver' ? '네이버' : '티스토리'} 예약 발행 에디터를 열었습니다. 로그인 세션과 발행 결과를 확인합니다.` : `${platform === 'naver' ? '네이버' : '티스토리'} 에디터 탭을 열었습니다. 내용 확인 후 최종 발행을 직접 클릭하세요.`);
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (!editorLaunchAttempted && reservedEditorWindow && !reservedEditorWindow.closed) reservedEditorWindow.close();
+    toast(error.message, true);
+  } finally {
+    if (triggerButton) {
+      triggerButton.disabled = false;
+      triggerButton.textContent = originalLabel;
+    }
+  }
 }
 
 function previewHtml(markdown, images = []) {
