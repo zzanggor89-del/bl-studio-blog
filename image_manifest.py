@@ -355,13 +355,14 @@ def build_image_manifest_revision(
         if candidate:
             asset_id = _clean(candidate.get("assetId") or candidate.get("id"))
             candidate_status = _clean(candidate.get("status") or "generated").lower()
+            completed_status = candidate_status in {"generated", "approved", "validated"}
             hard_reject = bool(candidate.get("requiresRegeneration") or candidate_status in {"failed", "error", "rejected"})
             human_hold = bool(
                 candidate.get("manualImageReviewRequired")
                 or _clean(candidate.get("actualAuditStatus")) in {"inspection_unavailable", "manual_review"}
             )
-            execution_state = "rejected" if hard_reject else "validated" if candidate_status == "generated" else "running"
-            validation["generation"] = "failed" if hard_reject else "complete" if candidate_status == "generated" else candidate_status
+            execution_state = "rejected" if hard_reject else "validated" if completed_status else "running"
+            validation["generation"] = "failed" if hard_reject else "complete" if completed_status else candidate_status
             validation["visual"] = "human_hold" if human_hold else "passed" if not hard_reject else "failed"
             validation["placement"] = "passed" if hero or _clean(candidate.get("sectionId")) == _clean(raw.get("sectionId")) else "failed"
             if human_hold:

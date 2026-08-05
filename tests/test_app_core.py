@@ -5656,6 +5656,26 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertTrue(complete["readiness"]["ready"])
         self.assertTrue(complete["readiness"]["coverageComplete"])
 
+    def test_human_approved_asset_is_a_validated_manifest_binding(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "a", "sectionId": "a", "prompt": "상담"},
+            {"role": "action", "slotId": "b", "sectionId": "b", "prompt": "준비"},
+            {"role": "decision", "slotId": "c", "sectionId": "c", "prompt": "확인"},
+        ]
+        assets = [
+            {"id": f"asset-{item['slotId']}", "slotId": item["slotId"], "role": item["role"],
+             "sectionId": item.get("sectionId", ""), "status": "approved"}
+            for item in prompts
+        ]
+        manifest = app.build_image_manifest_revision(
+            article_id="approved", document_revision_id="doc", identity_set=identity,
+            prompts=prompts, assets=assets, required_body_count=3,
+        )
+        self.assertTrue(manifest["readiness"]["ready"])
+        self.assertTrue(all(slot["executionState"] == "validated" for slot in manifest["slots"]))
+
     def test_keyword_job_marks_blocked_platforms_blocked_not_completed(self) -> None:
         source = inspect.getsource(app._run_keyword_pipeline_job)
         self.assertIn("blocked_platforms", source)
