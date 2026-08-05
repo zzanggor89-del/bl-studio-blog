@@ -92,6 +92,15 @@ from platform_editorial_policy import (
     platform_policy,
     resolve_platform_category,
 )
+from image_manifest import (
+    activate_image_manifest,
+    build_image_manifest_revision,
+    build_product_identity_set,
+    image_manifest_bound_asset_ids,
+    image_manifest_generation_prompts,
+    image_manifest_representative_asset_id,
+    image_manifest_readiness,
+)
 
 
 ROOT = Path(os.environ.get("BLOGFLOW_ROOT") or (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent))
@@ -11672,6 +11681,39 @@ def _comparison_difference_axis(claim: dict[str, Any]) -> str:
     return "use_context"
 
 
+def _comparison_profile_visual(profile: dict[str, Any], fallback_name: str) -> dict[str, str]:
+    """Describe one official comparison subject without assuming a capsule."""
+    name = str(profile.get("productName") or fallback_name or "비교 대상").strip()
+    dosage_kind = str(profile.get("dosageKind") or "other").strip()
+    dosage_label = str(profile.get("dosageLabel") or "의약품 제형").strip()
+    appearance = re.sub(r"\s+", " ", str(profile.get("appearance") or "")).strip()
+    form_noun = {
+        "tablet": "정제",
+        "capsule": "캡슐",
+        "hard_capsule": "경질캡슐",
+        "soft_capsule": "연질캡슐",
+        "cream": "크림 제형",
+        "ointment": "연고 제형",
+        "gel": "겔 제형",
+        "topical_solution": "외용액 제형",
+        "oral_solution": "경구용액 제형",
+        "oral_suspension": "경구용 현탁액 제형",
+        "syrup": "시럽 제형",
+        "dry_syrup": "드라이시럽 제형",
+    }.get(dosage_kind, dosage_label)
+    descriptor = f"{name}의 공식 성상에 맞는 {form_noun}"
+    if appearance:
+        descriptor += f"({appearance})"
+    return {
+        "name": name,
+        "dosageKind": dosage_kind,
+        "dosageLabel": dosage_label,
+        "appearance": appearance,
+        "descriptor": descriptor,
+        "formNoun": form_noun,
+    }
+
+
 def build_official_drug_comparison_image_prompts(
     keyword: str,
     title: str,
@@ -11749,28 +11791,37 @@ def build_official_drug_comparison_image_prompts(
     ])
 
     display_names = [subjects[0], subjects[1]]
+    comparison_profiles = [
+        _comparison_profile_visual(
+            profiles[index] if index < len(profiles) else {},
+            display_names[index],
+        )
+        for index in range(2)
+    ]
+    left_visual, right_visual = comparison_profiles
     paired_prompt = (
-        f"'{title}' 비교 글의 두 제품 정체를 같은 조건에서 확인하는 장면이다. 밝은 중성 약국 트레이를 정확히 좌우로 나누고 "
-        f"첨부된 공식 참조판의 왼쪽 {display_names[0]} 캡슐과 오른쪽 {display_names[1]} 캡슐을 각각 같은 크기로 재현한다. "
-        f"공식 성상 '{appearance}'과 참조판에서 보이는 타원형 모양·청색 투명도·표면·각인만 유지하고 포장 상자나 약병을 새로 만들지 않는다. "
-        "두 캡슐 그룹 사이에는 충분한 간격을 두고 어느 쪽도 더 크거나 밝게 강조하지 않는다. 제품 각인 외에는 글자와 숫자를 넣지 않는다."
+        f"'{title}' 비교 글의 두 제품 정체를 같은 조건에서 확인하는 비생성형 공식 원본 비교판이다. "
+        f"왼쪽에는 {left_visual['descriptor']}, 오른쪽에는 {right_visual['descriptor']}의 공식 원본을 같은 크기로 배치한다. "
+        "원본 픽셀의 제품 외형·색·표면·각인·용기·라벨을 변경하거나 다시 그리지 않는다. "
+        "두 제품 사이에는 충분한 간격을 두고 어느 쪽도 더 크거나 밝게 강조하지 않는다."
     )
     difference_prompt = (
-        f"'{title}'의 핵심 차이 축인 {axis}를 보여주는 글자 없는 비교 장면이다. 첨부된 공식 참조판을 기준으로 "
-        f"왼쪽에는 {display_names[0]}의 청색 타원형 연질캡슐 그룹, 오른쪽에는 {display_names[1]}의 청색 타원형 연질캡슐 그룹을 같은 배율로 배치한다. "
-        "가운데 세로 분리선과 서로 다른 색의 단순 원형 성분 토큰만 사용해 두 조성 그룹이 다름을 표현한다. "
+        f"'{title}'의 핵심 차이 축인 {axis}를 보여주는 제품 없는 글자 없는 비교 장면이다. "
+        "가운데 세로 분리선과 서로 다른 색·형태의 중성 정보 토큰 두 묶음만 사용해 차이 축을 표현한다. "
+        f"{left_visual['formNoun']}이나 {right_visual['formNoun']}의 실제 제품·포장·라벨·각인을 다시 그리지 않는다. "
         "효능 우열, 치료 결과, 수치, 표, 출처, 포장 문구는 넣지 않는다."
     )
     decision_prompt = (
-        f"'{title}'에서 두 제품을 고르기 전에 확인할 조건을 보여주는 글자 없는 중립적 의사결정 장면이다. 첨부된 공식 참조판을 기준으로 "
-        f"왼쪽에 {display_names[0]}, 오른쪽에 {display_names[1]}의 청색 타원형 연질캡슐을 같은 크기로 두고, 중앙 아래에는 비어 있는 체크 타일 세 개를 나란히 배치한다. "
-        "어느 제품에도 정답 표시나 우승 표시를 하지 않는다. 사람, 신체 증상, 치료 결과, 수치, 표, 출처, 포장 문구는 넣지 않는다."
+        f"'{title}'에서 선택 전에 확인할 조건을 보여주는 제품 없는 글자 없는 중립적 의사결정 장면이다. "
+        "약사 상담대의 빈 확인 트레이 세 구역에 병용약 확인을 뜻하는 분리된 중성 도구, 알레르기 확인을 뜻하는 보호 표식, "
+        "복용 조건 확인을 뜻하는 비어 있는 체크 타일을 각각 배치한다. 어느 쪽에도 정답·우승 표시를 하지 않는다. "
+        "제품, 알약, 캡슐, 튜브, 병, 포장, 사람의 증상, 치료 결과, 수치, 표, 출처 문구는 넣지 않는다."
     )
 
     scene_specs = [
-        ("paired_identity", identity_claim, paired_prompt, ["왼쪽 청색 타원형 연질캡슐 그룹", "오른쪽 청색 타원형 연질캡슐 그룹", "분리된 좌우 두 제품군"]),
-        ("primary_difference", primary_claim, difference_prompt, ["왼쪽 청색 연질캡슐 그룹", "오른쪽 청색 연질캡슐 그룹", "가운데 세로 분리선"]),
-        (decision_slot, decision_claim, decision_prompt, ["왼쪽 청색 연질캡슐", "오른쪽 청색 연질캡슐", "빈 체크 타일 세 개"]),
+        ("paired_identity", identity_claim, paired_prompt, [left_visual["descriptor"], right_visual["descriptor"], "분리된 좌우 두 공식 제품 원본"]),
+        ("primary_difference", primary_claim, difference_prompt, ["서로 다른 정보 토큰 두 묶음", "가운데 세로 분리선", f"{axis} 차이 축"]),
+        (decision_slot, decision_claim, decision_prompt, ["병용약 확인 도구", "알레르기 보호 표식", "빈 체크 타일"]),
     ]
     results: list[dict[str, Any]] = []
     for index, (slot_id, claim, prompt, visual_subjects) in enumerate(scene_specs):
@@ -11812,7 +11863,7 @@ def build_official_drug_comparison_image_prompts(
             "referenceProvenance": "mfds_comparison_set" if reference_urls or reference_pages else "",
             "referenceAnalysisStatus": "candidate" if reference_urls or reference_pages else "unavailable",
             "referenceMode": "comparison_reference_set" if reference_urls or reference_pages else "",
-            "allowedVisibleText": ["EVE", "PRO"],
+            "allowedVisibleText": [],
             "visibleText": "",
             "textFree": True,
             "promptQuality": 100,
@@ -11851,29 +11902,16 @@ def build_representative_image_prompt(
         for term in ("제로이드", "로션", "보습", "피부", "스킨케어", "화장품", "크림", "민감성", "건조")
     )
     visual_identity = official_drug_visual_identity(sources, clean_keyword)
-    # Collected blog thumbnails are discovery hints, not verified product
-    # assets. A representative cover may receive a product reference only
-    # from an exact MFDS record; personal-care covers stay product-free.
-    candidate_reference_urls = list(visual_identity["referenceImageUrls"]) if is_official_drug else []
-    candidate_reference_page_urls = list(visual_identity.get("referenceImagePageUrls") or []) if is_official_drug else []
-    has_reference_candidate = bool(candidate_reference_urls or candidate_reference_page_urls)
-    reference_context = (
-        official_product_reference_visual_context(sources)
-        if is_official_drug and has_reference_candidate
-        else ""
-    )
-    reference_verified = _official_reference_visual_verified(reference_context)
-    # MFDS's product image is authoritative even when the optional vision
-    # description is unavailable. The image generator must receive the raw
-    # reference instead of silently falling back to a guessed package.
-    reference_image_urls = candidate_reference_urls
-    product_identity_mode = (
-        "verified_reference"
-        if reference_verified
-        else "reference_required"
-        if has_reference_candidate
-        else "dosage_form_only"
-    )
+    # A hero is an informational layout, not a product-identity asset. Exact
+    # product pixels belong to a separate body slot and are copied directly
+    # from a verified source. Never ask a model to redraw packaging on a hero.
+    candidate_reference_urls: list[str] = []
+    candidate_reference_page_urls: list[str] = []
+    has_reference_candidate = False
+    reference_context = ""
+    reference_verified = False
+    reference_image_urls: list[str] = []
+    product_identity_mode = "dosage_form_only"
     if comparison and (is_medicine_topic or is_personal_care_topic):
         left_subject, right_subject = comparison
         cover_title = f"{left_subject} vs {right_subject}"
@@ -11881,56 +11919,7 @@ def build_representative_image_prompt(
     else:
         cover_title = clean_keyword
         sublabel = "효능 · 사용법 · 주의사항" if is_official_drug else "핵심 내용과 확인할 점"
-    if is_official_drug and has_reference_candidate:
-        reference_product = next(
-            (
-                item for item in (sources or [])
-                if isinstance(item, dict)
-                and str(item.get("collectionProvider") or "").startswith("MFDS ")
-                and (
-                    str(item.get("referenceImageUrl") or "").startswith(("https://", "http://"))
-                    or str(item.get("referenceImagePageUrl") or "").startswith(("https://", "http://"))
-                    or str(item.get("itemSeq") or "").strip()
-                )
-            ),
-            {},
-        )
-        verified_label_terms = unique([
-            str(reference_product.get("itemName") or clean_keyword).strip(),
-            *[
-                str(value).strip()
-                for value in (reference_product.get("ingredients") or [])
-                if str(value).strip()
-            ][:2],
-            str(reference_product.get("manufacturer") or "").strip(),
-        ])
-        verified_label_text = " · ".join(item for item in verified_label_terms if item)
-        if visual_identity["routeKind"] == "oral":
-            geometry_clause = (
-                "캡슐·정제의 실제 모양, 색, 표면, 투명도와 앞뒤 방향을 그대로 보존한다. "
-                "이를 튜브·크림·로션·펌프병·연고나 피부에 바르는 제품으로 바꾸지 않는다. "
-            )
-        else:
-            geometry_clause = (
-                "가로·세로 방향, 실제 용기의 길이와 두께 비율, 캡이 달린 쪽과 봉합된 쪽, 캡 구조, "
-                "라벨 면의 배치, 주조색과 제품이 놓인 방향을 그대로 보존한다. "
-            )
-        product_clause = (
-            "오른쪽에는 공식 제품 참조 사진을 제품 외형의 절대 기준으로 삼은 사실적인 제품 사진을 둔다. "
-            + "참조 사진의 제품 종류를 임의의 화장품 용기나 다른 의약품 포장으로 바꾸지 않는다. "
-            + f"{geometry_clause}"
-            + (
-                f"시각 분석으로 확인된 외형 설명: {reference_context}. "
-                if reference_verified
-                else "시각 분석 설명은 unavailable이므로 첨부된 공식 제품 참조 사진 자체를 최우선 기준으로 삼는다. "
-            )
-            + f"제품 라벨에는 공식 자료와 참조 사진으로 확인된 문구({verified_label_text or clean_keyword})만 사용할 수 있다. "
-            + "제품명·함량·성분·제조사 표기의 상대적 위치와 크기 계층은 참조 사진을 따르되, "
-            + "확인할 수 없는 작은 문구·바코드·인증 표시는 새로 만들지 않는다. "
-            + "대표 커버의 큰 제목은 제품 위를 가리거나 제품 라벨과 섞이지 않게 왼쪽 영역에만 둔다. "
-            + "효과 전후, 치료 결과, 환부 확대, 상처나 혈액은 표현하지 않는다."
-        )
-    elif is_official_drug:
+    if is_official_drug:
         if visual_identity["dosageKind"] in ORAL_LIQUID_DOSAGE_KINDS:
             product_clause = (
                 "공식 제품 참조 사진의 외형 분석을 완료하지 못했으므로 브랜드 포장과 라벨을 상상해 만들지 않는다. "
@@ -11989,12 +11978,7 @@ def build_representative_image_prompt(
         )
     else:
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
-    if is_official_drug and has_reference_candidate:
-        cover_subject_clause = (
-            "정사각형 캔버스의 오른쪽 절반에는 첨부된 공식 제품 참조 사진 또는 공식 품목 상세 페이지의 포장/용기정보 이미지를 가장 크게 배치한다. "
-            "제품 외형이 첫 화면에서 즉시 식별되어야 하며, 제품을 피부에 바르는 인물 장면이나 다른 제형을 추가하지 않는다. "
-        )
-    elif is_official_drug:
+    if is_official_drug:
         cover_subject_clause = (
             "정사각형 캔버스의 오른쪽 절반에는 공식 자료에서 확인된 제형 안내 요소만 충분히 크게 배치한다. "
             "인물·얼굴·팔·손·주사기·주삿바늘·주사·시술·처치 장면은 넣지 않는다. "
@@ -12046,14 +12030,14 @@ def build_representative_image_prompt(
         "allowText": True,
         "referenceImageUrls": reference_image_urls,
         "referenceImagePageUrls": candidate_reference_page_urls,
-        "referenceProvenance": visual_identity.get("referenceProvenance") if is_official_drug else "",
+        "referenceProvenance": "",
         # A representative image is always an editorial AI cover.  Official
         # pixels are evidence for product identity, never a direct cover
         # replacement; otherwise the cover prompt is silently bypassed.
-        "referenceMode": "ai_product_recreation" if has_reference_candidate else "",
-        "referenceAnalysisStatus": "verified" if reference_verified else "unavailable",
+        "referenceMode": "context_without_product",
+        "referenceAnalysisStatus": "not_required",
         "sourceAssetRequired": False,
-        "sourceAssetMode": "reference_only" if has_reference_candidate else "",
+        "sourceAssetMode": "context_only",
         "productName": visual_identity.get("productName") if is_official_drug else "",
         "productIdentityMode": product_identity_mode if is_official_drug else "",
         "dosageKind": visual_identity["dosageKind"] if is_official_drug else "",
@@ -12061,9 +12045,7 @@ def build_representative_image_prompt(
         "routeKind": visual_identity["routeKind"] if is_official_drug else "",
         "containerType": visual_identity["containerType"] if is_official_drug else "",
         "scenePurpose": (
-            "official_product_cover"
-            if is_official_drug and has_reference_candidate
-            else "dosage_form_guide_cover"
+            "dosage_form_guide_cover"
             if is_official_drug
             else "personal_care_context_cover"
             if is_personal_care_topic
@@ -13177,7 +13159,13 @@ def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
                 "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "png": "image/png",
             }.get(suffix, "image/png")
         elif source_urls:
-            image_bytes, content_type, suffix = _download_reference_image(source_urls[0])
+            image_bytes, content_type, suffix = _download_generation_reference(
+                source_urls,
+                combine_pair=(
+                    str(payload.get("productionMode") or "") == "deterministic_composite"
+                    and len(source_urls) >= 2
+                ),
+            )
         else:
             return {
                 "status": "failed",
@@ -13221,6 +13209,8 @@ def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
             "scenePurpose": str(payload.get("scenePurpose") or ""),
             "sourceAssetRequired": True,
             "sourceAssetMode": "direct_verified_product_asset",
+            "productionMode": str(payload.get("productionMode") or "direct_copy"),
+            "manifestSlotId": str(payload.get("manifestSlotId") or payload.get("slotId") or ""),
             "file": f"/media/{file_name}",
             "outputFormat": safe_suffix,
             "contentType": content_type,
@@ -13359,11 +13349,24 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
             + "참조 이미지를 전달받지 못한 것처럼 제품 외형을 새로 상상하지 마세요."
         )
         if combine_reference_pair:
+            reference_profiles = [
+                item for item in (payload.get("productProfiles") or [])
+                if isinstance(item, dict)
+            ][:2]
+            reference_descriptions = [
+                _comparison_profile_visual(
+                    item,
+                    str(item.get("productName") or f"제품 {index + 1}"),
+                )["descriptor"]
+                for index, item in enumerate(reference_profiles)
+            ]
+            while len(reference_descriptions) < 2:
+                reference_descriptions.append(f"공식 제품 {len(reference_descriptions) + 1}")
             reference_rule = (
                 " 첨부 이미지는 두 공식 제품 이미지를 좌우로 합친 참조판입니다. 왼쪽 제품과 오른쪽 제품을 서로 바꾸거나 섞지 마세요. "
-                "두 제품의 청색 타원형 연질캡슐 모양, 투명도, 크기 비율과 EVE/PRO 각인을 각각 참조판 그대로 유지하세요. "
-                "참조판의 측정 눈금, 배경 격자, 식약처 워터마크는 결과에 복사하지 말고, 포장 상자·약병·일반 알약을 새로 만들지 마세요. "
-                "제품 각인과 대표 이미지에 지정된 제목 외에는 읽을 수 있는 글자를 넣지 마세요."
+                f"왼쪽의 {reference_descriptions[0]}와 오른쪽의 {reference_descriptions[1]} 외형을 참조판 그대로 유지하세요. "
+                "참조판의 측정 눈금, 배경 격자, 워터마크는 결과에 복사하지 말고, 확인되지 않은 포장·약병·다른 제형을 새로 만들지 마세요. "
+                "공식 자료로 확인된 각인과 대표 이미지에 지정된 제목 외에는 읽을 수 있는 글자를 넣지 마세요."
             )
     final_prompt = (
         f"{canvas_rule}다음 장면 지시를 정확히 따르세요. {prompt}. "
@@ -14232,7 +14235,9 @@ def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
             issues.append("대표 이미지는 공식 원본 직접 사용이 아닌 생성형 편집 커버여야 합니다.")
             break
         if item.get("sourceAssetRequired") and not (
-            item.get("referenceImageUrls") or item.get("referenceImagePageUrls")
+            item.get("referenceImageUrls")
+            or item.get("referenceImagePageUrls")
+            or item.get("sourceAssetFile")
         ):
             issues.append("공식 원본 이미지가 필요한 프롬프트에 참조 URL이 없습니다.")
             break
@@ -14286,6 +14291,8 @@ def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
                 "section", "sectionId", "role", "assetRole", "scene", "visualSubjects",
                 "visualIntent", "slotId", "claimId", "evidenceBinding", "renderer",
                 "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
+                "manifestSlotId", "negativePrompt", "productType", "sourceAssetMode",
+                "sourceAssetRequired", "sourceAssetFile", "productionMode",
             ):
                 if result.get(key) in (None, "", [], {}) and prompt.get(key) not in (None, "", [], {}):
                     result[key] = copy.deepcopy(prompt.get(key))
@@ -16621,7 +16628,10 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     }
     if payload.get("generateImages", True):
         notify("images", f"대표 이미지 1장 + 본문 이미지 {image_count}장 생성 중")
-        image_result = generate_image_assets({"prompts": draft.get("imagePrompts") or []})
+        manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+        generation_prompts = image_manifest_generation_prompts(manifest) if manifest else list(draft.get("imagePrompts") or [])
+        draft["imagePrompts"] = generation_prompts
+        image_result = generate_image_assets({"prompts": generation_prompts})
         generated_images = image_result.get("assets") or []
         draft["generatedImages"] = generated_images
         if image_result.get("status") == "partial":
@@ -16639,7 +16649,7 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
                 f"이미지 {len(generated_images)}장 생성 완료 · 실패한 {len(failed_images)}장은 검토 화면에서 재생성 가능",
             )
         image_package = image_package_contract(
-            list(draft.get("imagePrompts") or []),
+            generation_prompts,
             generated_images,
             requested_body_count=image_count,
         )
@@ -16658,6 +16668,18 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         else:
             draft.pop("imagePreparationBlocked", None)
         draft = enrich_draft(draft)
+        manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+        manifest_readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
+        draft["imageManifestReadiness"] = manifest_readiness
+        if image_package.get("complete") and manifest_readiness.get("ready"):
+            draft["imageManifest"] = activate_image_manifest(
+                manifest,
+                expected_previous_revision_id=str(manifest.get("previousManifestRevisionId") or ""),
+            )
+        else:
+            draft["imagePreparationBlocked"] = True
+            image_package["complete"] = False
+            image_package["manifestReadiness"] = manifest_readiness
         checkpoint("images", {"draftId": draft.get("id"), "images": generated_images, "document": draft.get("document")})
     notify("quality", "중복·출처·글 구조 점검 중")
     draft["checks"] = run_checks(draft)
@@ -16733,6 +16755,10 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         "images": generated_images,
         "queue": queue_item,
         "platforms": platforms,
+        "pipelineStatus": "blocked" if any(
+            isinstance(item, dict) and item.get("status") == "blocked"
+            for item in platforms.values()
+        ) else "ready",
         "publish": {
             "mode": "scheduled_auto" if bool((config_data().get("schedule") or {}).get("autoPublish")) else "manual_approval",
             "requiresUserClick": not bool((config_data().get("schedule") or {}).get("autoPublish")),
@@ -16779,6 +16805,11 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
             for platform, detail in (result.get("platforms") or {}).items()
             if isinstance(detail, dict) and detail.get("status") == "failed"
         }
+        blocked_platforms = {
+            platform: detail
+            for platform, detail in (result.get("platforms") or {}).items()
+            if isinstance(detail, dict) and detail.get("status") == "blocked"
+        }
         if failed_platforms:
             failure_text = " · ".join(
                 f"{platform}: {str(detail.get('error') or '생성 실패')[:180]}"
@@ -16796,6 +16827,25 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 queueId=str(result["queue"].get("id") or ""),
                 result=summary,
                 error=failure_text,
+                finishedAt=now_iso(),
+            )
+        elif blocked_platforms:
+            block_text = " · ".join(
+                f"{platform}: {str(detail.get('error') or '이미지 manifest 미완성')[:180]}"
+                for platform, detail in blocked_platforms.items()
+            )
+            JOB_STORE.update_job(
+                identifier,
+                status="blocked",
+                stage="review_ready",
+                stageLabel="이미지 세트 보완 필요",
+                progress=100,
+                completed=0,
+                title=str(result["draft"].get("title") or ""),
+                draftId=str(result["draft"].get("id") or ""),
+                queueId="",
+                result=summary,
+                error=block_text,
                 finishedAt=now_iso(),
             )
         else:
@@ -19244,7 +19294,7 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/posts/"):
             draft_id = parsed.path.removeprefix("/api/posts/").strip("/")
             post = next((item for item in read_json(POSTS_FILE, []) if str(item.get("id")) == draft_id), None)
-            if post and not post.get("document"):
+            if post and (not post.get("document") or not post.get("imageManifest")):
                 post = enrich_draft(post)
             if post:
                 post = sanitize_nonpublic_citations_in_draft(post)
@@ -19611,12 +19661,30 @@ class AppHandler(BaseHTTPRequestHandler):
                         "assets": refreshed_bundle.get("imageAssets") or [],
                         "placements": refreshed_bundle.get("imagePlacements") or [],
                     }
+                    active_manifest = (
+                        refreshed_draft.get("imageManifest")
+                        if isinstance(refreshed_draft.get("imageManifest"), dict)
+                        else {}
+                    )
+                    bound_asset_ids = set(image_manifest_bound_asset_ids(active_manifest))
+                    if bound_asset_ids:
+                        image_contract = {
+                            "assets": [
+                                item for item in (image_contract.get("assets") or [])
+                                if str(item.get("assetId") or item.get("id") or "") in bound_asset_ids
+                            ],
+                            "placements": [
+                                item for item in (image_contract.get("placements") or [])
+                                if str(item.get("assetId") or "") in bound_asset_ids
+                            ],
+                        }
                     canonical_representative = str(
-                        refreshed_bundle.get("representativeAssetId")
+                        image_manifest_representative_asset_id(active_manifest)
+                        or refreshed_bundle.get("representativeAssetId")
                         or refreshed_draft.get("representativeAssetId")
                         or ""
                     )
-                    if platform == "tistory" and canonical_representative:
+                    if canonical_representative:
                         desired_settings = {
                             **desired_settings,
                             # The server's current shared-image contract wins

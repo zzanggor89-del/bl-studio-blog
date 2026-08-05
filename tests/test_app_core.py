@@ -3176,7 +3176,9 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("data-blogflow-tistory-anchor=\"top\"", frontend)
         self.assertIn("targetText:'__BLOGFLOW_TOP__'", frontend)
         self.assertIn("본문 첫 이미지 + 플랫폼 대표 이미지로 사용", frontend)
-        self.assertIn("...(draft.generatedImages || []), ...(draft.imageAssetsV2 || [])", frontend)
+        self.assertIn("const manifestSlots = Array.isArray(draft.imageManifest?.slots)", frontend)
+        self.assertIn("const assets = manifestSlots.length ? manifestAssets", frontend)
+        self.assertNotIn("...(draft.generatedImages || []), ...(draft.imageAssetsV2 || [])", frontend)
         self.assertIn("topPlacement = expected === '__BLOGFLOW_TOP__'", desktop)
         self.assertIn('"isRepresentative": anchor.get("isRepresentative") is True', desktop)
         self.assertIn("const canvas = document.querySelector('.se-components-wrap, .se-canvas');", desktop)
@@ -3430,7 +3432,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotRegex(positive_corpus, r"달력|스마트폰|서랍|수납장|고민하는 사람|거울 앞")
         self.assertNotIn("https://", positive_corpus)
         self.assertNotIn("식약처 의약품 허가정보", positive_corpus)
-        self.assertTrue(all(item["allowedVisibleText"] == ["EVE", "PRO"] for item in prompts))
+        self.assertTrue(all(item["allowedVisibleText"] == [] for item in prompts))
         self.assertEqual(
             app.official_drug_prompt_contract_issues(
                 prompts,
@@ -3629,7 +3631,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(result["intendedText"][0], "제로이드MD 크림 vs 로션")
         self.assertEqual(result["scenePurpose"], "personal_care_context_cover")
         self.assertEqual(result["referenceImageUrls"], [])
-        self.assertEqual(result["referenceMode"], "")
+        self.assertEqual(result["referenceMode"], "context_without_product")
         self.assertNotIn("중성 의약품 제형", result["prompt"])
         self.assertIn("알약·캡슐·정제·약병·약 포장·의약품 표식", result["prompt"])
         self.assertIn("인물이 피부에 제품을 바르거나 제품 포장을 들고 있는 장면은 넣지 않는다", result["prompt"])
@@ -3647,7 +3649,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(cleaned["imagePrompts"][0]["referenceImageUrls"], [])
         self.assertEqual(cleaned["imagePrompts"][0]["referenceMode"], "context_without_product")
 
-    def test_official_drug_cover_preserves_verified_product_geometry(self) -> None:
+    def test_official_drug_cover_does_not_redraw_verified_product_geometry(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
             "itemName": "수란트라크림1%",
@@ -3667,12 +3669,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             )
 
         prompt = result["prompt"]
-        self.assertEqual(result["referenceImageUrls"], ["https://example.test/soolantra.png"])
-        self.assertEqual(result["referenceMode"], "ai_product_recreation")
-        self.assertIn("제품 외형의 절대 기준", prompt)
-        self.assertIn("캡이 달린 쪽과 봉합된 쪽", prompt)
-        self.assertIn("임의의 화장품 용기", prompt)
-        self.assertIn("수란트라크림1% · 이버멕틴 · 갈더마코리아", prompt)
+        self.assertEqual(result["referenceImageUrls"], [])
+        self.assertEqual(result["referenceMode"], "context_without_product")
+        self.assertEqual(result["sourceAssetMode"], "context_only")
+        self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
+        self.assertNotIn("제품 외형의 절대 기준", prompt)
+        self.assertNotIn("캡이 달린 쪽과 봉합된 쪽", prompt)
+        self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", prompt)
         self.assertIn("1:1 정사각형 대표 썸네일", prompt)
         self.assertIn("정사각형 캔버스의 왼쪽 절반", prompt)
         self.assertIn("정사각형 캔버스의 오른쪽 절반", prompt)
@@ -3691,9 +3694,10 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                 sources,
             )
 
-        self.assertEqual(result["referenceMode"], "ai_product_recreation")
+        self.assertEqual(result["referenceMode"], "context_without_product")
         self.assertFalse(result["sourceAssetRequired"])
-        self.assertEqual(result["sourceAssetMode"], "reference_only")
+        self.assertEqual(result["sourceAssetMode"], "context_only")
+        self.assertEqual(result["referenceImageUrls"], [])
 
     def test_official_drug_cover_without_reference_does_not_invent_packaging(self) -> None:
         result = app.build_representative_image_prompt(
@@ -3707,7 +3711,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         )
 
         self.assertEqual(result["referenceImageUrls"], [])
-        self.assertEqual(result["referenceMode"], "")
+        self.assertEqual(result["referenceMode"], "context_without_product")
         self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", result["prompt"])
 
     def test_oral_soft_capsule_identity_is_not_treated_as_generic_medicine(self) -> None:
@@ -3833,7 +3837,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("oral_liquid_dosing_device_missing", issues)
         self.assertIn("oral_liquid_product_reference_missing", issues)
 
-    def test_failed_official_reference_inspection_still_requires_official_product_reference(self) -> None:
+    def test_failed_official_reference_inspection_keeps_hero_product_free(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
             "itemName": "이소티논연질캡슐10밀리그램",
@@ -3854,13 +3858,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(result["dosageKind"], "soft_capsule")
         self.assertEqual(result["routeKind"], "oral")
-        self.assertEqual(result["productIdentityMode"], "reference_required")
-        self.assertEqual(result["referenceAnalysisStatus"], "unavailable")
-        self.assertEqual(result["referenceImageUrls"], ["https://example.test/isotretinoin.png"])
-        self.assertEqual(result["referenceMode"], "ai_product_recreation")
-        self.assertEqual(result["scenePurpose"], "official_product_cover")
-        self.assertIn("첨부된 공식 제품 참조 사진 자체를 최우선 기준", result["prompt"])
-        self.assertIn("제품 외형의 절대 기준", result["prompt"])
+        self.assertEqual(result["productIdentityMode"], "dosage_form_only")
+        self.assertEqual(result["referenceAnalysisStatus"], "not_required")
+        self.assertEqual(result["referenceImageUrls"], [])
+        self.assertEqual(result["referenceMode"], "context_without_product")
+        self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
+        self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", result["prompt"])
+        self.assertNotIn("제품 외형의 절대 기준", result["prompt"])
 
     def test_oral_soft_capsule_plan_rejects_topical_and_ambiguous_scenes(self) -> None:
         identity = {
@@ -5300,6 +5304,145 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             self.assertEqual(result["deletedEngagementItems"], 1)
             self.assertEqual(result["deletedArticleBundles"], 1)
             self.assertEqual(store.article_bundle("draft-delete"), {})
+
+
+class ImageManifestRevisionTests(unittest.TestCase):
+    def _source(self, name: str, dosage_form: str, image: str = "https://example.test/product.png") -> dict:
+        return {
+            "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+            "itemSeq": name,
+            "itemName": name,
+            "dosageForm": dosage_form,
+            "appearance": f"공식 {dosage_form} 성상",
+            "referenceImageUrl": image,
+        }
+
+    def test_product_identity_normalizes_domain_form_route_and_container_axes(self) -> None:
+        cases = [
+            ("정제제품정", "정제", "tablet", "oral"),
+            ("경질제품캡슐", "경질캡슐", "capsule", "oral"),
+            ("연질제품캡슐", "연질캡슐", "softgel", "oral"),
+            ("크림제품", "크림", "cream", "topical"),
+            ("연고제품", "연고", "ointment", "topical"),
+            ("액상제품", "경구용액", "liquid", "oral"),
+        ]
+        for name, dosage_form, physical_form, route in cases:
+            with self.subTest(dosage_form=dosage_form):
+                identity = app.build_product_identity_set(name, f"{name} 사용법", [self._source(name, dosage_form)])
+                subject = identity["subjects"][0]
+                self.assertEqual(subject["domain"], "medicinal_product")
+                self.assertEqual(subject["physicalForm"], physical_form)
+                self.assertEqual(subject["route"], route)
+                self.assertEqual(subject["publicationRights"]["status"], "allowed")
+
+    def test_manifest_splits_layout_semantics_and_uses_only_canonical_source_modes(self) -> None:
+        identity = app.build_product_identity_set(
+            "베아로반연고",
+            "베아로반연고 사용 전 확인",
+            [self._source("베아로반연고", "연고")],
+        )
+        prompts = [
+            {"role": "representative", "slotId": "representative_cover", "prompt": "정보형 대표 커버"},
+            {"role": "detail", "slotId": "dosage", "scenePurpose": "dosage_form_identity", "sectionId": "sec-a", "prompt": "공식 제형 확인"},
+            {"role": "action", "slotId": "usage", "scenePurpose": "preparation_before_use", "sectionId": "sec-b", "prompt": "손 씻기"},
+            {"role": "decision", "slotId": "warning", "scenePurpose": "warning_checklist", "sectionId": "sec-c", "prompt": "주의 확인"},
+        ]
+        manifest = app.build_image_manifest_revision(
+            article_id="article-a",
+            document_revision_id="doc-a",
+            identity_set=identity,
+            prompts=prompts,
+            assets=[],
+            required_body_count=3,
+        )
+        hero, product, usage, warning = manifest["slots"]
+        self.assertEqual((hero["layoutRole"], hero["sourceAssetMode"]), ("hero", "context_only"))
+        self.assertEqual((product["layoutRole"], product["semanticIntent"]), ("body", "product_identity"))
+        self.assertEqual(product["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(product["productionMode"], "direct_copy")
+        self.assertEqual(usage["sourceAssetMode"], "context_only")
+        self.assertEqual(warning["sourceAssetMode"], "context_only")
+        for slot in manifest["slots"]:
+            self.assertIn(slot["sourceAssetMode"], {"direct_verified_product_asset", "reference_asset", "context_only"})
+            self.assertTrue(slot["negativePrompt"])
+            self.assertEqual(slot["requiredCount"], 1)
+            self.assertIn("validation", slot)
+
+    def test_tablet_comparison_never_uses_softgel_or_eve_pro_template(self) -> None:
+        sources = [
+            self._source("리보트릴정0.5mg", "정제", "https://example.test/05.png"),
+            self._source("리보트릴정0.25mg", "정제", "https://example.test/025.png"),
+        ]
+        content = (
+            "## 제품 모양과 제형\n두 제품은 정제로 공식 성상을 확인한다.\n\n"
+            "## 함량 차이\n두 함량은 처방 조건이 다르다.\n\n"
+            "## 선택 전 확인\n의료진에게 병용약을 확인한다."
+        )
+        prompts = app.build_official_drug_comparison_image_prompts(
+            "리보트릴정",
+            "리보트릴정 0.5mg vs 0.25mg 비교",
+            content,
+            sources,
+        )
+        corpus = " ".join(item["prompt"] for item in prompts)
+        self.assertIn("정제", corpus)
+        self.assertNotRegex(corpus, r"청색 타원형 연질캡슐|EVE|PRO")
+        self.assertEqual(prompts[0]["requiredObjects"][0].find("정제") >= 0, True)
+        self.assertEqual(prompts[0]["allowedVisibleText"], [])
+
+    def test_partial_manifest_cannot_activate_and_complete_manifest_can(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "context", "sectionId": "a", "prompt": "맥락"},
+            {"role": "action", "slotId": "usage", "sectionId": "b", "prompt": "사용"},
+            {"role": "decision", "slotId": "warning", "sectionId": "c", "prompt": "주의"},
+        ]
+        partial = app.build_image_manifest_revision(
+            article_id="article-b", document_revision_id="doc-b", identity_set=identity,
+            prompts=prompts, assets=[{"id": "hero-asset", "slotId": "hero", "role": "representative", "status": "generated"}],
+            required_body_count=3,
+        )
+        self.assertEqual(partial["readiness"]["state"], "partial")
+        with self.assertRaises(ValueError):
+            app.activate_image_manifest(partial)
+        complete_assets = [
+            {"id": f"asset-{item['slotId']}", "slotId": item["slotId"], "role": item["role"], "sectionId": item.get("sectionId", ""), "status": "generated"}
+            for item in prompts
+        ]
+        complete = app.build_image_manifest_revision(
+            article_id="article-b", document_revision_id="doc-b", identity_set=identity,
+            prompts=prompts, assets=complete_assets, required_body_count=3,
+        )
+        self.assertEqual(complete["readiness"]["state"], "ready")
+        self.assertEqual(app.activate_image_manifest(complete)["lifecycle"], "active")
+
+    def test_keyword_job_marks_blocked_platforms_blocked_not_completed(self) -> None:
+        source = inspect.getsource(app._run_keyword_pipeline_job)
+        self.assertIn("blocked_platforms", source)
+        self.assertIn('status="blocked"', source)
+        self.assertLess(source.index("elif blocked_platforms"), source.rindex('status="completed"'))
+
+    def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
+        source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("draft.imageManifest?.slots", source)
+        self.assertIn("selectedBinding?.assetId", source)
+        self.assertIn("!draft.imageManifest ?", source)
+
+    def test_local_verified_product_asset_satisfies_paid_api_contract(self) -> None:
+        issues = app._image_prompt_contract_issues([{
+            "role": "detail",
+            "prompt": "운영자가 검증한 제품 원본을 그대로 사용한다.",
+            "sourceAssetRequired": True,
+            "sourceAssetMode": "direct_verified_product_asset",
+            "sourceAssetFile": "uploads/verified-product.png",
+        }])
+
+        self.assertEqual(issues, [])
+
+    def test_old_post_is_shadow_enriched_when_manifest_is_missing(self) -> None:
+        source = (app.ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn('not post.get("document") or not post.get("imageManifest")', source)
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):

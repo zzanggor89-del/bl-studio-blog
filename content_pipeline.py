@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pipeline_v2 import build_pipeline_bundle
+from image_manifest import build_image_manifest_revision, build_product_identity_set
 
 
 EXCLUDED_IMAGE_SECTIONS = ("faq", "자주 묻는", "태그", "참고 자료", "함께 보면", "관련 글")
@@ -867,4 +868,23 @@ def enrich_draft(draft: dict[str, Any]) -> dict[str, Any]:
     result["imagePlacementsV2"] = contract["imagePlacements"]
     result["representativeAssetId"] = contract["representativeAssetId"]
     result["imageAuditV2"] = contract["imageAudit"]
+    identity_set = build_product_identity_set(
+        str(result.get("keyword") or ""),
+        str(result.get("title") or ""),
+        list(result.get("sources") or []),
+    )
+    previous_manifest = result.get("imageManifest") if isinstance(result.get("imageManifest"), dict) else {}
+    result["productIdentitySet"] = identity_set
+    result["imageManifest"] = build_image_manifest_revision(
+        article_id=str(result.get("id") or ""),
+        document_revision_id=str(contract.get("revisionHash") or ""),
+        identity_set=identity_set,
+        prompts=list(document.get("imagePlan") or []),
+        assets=list(document.get("images") or []),
+        required_body_count=max(3, len([
+            item for item in (document.get("imagePlan") or [])
+            if str(item.get("role") or item.get("assetRole") or "") != "representative"
+        ])),
+        previous_manifest=previous_manifest,
+    )
     return result

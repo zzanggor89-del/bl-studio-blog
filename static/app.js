@@ -1802,19 +1802,35 @@ function structuredEditorBlocks(documentModel) {
 }
 
 function contractImages(draft) {
-  // V2 placements can contain only the three body images while the legacy
-  // generatedImages array still owns the representative cover. Merge both
-  // contracts by asset id instead of letting a non-empty V2 array hide it.
   const assetsById = new Map();
-  [...(draft.generatedImages || []), ...(draft.imageAssetsV2 || [])]
+  [...(draft.imageAssetsV2 || []), ...(draft.generatedImages || [])]
     .filter((item) => item && typeof item === 'object')
     .forEach((item) => {
       const key = String(item.assetId || item.id || item.file || item.localPath || item.path || '');
       if (!key) return;
       assetsById.set(key, {...(assetsById.get(key) || {}), ...item});
     });
-  const assets = [...assetsById.values()];
   const placements = new Map((draft.imagePlacementsV2 || []).map((item) => [String(item.assetId || ''), item]));
+  const manifestSlots = Array.isArray(draft.imageManifest?.slots) ? draft.imageManifest.slots : [];
+  const manifestAssets = manifestSlots.map((slot) => {
+    const assetId = String(slot?.selectedBinding?.assetId || '');
+    const asset = assetsById.get(assetId);
+    if (!asset) return null;
+    const placement = placements.get(assetId) || {};
+    return {
+      ...asset,
+      ...placement,
+      manifestSlotId:slot.slotId || '',
+      layoutRole:slot.layoutRole || '',
+      semanticIntent:slot.semanticIntent || '',
+      id:asset.id || assetId,
+      assetId,
+      file:asset.file || asset.localPath || asset.path || '',
+      sectionId:slot.sectionId || placement.targetSectionId || asset.sectionId || '',
+      isRepresentative:slot.layoutRole === 'hero',
+    };
+  }).filter(Boolean);
+  const assets = manifestSlots.length ? manifestAssets : [...assetsById.values()];
   return assets.map((asset) => {
     const assetId = String(asset.assetId || asset.id || '');
     const placement = placements.get(assetId) || {};
@@ -1830,7 +1846,8 @@ function buildEditorPackage(draft) {
   // Low-fit, orphaned, or unverified assets remain in the review inspector but
   // never enter a live editor package.
   const images = contractImages(draft);
-  const representativeId = String(draft.representativeAssetId || '');
+  const manifestHeroId = String((draft.imageManifest?.slots || []).find((slot) => slot?.layoutRole === 'hero')?.selectedBinding?.assetId || '');
+  const representativeId = manifestHeroId || String(draft.representativeAssetId || '');
   const representative = images.find((image) => String(image.assetId || image.id || '') === representativeId)
     || images.find((image) => image.isRepresentative === true || ['representative','cover'].includes(String(image.role || image.assetRole || '').toLowerCase()));
   const bodyImages = images.filter((image) => image !== representative);
@@ -1940,7 +1957,9 @@ async function openEditor(id, platform, automation = {}, triggerButton = null) {
     }
     const packageData = buildEditorPackage(draft);
     const structuredDocument = draft.documentV3 || draft.documentV2 || draft.document || {};
-    await api('/api/editor-transfer', {platform, draftId:id, keyword:draft.keyword || '', title:draft.title || '', category:draft.category || '', tags:draft.tags || [], html:packageData.html, text:packageData.text, blocks:packageData.blocks, images:packageData.images, imageAnchors:packageData.imageAnchors, sourceBlockIds:packageData.sourceBlockIds, sourceBlockTypeCounts:packageData.sourceBlockTypeCounts, document:structuredDocument, documentSchemaVersion:Number(structuredDocument.schemaVersion || 3), revisionHash:draft.revisionHashV2 || draft.revisionHash || draft.documentRevisionHash || '', desiredSettings:{visibility:'public', tags:draft.tags || [], representativeAssetId:draft.representativeAssetId || packageData.images[0]?.assetId || packageData.images[0]?.id || ''}, queueId:automation.queueId || '', autoPublish:automation.autoPublish === true});
+    const manifestHeroId = String((draft.imageManifest?.slots || []).find((slot) => slot?.layoutRole === 'hero')?.selectedBinding?.assetId || '');
+    const representativeAssetId = manifestHeroId || draft.representativeAssetId || (!draft.imageManifest ? (packageData.images[0]?.assetId || packageData.images[0]?.id || '') : '');
+    await api('/api/editor-transfer', {platform, draftId:id, keyword:draft.keyword || '', title:draft.title || '', category:draft.category || '', tags:draft.tags || [], html:packageData.html, text:packageData.text, blocks:packageData.blocks, images:packageData.images, imageAnchors:packageData.imageAnchors, sourceBlockIds:packageData.sourceBlockIds, sourceBlockTypeCounts:packageData.sourceBlockTypeCounts, document:structuredDocument, documentSchemaVersion:Number(structuredDocument.schemaVersion || 3), revisionHash:draft.revisionHashV2 || draft.revisionHash || draft.documentRevisionHash || '', desiredSettings:{visibility:'public', tags:draft.tags || [], representativeAssetId}, queueId:automation.queueId || '', autoPublish:automation.autoPublish === true});
     if (platform === 'naver') {
       const blogId = naverBlogSlug(state.config?.account?.blogId || state.config?.account?.blogUrl);
       if (!blogId) { setPage('settings'); throw new Error('네이버 블로그 ID를 먼저 저장하세요.'); }
