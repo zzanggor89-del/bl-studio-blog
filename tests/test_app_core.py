@@ -5673,6 +5673,11 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn('draft.get("imageManifest")', source)
         self.assertIn("activation still happens only after", source)
 
+    def test_human_image_approval_clears_manifest_hold_flags(self) -> None:
+        source = inspect.getsource(app.update_draft_image)
+        self.assertIn('current["manualImageReviewRequired"] = False', source)
+        self.assertIn('current["decision"] = "approved_by_human_review"', source)
+
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("draft.imageManifest?.slots", source)

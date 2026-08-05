@@ -16705,6 +16705,9 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
             current["approved"] = True
             current["approvedAt"] = now_iso()
             current["approvedBy"] = str(payload.get("reviewerId") or "local-user")
+            current["manualImageReviewRequired"] = False
+            current["requiresRegeneration"] = False
+            current["decision"] = "approved_by_human_review"
             images[index] = current
         else:
             images[index] = current
