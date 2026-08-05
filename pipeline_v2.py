@@ -1581,9 +1581,9 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
             str(raw.get(key) or "")
             for key in ("semanticIntent", "section", "alt", "actualDescription", "scenePurpose", "prompt")
         ))
-        source_section_id = "" if is_representative else str(raw.get("sectionId") or "")
-        target_id = source_section_id
-        platform_rewrite_remapped = False
+        target_id = "" if is_representative else str(raw.get("sectionId") or "")
+        source_section_id = "" if is_representative else str(raw.get("sourceSectionId") or target_id)
+        platform_rewrite_remapped = bool(raw.get("platformRewriteRemapped"))
         normalized = inspect_image_asset({
             **raw,
             "assetId": asset_id,

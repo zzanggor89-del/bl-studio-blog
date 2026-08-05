@@ -16,6 +16,7 @@ from keyword_harvester import refresh_signal_catalog
 from keyword_intelligence import KeywordCatalog
 from job_store import JobStore
 from pipeline_v2 import (
+    build_image_contract,
     build_claim_specs,
     build_evidence_catalog,
     build_pipeline_bundle,
@@ -5940,6 +5941,27 @@ class ImageRevisionStoreTests(unittest.TestCase):
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):
+    def test_image_contract_preserves_platform_section_remap_metadata(self) -> None:
+        contract = build_image_contract(
+            {
+                "id": "platform-remap",
+                "generatedImages": [{
+                    "assetId": "body-image",
+                    "file": "body-image.png",
+                    "sectionId": "target-section",
+                    "sourceSectionId": "source-section",
+                    "platformRewriteRemapped": True,
+                    "status": "approved",
+                }],
+            },
+            [{"sectionId": "target-section", "heading": "새 플랫폼 소제목"}],
+            platform="tistory",
+        )
+        placement = contract["placements"][0]
+        self.assertEqual(placement["sourceSectionId"], "source-section")
+        self.assertEqual(placement["targetSectionId"], "target-section")
+        self.assertTrue(placement["platformRewriteRemapped"])
+
     def test_independent_platform_sections_remap_shared_image_placements(self) -> None:
         source_ids = [f"source-{index}" for index in range(5)]
         target_ids = [f"target-{index}" for index in range(5)]
