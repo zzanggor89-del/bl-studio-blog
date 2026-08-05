@@ -4944,6 +4944,21 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertNotIn("scene_role_violation", app._generated_image_retry_reasons(asset))
 
+    def test_personal_care_illustration_cover_allows_unbranded_category_tube(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected",
+            "topicFitScore": 0.95,
+            "visualDefects": [],
+            "visibleText": "제로이드 선크림 / 핵심 내용과 확인할 점",
+            "intendedText": ["제로이드 선크림", "핵심 내용과 확인할 점"],
+            "role": app.REPRESENTATIVE_IMAGE_ROLE,
+            "productIdentityMode": "context_without_recreated_product",
+            "scenePurpose": "personal_care_product_illustration_cover",
+            "actualDescription": "An editorial cover with one large unbranded sunscreen tube illustration and no product label.",
+        }
+
+        self.assertNotIn("scene_role_violation", app._generated_image_retry_reasons(asset))
+
     def test_administration_context_allows_required_medicine_container(self) -> None:
         asset = {
             "actualAuditStatus": "inspected",

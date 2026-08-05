@@ -13975,6 +13975,7 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
             "dosage_form_identity", "verified_product_cover", "official_product_cover",
             "dosage_form_guide_cover", "administration_context", "paired_identity",
             "primary_difference", "decision_support", "secondary_difference",
+            "personal_care_product_illustration_cover",
         }
         and re.search(
             r"(?:medication|medicine|drug|bottle|tube|package|약병|의약품|약\s*용기|튜브|포장)",
