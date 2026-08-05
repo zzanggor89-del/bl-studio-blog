@@ -16591,6 +16591,15 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
                         "prompt": current.get("prompt"), "alt": current.get("alt"), "scene": current.get("scene"),
                         "section": current.get("section"), "sectionId": current.get("sectionId"),
                     })
+                else:
+                    # Policy refresh may reorganize sections. A one-slot repair
+                    # must retain the original immutable section binding and any
+                    # operator-supplied replacement prompt.
+                    prompt_payload["sectionId"] = current.get("sectionId")
+                    prompt_payload["section"] = current.get("section")
+                    for field in ("prompt", "alt", "scene"):
+                        if payload.get(field) is not None:
+                            prompt_payload[field] = current.get(field)
                 prompt_payload.setdefault("role", current.get("role") or current.get("assetRole"))
                 prompt_payload.setdefault("scenePurpose", current.get("scenePurpose"))
                 prompt_payload.setdefault("dosageKind", current.get("dosageKind"))

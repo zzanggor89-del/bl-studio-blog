@@ -5672,6 +5672,8 @@ class ImageManifestRevisionTests(unittest.TestCase):
         source = inspect.getsource(app.update_draft_image)
         self.assertIn('draft.get("imageManifest")', source)
         self.assertIn("activation still happens only after", source)
+        self.assertIn('prompt_payload["sectionId"] = current.get("sectionId")', source)
+        self.assertIn("operator-supplied replacement prompt", source)
 
     def test_human_image_approval_clears_manifest_hold_flags(self) -> None:
         source = inspect.getsource(app.update_draft_image)
