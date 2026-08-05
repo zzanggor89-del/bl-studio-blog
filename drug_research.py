@@ -24,6 +24,18 @@ DRUG_TERMS = (
     "상호작용", "주성분", "허가사항",
 )
 
+# These terms describe products whose ``크림``/``액`` fragments are not dosage
+# forms.  Check this context before the weak dosage-form heuristic so
+# ``선크림`` cannot be routed to the MFDS medicine pipeline merely because it
+# contains the substring ``크림``. Explicit medicine wording still wins.
+NON_DRUG_PRODUCT_TERMS = (
+    "선크림", "선스크린", "썬크림", "썬스크린", "자외선 차단제", "자외선차단제",
+    "spf", "pa++", "화장품", "클렌저", "클렌징", "세안", "이지워시",
+)
+EXPLICIT_DRUG_TERMS = (
+    "의약품", "일반약", "전문의약품", "약품", "복용", "복용법", "투약", "용법", "용량", "허가사항",
+)
+
 EZN6_EVE_PRODUCT = "이지엔6이브연질캡슐"
 EZN6_PRO_PRODUCT = "이지엔6프로연질캡슐"
 
@@ -64,6 +76,10 @@ def looks_like_drug_topic(keyword: str) -> bool:
         return False
     if _known_product_alias_queries(text):
         return True
+    if any(term in text for term in NON_DRUG_PRODUCT_TERMS) and not any(
+        term in text for term in EXPLICIT_DRUG_TERMS
+    ):
+        return False
     if any(term in text for term in DRUG_TERMS):
         return True
     for form in DOSAGE_FORMS:

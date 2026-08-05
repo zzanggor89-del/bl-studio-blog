@@ -4072,6 +4072,19 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             app.research_generation_blockers("타이레놀정", "정보형", []),
         )
 
+    def test_zeroid_sunscreen_does_not_require_medicine_evidence(self) -> None:
+        keyword = "제로이드 선크림"
+        title = "제로이드 선크림 이지워시, 클렌징 없이 지워도 될까?"
+        with patch.object(app, "collect_mfds_drug_sources") as collect:
+            sources = app.ensure_official_drug_sources(keyword, title, [])
+
+        self.assertEqual(sources, [])
+        collect.assert_not_called()
+        self.assertNotIn(
+            "의약품 공식 근거를 확보하지 못했습니다",
+            app.research_generation_blockers(keyword, "정보형", []),
+        )
+
     def test_platform_final_validation_precedes_image_generation_in_pipeline(self) -> None:
         source = inspect.getsource(app.run_keyword_pipeline)
 

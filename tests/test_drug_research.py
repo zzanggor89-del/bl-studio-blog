@@ -330,6 +330,16 @@ class DrugResearchTests(unittest.TestCase):
         self.assertTrue(drug_research.looks_like_drug_topic("이지엔 식스 비교"))
         self.assertFalse(drug_research.looks_like_drug_topic("실내 자전거 운동"))
 
+    def test_sunscreen_cosmetic_context_overrides_cream_substring(self) -> None:
+        self.assertFalse(drug_research.looks_like_drug_topic("제로이드 선크림"))
+        self.assertFalse(
+            drug_research.looks_like_drug_topic(
+                "제로이드 선크림 이지워시, 클렌징 없이 지워도 될까?"
+            )
+        )
+        self.assertFalse(drug_research.looks_like_drug_topic("SPF50+ 자외선 차단제 부작용"))
+        self.assertTrue(drug_research.looks_like_drug_topic("의약품 선크림 허가사항"))
+
     def test_ezn6_alias_expands_to_both_exact_comparison_products(self) -> None:
         candidates = drug_research._query_candidates("이지엔 식스 이브와 프로 비교")
         self.assertEqual(
