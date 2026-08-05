@@ -5940,6 +5940,36 @@ class ImageRevisionStoreTests(unittest.TestCase):
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):
+    def test_independent_platform_sections_remap_shared_image_placements(self) -> None:
+        source_ids = [f"source-{index}" for index in range(5)]
+        target_ids = [f"target-{index}" for index in range(5)]
+        asset_ids = ["asset-a", "asset-b", "asset-c"]
+        parent = {
+            "documentV3": {"blocks": [
+                {"type": "heading", "level": 2, "sectionId": section_id}
+                for section_id in source_ids
+            ]},
+            "generatedImages": [{"assetId": asset_id, "file": f"{asset_id}.png"} for asset_id in asset_ids],
+            "imageManifest": {"slots": [
+                {"layoutRole": "body", "sectionId": source_ids[index * 2], "selectedBinding": {"assetId": asset_id}}
+                for index, asset_id in enumerate(asset_ids)
+            ]},
+        }
+        variant = {
+            "documentV3": {"blocks": [
+                {"type": "heading", "level": 2, "sectionId": section_id}
+                for section_id in target_ids
+            ]},
+            "imagePlacementsV2": [
+                {"assetId": asset_id, "targetSectionId": source_ids[index * 2]}
+                for index, asset_id in enumerate(asset_ids)
+            ],
+        }
+        synced = app.sync_platform_variant_images(parent, variant)
+        placements = {item["assetId"]: item for item in synced["imagePlacementsV2"]}
+        self.assertEqual([placements[asset_id]["targetSectionId"] for asset_id in asset_ids], [target_ids[0], target_ids[2], target_ids[4]])
+        self.assertTrue(all(placements[asset_id]["platformRewriteRemapped"] for asset_id in asset_ids))
+
     def _draft(self) -> dict:
         sources = [{
             "title": "공식 안내",

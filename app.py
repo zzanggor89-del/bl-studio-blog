@@ -16087,6 +16087,64 @@ def sync_platform_variant_images(parent: dict[str, Any], variant: dict[str, Any]
         or ""
     )
     synced["imageAssetSetId"] = parent.get("imageAssetSetId") or synced.get("imageAssetSetId")
+    parent_document = parent.get("documentV3") or parent.get("documentV2") or {}
+    variant_document = synced.get("documentV3") or synced.get("documentV2") or {}
+
+    def h2_sections(document: dict[str, Any]) -> list[str]:
+        sections: list[str] = []
+        for block in document.get("blocks") or []:
+            if not isinstance(block, dict) or str(block.get("type") or "") != "heading":
+                continue
+            if int(block.get("level") or 2) != 2:
+                continue
+            section_id = str(block.get("sectionId") or "").strip()
+            if section_id and section_id not in sections:
+                sections.append(section_id)
+        return sections
+
+    source_sections = h2_sections(parent_document) if isinstance(parent_document, dict) else []
+    target_sections = h2_sections(variant_document) if isinstance(variant_document, dict) else []
+    if target_sections:
+        target_set = set(target_sections)
+        source_index = {section_id: index for index, section_id in enumerate(source_sections)}
+        existing = {
+            str(item.get("assetId") or ""): dict(item)
+            for item in (synced.get("imagePlacementsV2") or [])
+            if isinstance(item, dict) and str(item.get("assetId") or "")
+        }
+        body_slots = [
+            slot for slot in (synced.get("imageManifest") or {}).get("slots") or []
+            if isinstance(slot, dict) and str(slot.get("layoutRole") or "") != "hero"
+        ]
+        for slot_index, slot in enumerate(body_slots):
+            asset_id = str((slot.get("selectedBinding") or {}).get("assetId") or "").strip()
+            if not asset_id:
+                continue
+            placement = existing.get(asset_id, {"assetId": asset_id})
+            current_target = str(placement.get("targetSectionId") or "").strip()
+            if current_target in target_set:
+                existing[asset_id] = placement
+                continue
+            source_section = str(
+                placement.get("sourceSectionId")
+                or slot.get("sectionId")
+                or current_target
+                or ""
+            ).strip()
+            if source_section in source_index and len(source_sections) > 1:
+                target_index = round(source_index[source_section] * (len(target_sections) - 1) / (len(source_sections) - 1))
+            elif len(body_slots) > 1:
+                target_index = round(slot_index * (len(target_sections) - 1) / (len(body_slots) - 1))
+            else:
+                target_index = 0
+            placement.update({
+                "assetId": asset_id,
+                "sourceSectionId": source_section,
+                "targetSectionId": target_sections[target_index],
+                "platformRewriteRemapped": True,
+            })
+            existing[asset_id] = placement
+        synced["imagePlacementsV2"] = list(existing.values())
     return synced
 
 
@@ -18247,6 +18305,7 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
     variant = enrich_draft(variant)
     variant["productIdentitySet"] = dict(draft.get("productIdentitySet") or {})
     variant["imageManifest"] = dict(draft.get("imageManifest") or {})
+    variant = sync_platform_variant_images(draft, variant)
     variants[platform] = variant
     draft["platformVariants"] = variants
     return variant
