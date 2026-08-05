@@ -5700,6 +5700,12 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn('current["manualImageReviewRequired"] = False', source)
         self.assertIn('current["decision"] = "approved_by_human_review"', source)
 
+    def test_tistory_rewrite_retries_with_a_distinct_editorial_blueprint(self) -> None:
+        source = inspect.getsource(app.request_tistory_platform_rewrite)
+        self.assertIn("def request_projection", source)
+        self.assertIn("선택 결론을 먼저 제시하고", source)
+        self.assertIn("temperature=0.7", source)
+
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("draft.imageManifest?.slots", source)

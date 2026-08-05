@@ -18233,65 +18233,70 @@ def request_tistory_platform_rewrite(
 - Markdown으로 작성하며 JSON 이외의 설명은 출력하지 않습니다.
 
 {{"title":"티스토리용 제목","content":"티스토리용 Markdown 원고"}}"""
-    request_body = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "당신은 같은 취재 근거로 플랫폼별 중복문서가 아닌 독립 원고를 만드는 한국어 편집자입니다. "
-                    "Claim ID와 링크를 보존하고 JSON만 출력합니다."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.55,
-        "response_format": {"type": "json_object"},
-        "max_tokens": 7000,
-    }
-    request = Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(deepseek_completion_body(request_body), ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    response = _json_request_with_transient_retries(request, timeout=100, attempts=2)
-    choice = (response.get("choices") or [{}])[0]
-    message = choice.get("message") if isinstance(choice, dict) else {}
-    parsed = _json_object_from_model_text((message or {}).get("content") or "")
-    title = re.sub(r"\s+", " ", str(parsed.get("title") or "")).strip()[:100]
-    content = re.sub(
-        r"^```(?:markdown|md|text)?\s*|\s*```$",
-        "",
-        str(parsed.get("content") or "").strip(),
-        flags=re.IGNORECASE,
-    ).strip()
-    visible_chars = markdown_visible_char_count(content)
-    first_h2 = re.search(r"(?m)^##\s+", content)
-    intro_paragraphs = [
-        block.strip()
-        for block in re.split(r"\n\s*\n", content[:first_h2.start()] if first_h2 else "")
-        if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
-    ]
-    if not title or visible_chars < minimum_chars or len(intro_paragraphs) < 2:
-        raise ValueError("tistory_independent_rewrite_incomplete")
-    output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
-    missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
-    if missing_claim_ids:
-        raise ValueError("tistory_independent_rewrite_missing_claim_ids")
-    body_similarity = platform_body_similarity(str(draft.get("content") or ""), content)
+    def request_projection(extra_instruction: str = "", temperature: float = 0.55) -> dict[str, Any]:
+        user_prompt = prompt if not extra_instruction else f"{prompt}\n\n재작성 보정:\n{extra_instruction}"
+        request_body = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "당신은 같은 취재 근거로 플랫폼별 중복문서가 아닌 독립 원고를 만드는 한국어 편집자입니다. "
+                        "Claim ID와 링크를 보존하고 JSON만 출력합니다."
+                    ),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "max_tokens": 7000,
+        }
+        request = Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(deepseek_completion_body(request_body), ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        response = _json_request_with_transient_retries(request, timeout=100, attempts=2)
+        choice = (response.get("choices") or [{}])[0]
+        message = choice.get("message") if isinstance(choice, dict) else {}
+        parsed = _json_object_from_model_text((message or {}).get("content") or "")
+        title = re.sub(r"\s+", " ", str(parsed.get("title") or "")).strip()[:100]
+        content = re.sub(
+            r"^```(?:markdown|md|text)?\s*|\s*```$", "", str(parsed.get("content") or "").strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+        visible_chars = markdown_visible_char_count(content)
+        first_h2 = re.search(r"(?m)^##\s+", content)
+        intro_paragraphs = [
+            block.strip()
+            for block in re.split(r"\n\s*\n", content[:first_h2.start()] if first_h2 else "")
+            if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
+        ]
+        if not title or visible_chars < minimum_chars or len(intro_paragraphs) < 2:
+            raise ValueError("tistory_independent_rewrite_incomplete")
+        output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
+        if any(claim_id not in output_claim_ids for claim_id in claim_ids):
+            raise ValueError("tistory_independent_rewrite_missing_claim_ids")
+        body_similarity = platform_body_similarity(str(draft.get("content") or ""), content)
+        usage = deepseek_usage_details(response.get("usage") or {})
+        return {
+            "title": title, "content": content, "annotatedContent": content,
+            "similarity": body_similarity, "model": model, "usage": usage,
+            "cost": deepseek_cost_usd(model, usage),
+        }
+
+    rewrite = request_projection()
+    if float(rewrite.get("similarity") or 0) >= PLATFORM_BODY_SIMILARITY_LIMIT:
+        rewrite = request_projection(
+            "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
+            "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요.",
+            temperature=0.7,
+        )
+    body_similarity = float(rewrite.get("similarity") or 0)
     if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
         raise ValueError(f"tistory_independent_rewrite_too_similar:{body_similarity:.4f}")
-    usage = deepseek_usage_details(response.get("usage") or {})
-    return {
-        "title": title,
-        "content": content,
-        "annotatedContent": content,
-        "similarity": body_similarity,
-        "model": model,
-        "usage": usage,
-        "cost": deepseek_cost_usd(model, usage),
-    }
+    return rewrite
 
 
 def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: bool = False) -> dict[str, Any]:
