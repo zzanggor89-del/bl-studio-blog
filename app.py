@@ -18016,12 +18016,132 @@ def _json_request_with_transient_retries(
     raise OSError("API 응답을 받지 못했습니다.")
 
 
-def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: bool = False) -> dict[str, Any]:
-    """Render a platform package from the approved canonical document.
+PLATFORM_BODY_SIMILARITY_LIMIT = 0.86
 
-    Platforms may change formatting and image placement, but never rewrite
-    factual prose or create a second evidence-validation path.
+
+def _platform_plain_text(value: str) -> str:
+    text = html.unescape(str(value or ""))
+    text = re.sub(r"〔C:[^〕]+〕", " ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def platform_body_similarity(left: str, right: str) -> float:
+    return round(
+        difflib.SequenceMatcher(
+            None,
+            _platform_plain_text(left)[:12000],
+            _platform_plain_text(right)[:12000],
+        ).ratio(),
+        4,
+    )
+
+
+def request_tistory_platform_rewrite(
+    draft: dict[str, Any],
+    canonical_document: dict[str, Any],
+) -> dict[str, Any]:
+    """Create an independent Tistory projection from the approved claims.
+
+    The Evidence Catalog and ClaimSpec remain shared. Only editorial wording,
+    section order, headings, and opening structure may change. A failed or
+    overly similar rewrite is never replaced with the Naver body.
     """
+    api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
+    if not api_key:
+        raise ValueError("tistory_independent_rewrite_provider_unavailable")
+    base_url = (
+        os.environ.get("DEEPSEEK_BASE_URL")
+        or os.environ.get("BLOGFLOW_DEEPSEEK_BASE_URL")
+        or "https://api.deepseek.com"
+    ).rstrip("/")
+    profile = config_data().get("ai") if isinstance(config_data().get("ai"), dict) else {}
+    parent_title = str(canonical_document.get("title") or draft.get("title") or "").strip()
+    parent_content = str(draft.get("annotatedContent") or draft.get("content") or "").strip()
+    claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", parent_content))
+    claim_contract = "\n".join(f"- {claim_id}" for claim_id in claim_ids) or "- 명시 Claim ID 없음"
+    policy = resolve_deepseek_policy("platform_rewrite", profile, draft.get("keyword"), parent_title)
+    model = str(policy["model"])
+    prompt = f"""다음 네이버 승인 원고를 같은 근거 범위 안에서 티스토리용 독립 원고로 다시 작성하세요.
+
+키워드: {draft.get('keyword') or ''}
+네이버 제목: {parent_title}
+보존해야 할 Claim ID:
+{claim_contract}
+
+네이버 승인 원고:
+{parent_content}
+
+필수 규칙:
+- 새 사실, 수치, 효능, 사용법, 주의사항을 추가하지 않습니다.
+- 원문의 모든 Claim ID 표식 `〔C:...〕`을 정확히 한 번 이상 보존합니다.
+- 근거 링크 URL은 바꾸거나 새로 만들지 않습니다.
+- 제목은 검색 의도는 유지하되 네이버 제목과 문장 구조가 달라야 합니다.
+- 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
+- 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
+- 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
+- FAQ와 참고자료가 원문에 있으면 같은 근거 범위에서 유지하되 질문 표현은 새로 씁니다.
+- Markdown으로 작성하며 JSON 이외의 설명은 출력하지 않습니다.
+
+{{"title":"티스토리용 제목","content":"티스토리용 Markdown 원고"}}"""
+    request_body = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "당신은 같은 취재 근거로 플랫폼별 중복문서가 아닌 독립 원고를 만드는 한국어 편집자입니다. "
+                    "Claim ID와 링크를 보존하고 JSON만 출력합니다."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.55,
+        "response_format": {"type": "json_object"},
+        "max_tokens": 7000,
+    }
+    request = Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(deepseek_completion_body(request_body), ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    response = _json_request_with_transient_retries(request, timeout=100, attempts=2)
+    choice = (response.get("choices") or [{}])[0]
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    parsed = _json_object_from_model_text((message or {}).get("content") or "")
+    title = re.sub(r"\s+", " ", str(parsed.get("title") or "")).strip()[:100]
+    content = re.sub(
+        r"^```(?:markdown|md|text)?\s*|\s*```$",
+        "",
+        str(parsed.get("content") or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    if not title or markdown_visible_char_count(content, exclude_whitespace=False) < 800:
+        raise ValueError("tistory_independent_rewrite_incomplete")
+    output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
+    missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
+    if missing_claim_ids:
+        raise ValueError("tistory_independent_rewrite_missing_claim_ids")
+    body_similarity = platform_body_similarity(str(draft.get("content") or ""), content)
+    if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
+        raise ValueError(f"tistory_independent_rewrite_too_similar:{body_similarity:.4f}")
+    usage = deepseek_usage_details(response.get("usage") or {})
+    return {
+        "title": title,
+        "content": content,
+        "annotatedContent": content,
+        "similarity": body_similarity,
+        "model": model,
+        "usage": usage,
+        "cost": deepseek_cost_usd(model, usage),
+    }
+
+
+def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: bool = False) -> dict[str, Any]:
+    """Project approved claims into an independently written Tistory body."""
     platform = str(platform or "").strip().lower()
     if platform != "tistory":
         raise ValueError("현재 플랫폼 렌더러는 티스토리를 지원합니다.")
@@ -18031,7 +18151,7 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
     if (
         not regenerate
         and isinstance(cached, dict)
-        and cached.get("platformVariantPolicy") == "canonical_ir_renderer_only"
+        and cached.get("platformVariantPolicy") == "canonical_claims_independent_projection"
         and cached.get("canonicalDocumentId")
     ):
         return sync_platform_variant_images(draft, dict(cached))
@@ -18047,26 +18167,27 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
         canonical_document = parent_bundle["document"]
 
     canonical_document_id = str(canonical_document.get("documentId") or canonical_document.get("revisionHash") or "")
-    content = render_document_markdown(canonical_document)
+    rewrite = request_tistory_platform_rewrite(draft, canonical_document)
+    content = str(rewrite["content"])
     variant = {
         "id": f"{draft.get('id')}:tistory",
         "parentId": draft.get("id"),
         "platform": "tistory",
         "keyword": draft.get("keyword"),
         "category": resolve_platform_category("tistory", draft.get("category"), config_data()),
-        "title": str(canonical_document.get("title") or draft.get("title") or ""),
+        "title": str(rewrite["title"]),
         "content": content,
-        "annotatedContent": str(draft.get("annotatedContent") or content),
+        "annotatedContent": str(rewrite.get("annotatedContent") or content),
         "contentBlocks": parse_content_blocks(content),
         "contentQualityIssues": list(draft.get("contentQualityIssues") or []),
         "articlePlan": draft.get("articlePlan") or {},
         "platformProfile": {
             "platform": "tistory",
-            "mode": "renderer_only",
+            "mode": "independent_claim_projection",
             "editorialPolicy": platform_policy("tistory").metadata(),
         },
-        "platformVariantPolicy": "canonical_ir_renderer_only",
-        "generationMode": "canonical-ir-render",
+        "platformVariantPolicy": "canonical_claims_independent_projection",
+        "generationMode": "canonical-claims-platform-rewrite",
         "sourceMode": "evidence-catalog-claim-spec",
         "canonicalDocumentId": canonical_document_id,
         "outline": draft.get("outline") or [],
@@ -18091,11 +18212,19 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
         "representativeAssetId": str(draft.get("representativeAssetId") or ""),
         "imageAssetSetId": draft.get("imageAssetSetId") or f"{draft.get('id')}:images",
         "ai": {
-            "provider": "canonical-ir-renderer",
-            "inputTokens": 0,
-            "outputTokens": 0,
-            "cost": 0,
-            "estimatedCostUsd": 0,
+            "provider": "DeepSeek",
+            "model": rewrite.get("model"),
+            **dict(rewrite.get("usage") or {}),
+            "cost": rewrite.get("cost") or 0,
+            "estimatedCostUsd": rewrite.get("cost") or 0,
+        },
+        "similarityToNaver": round(float(rewrite.get("similarity") or 0) * 100, 2),
+        "platformIndependenceAudit": {
+            "failures": [],
+            "warnings": [],
+            "bodySimilarity": round(float(rewrite.get("similarity") or 0) * 100, 2),
+            "limit": round(PLATFORM_BODY_SIMILARITY_LIMIT * 100, 2),
+            "mode": "independent_claim_projection",
         },
         "createdAt": now_iso(),
     }
@@ -18137,7 +18266,7 @@ def save_platform_variant(draft_id: str, platform: str, regenerate: bool = False
         "passed": bool(canonical_document_id and canonical_document_id == variant_canonical_id),
         "canonicalDocumentId": canonical_document_id,
         "variantCanonicalDocumentId": variant_canonical_id,
-        "mode": "renderer_only",
+        "mode": "shared_claims_independent_projection",
     }
     variant["canonicalParityAudit"] = canonical_parity
     if not canonical_parity["passed"]:
@@ -18145,9 +18274,9 @@ def save_platform_variant(draft_id: str, platform: str, regenerate: bool = False
     variant["checks"] = run_checks(variant)
     variant["checks"]["checks"].insert(1, {
         "key": "canonical_ir_parity",
-        "label": "Canonical IR 일치",
+        "label": "Canonical 근거 계약 일치",
         "status": "통과",
-        "detail": "네이버와 티스토리는 동일한 승인 원고를 사용하고 플랫폼별 렌더링만 적용합니다.",
+        "detail": "네이버와 티스토리는 동일한 Evidence Catalog·ClaimSpec을 사용하고 문장과 구성은 독립적으로 생성합니다.",
     })
     parent.setdefault("platformVariants", {})[platform] = variant
     parent["updatedAt"] = now_iso()

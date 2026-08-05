@@ -5959,12 +5959,27 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         draft["claimLedgerV3"] = bundle["claimLedger"]
         return draft
 
-    def test_tistory_uses_canonical_document_without_ai_rewrite(self) -> None:
+    def _rewrite(self, draft: dict) -> dict:
+        claim_id = draft["claimSpecs"][0]["claimId"]
+        return {
+            "title": "제품 안내를 읽기 전에 확인할 기준",
+            "content": f"## 먼저 살펴볼 기준\n공식 안내에서 사용 전 확인 항목을 찾아봅니다. 〔C:{claim_id}〕",
+            "annotatedContent": f"## 먼저 살펴볼 기준\n공식 안내에서 사용 전 확인 항목을 찾아봅니다. 〔C:{claim_id}〕",
+            "similarity": 0.42,
+            "model": "deepseek-v4-flash",
+            "usage": {"inputTokens": 100, "outputTokens": 80},
+            "cost": 0.0001,
+        }
+
+    def test_tistory_uses_shared_claims_with_independent_prose(self) -> None:
         draft = self._draft()
-        variant = app.generate_platform_variant(draft, "tistory", regenerate=True)
-        self.assertEqual(variant["platformVariantPolicy"], "canonical_ir_renderer_only")
-        self.assertEqual(variant["generationMode"], "canonical-ir-render")
-        self.assertEqual(variant["ai"]["inputTokens"], 0)
+        with patch.object(app, "request_tistory_platform_rewrite", return_value=self._rewrite(draft)):
+            variant = app.generate_platform_variant(draft, "tistory", regenerate=True)
+        self.assertEqual(variant["platformVariantPolicy"], "canonical_claims_independent_projection")
+        self.assertEqual(variant["generationMode"], "canonical-claims-platform-rewrite")
+        self.assertEqual(variant["ai"]["inputTokens"], 100)
+        self.assertNotEqual(variant["title"], draft["title"])
+        self.assertLess(variant["similarityToNaver"], app.PLATFORM_BODY_SIMILARITY_LIMIT * 100)
         self.assertEqual(
             variant["canonicalDocumentId"],
             draft["documentV3"]["documentId"],
@@ -5972,13 +5987,21 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
 
     def test_explicit_claim_ids_are_preserved_for_platform_validation(self) -> None:
         draft = self._draft()
-        variant = app.generate_platform_variant(draft, "tistory", regenerate=True)
+        with patch.object(app, "request_tistory_platform_rewrite", return_value=self._rewrite(draft)):
+            variant = app.generate_platform_variant(draft, "tistory", regenerate=True)
         ledger = compile_claim_ledger(
             variant["annotatedContent"],
             draft["evidenceCatalog"],
             draft["claimSpecs"],
         )
         self.assertEqual(ledger["claims"][0]["status"], "supported")
+
+    def test_platform_plain_text_similarity_ignores_markup_not_prose(self) -> None:
+        left = "## 확인\n[공식 안내](https://example.test)를 확인합니다. 〔C:claim-1〕"
+        same = "<h2>확인</h2><p>공식 안내를 확인합니다.</p>"
+        different = "## 사용 전 기준\n먼저 필요한 항목을 목록으로 살펴봅니다."
+        self.assertGreater(app.platform_body_similarity(left, same), 0.9)
+        self.assertLess(app.platform_body_similarity(left, different), 0.7)
 
 
 if __name__ == "__main__":
