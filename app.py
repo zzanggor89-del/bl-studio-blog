@@ -18061,7 +18061,13 @@ def request_tistory_platform_rewrite(
     parent_title = str(canonical_document.get("title") or draft.get("title") or "").strip()
     parent_content = str(draft.get("annotatedContent") or draft.get("content") or "").strip()
     claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", parent_content))
+    if is_ymyl_topic(str(draft.get("keyword") or ""), str(draft.get("intent") or ""), parent_content) and not claim_ids:
+        raise ValueError("tistory_independent_rewrite_claim_contract_unavailable")
     claim_contract = "\n".join(f"- {claim_id}" for claim_id in claim_ids) or "- 명시 Claim ID 없음"
+    tistory_policy = platform_policy("tistory")
+    minimum_chars = int(tistory_policy.minimum_chars)
+    target_min_chars = int(tistory_policy.target_min_chars)
+    target_max_chars = int(tistory_policy.target_max_chars)
     policy = resolve_deepseek_policy("platform_rewrite", profile, draft.get("keyword"), parent_title)
     model = str(policy["model"])
     prompt = f"""다음 네이버 승인 원고를 같은 근거 범위 안에서 티스토리용 독립 원고로 다시 작성하세요.
@@ -18079,7 +18085,9 @@ def request_tistory_platform_rewrite(
 - 원문의 모든 Claim ID 표식 `〔C:...〕`을 정확히 한 번 이상 보존합니다.
 - 근거 링크 URL은 바꾸거나 새로 만들지 않습니다.
 - 제목은 검색 의도는 유지하되 네이버 제목과 문장 구조가 달라야 합니다.
+- 첫 H2 전에 제목 없는 도입 문단을 2개 이상 작성합니다.
 - 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
+- 공백과 Markdown을 제외한 본문은 최소 {minimum_chars}자, 권장 {target_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
 - FAQ와 참고자료가 원문에 있으면 같은 근거 범위에서 유지하되 질문 표현은 새로 씁니다.
@@ -18119,7 +18127,14 @@ def request_tistory_platform_rewrite(
         str(parsed.get("content") or "").strip(),
         flags=re.IGNORECASE,
     ).strip()
-    if not title or markdown_visible_char_count(content, exclude_whitespace=False) < 800:
+    visible_chars = markdown_visible_char_count(content)
+    first_h2 = re.search(r"(?m)^##\s+", content)
+    intro_paragraphs = [
+        block.strip()
+        for block in re.split(r"\n\s*\n", content[:first_h2.start()] if first_h2 else "")
+        if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
+    ]
+    if not title or visible_chars < minimum_chars or len(intro_paragraphs) < 2:
         raise ValueError("tistory_independent_rewrite_incomplete")
     output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
     missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]

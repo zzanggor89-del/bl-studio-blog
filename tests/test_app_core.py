@@ -6003,6 +6003,13 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertGreater(app.platform_body_similarity(left, same), 0.9)
         self.assertLess(app.platform_body_similarity(left, different), 0.7)
 
+    def test_ymyl_rewrite_requires_annotated_claim_contract(self) -> None:
+        draft = self._draft()
+        draft["keyword"] = "의약품 복용"
+        draft["annotatedContent"] = draft["content"]
+        with self.assertRaisesRegex(ValueError, "claim_contract_unavailable"):
+            app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
 
 if __name__ == "__main__":
     unittest.main()
