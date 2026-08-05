@@ -328,7 +328,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .article-preview h3 { margin: 24px 0 10px; font-size: 18px; }
 .article-preview p { max-width: 620px; margin: 0 auto 28px; text-align: left; line-height: 2.12; letter-spacing: .01em; word-break: keep-all; text-wrap: pretty; }
 .article-preview li { text-wrap: pretty; }
-.article-preview img { display: block; max-width: 100%; margin: 24px auto; border-radius: 12px; outline: 1px solid rgba(0,0,0,.1); outline-offset: -1px; }
+.article-preview img { display: block; width: 100%; max-width: 100%; height: auto; object-fit: contain; margin: 24px auto; border-radius: 12px; outline: 1px solid rgba(0,0,0,.1); outline-offset: -1px; }
 
 @media (max-width: 1180px) {
   :root { --sidebar-width: 228px; }
@@ -419,6 +419,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .image-review-list { display: grid; gap: 10px; }
 .image-review-card { overflow: hidden; border-radius: 14px; background: rgba(0,0,0,.22); box-shadow: 0 0 0 1px rgba(255,255,255,.07); }
 .image-review-card > img { display: block; width: 100%; aspect-ratio: 4/3; object-fit: cover; outline: 1px solid rgba(255,255,255,.1); outline-offset: -1px; }
+.representative-image-card > img { aspect-ratio: 1/1; object-fit: contain; background: #11131b; }
 .image-review-meta { display: grid; gap: 7px; padding: 10px; }
 .image-review-meta .input { min-height: 40px; font-size: 10px; }
 .image-review-actions { flex-wrap: wrap; }
