@@ -987,6 +987,20 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertNotIn("10세 미만", repaired)
         self.assertNotIn("clm_hurowarn", repaired)
         self.assertIn("out_of_scope_product_claim_removed", issues)
+        scoped = app._apply_product_claim_scope_to_draft({
+            "title": "코푸시럽에스와 뮤코코푸시럽 비교",
+            "annotatedContent": annotated,
+            "evidenceCatalog": catalog,
+            "claimSpecs": specs,
+        })
+        self.assertNotIn(
+            "clm_hurowarn",
+            {item["claimId"] for item in scoped["claimSpecs"]},
+        )
+        self.assertEqual(
+            scoped["productClaimScopeV2"]["status"],
+            "scoped_to_explicit_products",
+        )
 
     def test_unmarked_supported_numeric_block_is_bound_to_claim_spec(self) -> None:
         catalog = app.build_evidence_catalog([{

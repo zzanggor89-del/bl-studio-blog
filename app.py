@@ -8362,6 +8362,28 @@ def _scope_claim_specs_to_mentioned_products(
     )
 
 
+def _apply_product_claim_scope_to_draft(draft: dict[str, Any]) -> dict[str, Any]:
+    """Persist product scope in the canonical draft, not only a repair copy."""
+    target = dict(draft)
+    annotated, scoped_specs, issues = _scope_claim_specs_to_mentioned_products(
+        str(target.get("annotatedContent") or target.get("content") or ""),
+        title=str(target.get("title") or ""),
+        evidence_catalog=dict(target.get("evidenceCatalog") or {}),
+        claim_specs=list(target.get("claimSpecs") or []),
+    )
+    target["annotatedContent"] = annotated
+    target["content"] = strip_claim_markers(annotated)
+    target["contentBlocks"] = parse_content_blocks(target["content"])
+    target["claimSpecs"] = scoped_specs
+    if issues:
+        target["productClaimScopeV2"] = {
+            "status": "scoped_to_explicit_products",
+            "repairs": issues,
+            "claimSpecCount": len(scoped_specs),
+        }
+    return target
+
+
 def _structured_composition_claim(spec: dict[str, Any]) -> dict[str, str] | None:
     statement = str(spec.get("canonicalStatement") or "")
     if not all(term in statement for term in ("총량", "성분명", "분량", "단위")):
@@ -20708,6 +20730,7 @@ def finalize_naver_draft(
     target["annotatedContent"] = annotated
     target["content"] = strip_claim_markers(annotated)
     target["contentBlocks"] = parse_content_blocks(target["content"])
+    target = _apply_product_claim_scope_to_draft(target)
     plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
     faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(target["content"]))
     if faq_count == 0:
@@ -20867,6 +20890,7 @@ def finalize_tistory_variant(
     )
     target["content"] = strip_claim_markers(target["annotatedContent"])
     target["contentBlocks"] = parse_content_blocks(target["content"])
+    target = _apply_product_claim_scope_to_draft(target)
     plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
     faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(str(target.get("content") or "")))
     if faq_count == 0:
@@ -20956,7 +20980,8 @@ def finalize_tistory_variant(
             f"tistory_post_finalize_content_too_short:{final_visible}/{publishable_minimum}:"
             + json.dumps(expansion_history, ensure_ascii=False, separators=(",", ":"))[:900]
         )
-    required_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(parent.get("annotatedContent") or "")))
+    scoped_parent = _apply_product_claim_scope_to_draft(parent)
+    required_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(scoped_parent.get("annotatedContent") or "")))
     final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
     missing_claim_ids = sorted(required_claim_ids.difference(final_claim_ids))
     if missing_claim_ids:
