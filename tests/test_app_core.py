@@ -4776,6 +4776,54 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("세 개의 빈 원형 구간", prompts[2]["prompt"])
         self.assertEqual(app.official_drug_prompt_contract_issues(prompts, app.official_drug_visual_identity(sources)), [])
 
+    def test_mfds_short_tablet_form_and_family_sources_keep_exact_product_identity(self) -> None:
+        sources = [
+            {
+                "collectionProvider": "MFDS DrbEasyDrugInfoService",
+                "itemName": "타이레놀정500밀리그람(아세트아미노펜)",
+                "dosageForm": "정",
+                "referenceImageUrl": "https://example.test/tylenol-500.png",
+                "referenceImagePageUrl": "https://example.test/tylenol-500",
+            },
+            {
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "타이레놀정500밀리그람(아세트아미노펜)",
+                "dosageForm": "정",
+                "appearance": "흰색의 장방형 필름코팅정제",
+                "referenceImageUrl": "https://example.test/tylenol-500.png",
+                "referenceImagePageUrl": "https://example.test/tylenol-500",
+            },
+            {
+                "collectionProvider": "MFDS DrbEasyDrugInfoService",
+                "itemName": "어린이타이레놀현탁액(아세트아미노펜)",
+                "dosageForm": "현탁액",
+                "referenceImageUrl": "https://example.test/child-suspension.png",
+                "referenceImagePageUrl": "https://example.test/child-suspension",
+            },
+        ]
+
+        identity = app.official_drug_visual_identity(sources, "타이레놀")
+        prompts = app.build_official_drug_image_prompts(
+            "타이레놀",
+            "타이레놀 복용량 확인",
+            "## 제형과 함량\n정제 성상을 확인합니다.\n"
+            "## 복용 전 확인\n공식 복용법을 확인합니다.\n"
+            "## 중복 복용 주의\n다른 약과 중복되지 않는지 확인합니다.",
+            3,
+            sources,
+        )
+
+        self.assertEqual(identity["dosageKind"], "tablet")
+        self.assertEqual(identity["routeKind"], "oral")
+        self.assertEqual(identity["appearance"], "흰색의 장방형 필름코팅정제")
+        self.assertEqual(identity["referenceImageUrls"], ["https://example.test/tylenol-500.png"])
+        self.assertNotIn("https://example.test/child-suspension.png", identity["referenceImageUrls"])
+        self.assertEqual(
+            [item["scenePurpose"] for item in prompts],
+            ["dosage_form_identity", "administration_context", "warning_checklist"],
+        )
+        self.assertTrue(all(item["dosageKind"] == "tablet" for item in prompts))
+
     def test_topical_timing_article_uses_morning_evening_scene_instead_of_generic_warning_props(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",

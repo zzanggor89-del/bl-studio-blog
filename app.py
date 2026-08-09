@@ -11621,16 +11621,31 @@ def official_drug_visual_identity(
     keyword: str = "",
 ) -> dict[str, Any]:
     """Return only visual identity details verified by an exact MFDS record."""
-
-    source = next(
-        (
-            item for item in (sources or [])
-            if isinstance(item, dict)
-            and str(item.get("collectionProvider") or "").startswith("MFDS ")
+    official_sources = [
+        item for item in (sources or [])
+        if isinstance(item, dict)
+        and str(item.get("collectionProvider") or "").startswith("MFDS ")
+    ]
+    first_source = official_sources[0] if official_sources else {}
+    product_name = str(first_source.get("itemName") or keyword or "").strip()
+    product_key = _product_reference_key(product_name)
+    matching_sources = [
+        item for item in official_sources
+        if _product_reference_key(str(item.get("itemName") or "")) == product_key
+    ] or ([first_source] if first_source else [])
+    # EasyDrug commonly provides the image while the permit record provides
+    # the exact appearance. Select the richest row for identity fields, but
+    # keep references from this exact product only. Mixing a broad brand
+    # family's tablet, suspension and ER URLs recreated the wrong dosage form.
+    source = max(
+        matching_sources,
+        key=lambda item: (
+            bool(str(item.get("appearance") or item.get("chart") or "").strip()),
+            "DrugPrdtPrmsnInfoService" in str(item.get("collectionProvider") or ""),
+            bool(str(item.get("referenceImageUrl") or "").strip()),
         ),
-        {},
+        default={},
     )
-    product_name = str(source.get("itemName") or keyword or "").strip()
     dosage_form = str(source.get("dosageForm") or "").strip()
     appearance = re.sub(r"\s+", " ", str(source.get("appearance") or source.get("chart") or "")).strip()
     corpus = f"{product_name} {dosage_form} {appearance}".lower()
@@ -11655,7 +11670,7 @@ def official_drug_visual_identity(
     elif "캡슐" in corpus or "capsule" in corpus:
         dosage_kind = "capsule"
         dosage_label = "캡슐"
-    elif any(term in corpus for term in ("정제", "필름코팅정", "장용정", "서방정", "구강붕해정", "tablet")):
+    elif dosage_form == "정" or any(term in corpus for term in ("정제", "필름코팅정", "장용정", "서방정", "구강붕해정", "tablet")):
         dosage_kind = "tablet"
         dosage_label = "정제"
     elif "외용액" in corpus or dosage_form in {"액", "용액"}:
@@ -11694,17 +11709,13 @@ def official_drug_visual_identity(
         container_label = "확인되지 않은 용기"
     official_reference_urls = unique([
         str(item.get("referenceImageUrl") or "").strip()
-        for item in (sources or [])
-        if isinstance(item, dict)
-        and str(item.get("collectionProvider") or "").startswith("MFDS ")
-        and str(item.get("referenceImageUrl") or "").startswith(("https://", "http://"))
+        for item in matching_sources
+        if str(item.get("referenceImageUrl") or "").startswith(("https://", "http://"))
     ])
     reference_page_urls = unique([
         _mfds_reference_page_url(item)
-        for item in (sources or [])
-        if isinstance(item, dict)
-        and str(item.get("collectionProvider") or "").startswith("MFDS ")
-        and _mfds_reference_page_url(item)
+        for item in matching_sources
+        if _mfds_reference_page_url(item)
     ])
     direct_source_urls = official_reference_urls or reference_page_urls[:1]
     return {
