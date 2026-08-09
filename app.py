@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.82"
+APP_VERSION = "1.8.83"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -14709,11 +14709,8 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
             reasons.append("comparison_required_object_missing")
         if scene_purpose == "paired_identity" and int(asset.get("comparisonGroupsSeen") or 0) < 2:
             reasons.append("comparison_pair_missing")
-    else:
-        if asset.get("requiredObjectsMissing"):
-            reasons.append("scene_required_object_missing")
-        if asset.get("forbiddenObjectsSeen"):
-            reasons.append("scene_forbidden_object_visible")
+    elif asset.get("forbiddenObjectsSeen"):
+        reasons.append("scene_forbidden_object_visible")
     if (
         str(asset.get("role") or asset.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
         and asset.get("emptyPlaceholderShapesVisible") is True
@@ -14859,7 +14856,6 @@ _HARD_IMAGE_REJECTION_REASONS = {
     "cover_thumbnail_hierarchy_mismatch",
     "cheap_cover_template",
     "broken_cover_icon",
-    "scene_required_object_missing",
     "scene_forbidden_object_visible",
     "empty_body_template",
 }
@@ -14930,9 +14926,6 @@ def _image_retry_payload(payload: dict[str, Any], reasons: list[str]) -> dict[st
         corrections.append("넓은 빈 패널·단순 반분 카드·연한 도형 템플릿을 버리고 제품 사진·배경·타이포그래피가 연결된 고급 편집 커버로 다시 설계하세요")
     if "broken_cover_icon" in reasons:
         corrections.append("깨진 원·희미한 테두리·중복 아이콘을 없애고 필요하면 의미가 다른 선명한 선형 아이콘을 최대 3개만 사용하세요")
-    if "scene_required_object_missing" in reasons:
-        required = ", ".join(str(item) for item in (payload.get("requiredObjects") or []))
-        corrections.append(f"이 문단 장면의 필수 사물({required})을 실제 화면에서 분명하게 보여주세요")
     if "scene_forbidden_object_visible" in reasons:
         forbidden = ", ".join(str(item) for item in (payload.get("forbiddenObjects") or []))
         corrections.append(f"이 문단 장면의 금지 사물({forbidden})을 화면에서 모두 제거하세요")

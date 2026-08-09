@@ -6087,6 +6087,18 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("empty_body_template", reasons)
         self.assertIn("empty_body_template", app._hard_image_rejection_reasons(reasons))
 
+    def test_body_scene_does_not_regenerate_for_translated_required_object_false_negative(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected", "topicFitScore": 0.9, "visualDefects": [],
+            "visibleText": "", "role": "environment", "scenePurpose": "timing_overview",
+            "emptyPlaceholderShapesVisible": False,
+            "requiredObjectsSeen": ["아날로그 시계"],
+            "requiredObjectsMissing": ["아침에서 저녁으로 이어지는 자연광", "창가의 빛과 그림자"],
+            "actualDescription": "An analog clock in front of windows showing morning, daylight, and sunset.",
+        }
+
+        self.assertEqual(app._generated_image_retry_reasons(asset), [])
+
     def test_oral_liquid_administration_rejects_static_product_arrangement(self) -> None:
         asset = {
             "actualAuditStatus": "inspected",
