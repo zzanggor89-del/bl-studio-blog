@@ -98,6 +98,7 @@ from image_manifest import (
     build_product_identity_set,
     image_manifest_bound_asset_ids,
     image_manifest_generation_prompts,
+    project_validated_manifest_bindings,
     image_manifest_representative_asset_id,
     image_manifest_readiness,
 )
@@ -108,7 +109,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.83"
+APP_VERSION = "1.8.84"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -12301,6 +12302,53 @@ def append_representative_image_prompt(
     return [build_representative_image_prompt(keyword, title, sources), *body]
 
 
+def verified_registry_product_asset_references() -> set[str]:
+    """Return product references independently verified in the asset ledger.
+
+    A generated editorial cover stores its verified product reference in the
+    immutable asset registry.  The reference is not necessarily repeated in
+    the article's evidence sources (operator uploads are the common case), so
+    publication sanitization must consult both ledgers.  Merely copying
+    ``sourceAssetVerified`` into a draft is insufficient: the exact reference,
+    trusted provenance, and local file presence must all match a registry row.
+    """
+    trusted_exact = {
+        "mfds", "manufacturer", "official", "operator_upload",
+        "operator_verified_product_asset",
+    }
+    rejected_statuses = {
+        "failed", "error", "rejected", "rejected_after_pixel_audit",
+        "rejected_unverified_source_asset", "cancelled", "canceled",
+    }
+    verified: set[str] = set()
+    for record in read_json(ASSETS_FILE, []):
+        if not isinstance(record, dict) or record.get("sourceAssetVerified") is not True:
+            continue
+        if str(record.get("status") or "").strip().lower() in rejected_statuses:
+            continue
+        provenance = str(record.get("referenceProvenance") or "").strip().lower()
+        trusted_provenance = (
+            provenance in trusted_exact
+            or provenance.startswith("mfds ")
+            or provenance.startswith("official ")
+            or provenance.startswith("manufacturer ")
+        )
+        if not trusted_provenance:
+            continue
+        for field in ("file", "url", "sourceAsset", "sourceAssetFile"):
+            reference = str(record.get(field) or "").strip()
+            if not reference:
+                continue
+            if reference.startswith("/media/"):
+                local_path = local_media_path(reference)
+                if not local_path or not local_path.is_file():
+                    continue
+            elif not reference.startswith(("https://", "http://")):
+                continue
+            verified.add(reference)
+    return verified
+
+
 def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict[str, Any]:
     """Remove every product reference that is not an approved publishable asset.
 
@@ -12342,6 +12390,13 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
         and local_media_path(str(value).strip())
         and local_media_path(str(value).strip()).is_file()
     }
+    # Product assets and editorial evidence have different lifecycles.  An
+    # operator/MFDS source can legitimately live only in the asset ledger;
+    # include those exact verified references without trusting draft flags.
+    verified_registry_assets = verified_registry_product_asset_references()
+    verified_product_assets = (
+        verified_product_urls | verified_operator_files | verified_registry_assets
+    )
     result = copy.deepcopy(draft)
     for field in ("imagePrompts", "generatedImages"):
         items = result.get(field)
@@ -12361,7 +12416,7 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                 },
             }
             verified_asset_match = bool(
-                (declared_assets - {""}) & (verified_product_urls | verified_operator_files)
+                (declared_assets - {""}) & verified_product_assets
             )
             verified_direct_asset = (
                 str(item.get("sourceAssetMode") or "") == "direct_verified_product_asset"
@@ -16425,6 +16480,10 @@ def _attach_v3_contract(
         if isinstance(item, dict)
     ]
     parent_id = str(article_id or target.get("parentId") or target.get("id") or "")
+    target["generatedImages"] = project_validated_manifest_bindings(
+        [item for item in (target.get("generatedImages") or []) if isinstance(item, dict)],
+        target.get("imageManifest") if isinstance(target.get("imageManifest"), dict) else {},
+    )
     target["generatedImages"] = [
         _prepare_image_for_contract(item, article_id=parent_id)
         for item in (target.get("generatedImages") or []) if isinstance(item, dict)

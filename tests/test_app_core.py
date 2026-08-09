@@ -4176,6 +4176,102 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(verified["imagePrompts"][0]["referenceMode"], app.VERIFIED_REFERENCE_SCENE_MODE)
         self.assertEqual(verified["imagePrompts"][0]["referenceImageUrls"], [official_url])
 
+    def test_final_contract_preserves_registry_verified_product_reference(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir) / "media"
+            media_dir.mkdir()
+            source_path = media_dir / "verified-source.jpg"
+            hero_path = media_dir / "hero.png"
+            Image.new("RGB", (32, 32), (220, 30, 30)).save(source_path)
+            Image.new("RGB", (32, 32), (15, 50, 105)).save(hero_path)
+            assets_path = Path(temp_dir) / "assets.json"
+            assets_path.write_text(json.dumps([{
+                "id": "verified-source",
+                "file": "/media/verified-source.jpg",
+                "status": "generated",
+                "sourceAssetVerified": True,
+                "referenceProvenance": "mfds",
+            }], ensure_ascii=False), encoding="utf-8")
+            hero = {
+                "id": "verified-hero",
+                "file": "/media/hero.png",
+                "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                "status": "generated",
+                "approved": True,
+                "sourceAssetMode": "reference_asset",
+                "sourceAssetVerified": True,
+                "sourceAssetFile": "/media/verified-source.jpg",
+                "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                "referenceUsage": "reference",
+                "referenceProvenance": "operator_verified_product_asset",
+                "referenceApplied": True,
+                "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+                "productReferenceAuditStatus": "inspected",
+                "productReferenceMatchScore": 0.95,
+                "productReferenceIdentityMismatch": False,
+                "productReferencePastedCardVisible": False,
+                "actualAuditStatus": "inspected",
+                "actualDescription": "검증된 붉은 시럽 제품을 활용한 정보형 대표 커버",
+            }
+            with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
+                app, "ASSETS_FILE", assets_path,
+            ):
+                finalized, bundle = app._attach_v3_contract({
+                    "id": "registry-cover-article",
+                    "keyword": "코푸시럽",
+                    "title": "코푸시럽 핵심 확인",
+                    "content": "## 제품 확인\n공식 원본과 사용 전 확인사항을 살펴봅니다.",
+                    "sources": [],
+                    "generatedImages": [hero],
+                    "representativeAssetId": "verified-hero",
+                }, "naver")
+
+        saved_hero = next(
+            item for item in finalized["generatedImages"]
+            if item["id"] == "verified-hero"
+        )
+        self.assertEqual(saved_hero["sourceAssetMode"], "reference_asset")
+        self.assertTrue(saved_hero["sourceAssetVerified"])
+        self.assertNotIn(
+            "representative_image_must_be_generated_cover",
+            {item["code"] for item in bundle["imageAudit"]["hardFailures"]},
+        )
+
+    def test_registry_reference_requires_matching_file_and_trusted_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir) / "media"
+            media_dir.mkdir()
+            source_path = media_dir / "untrusted.jpg"
+            source_path.write_bytes(b"not-an-image")
+            assets_path = Path(temp_dir) / "assets.json"
+            assets_path.write_text(json.dumps([{
+                "id": "untrusted",
+                "file": "/media/untrusted.jpg",
+                "status": "generated",
+                "sourceAssetVerified": True,
+                "referenceProvenance": "random_blog",
+            }]), encoding="utf-8")
+            with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
+                app, "ASSETS_FILE", assets_path,
+            ):
+                cleaned = app.sanitize_unverified_representative_references({
+                    "sources": [],
+                    "generatedImages": [{
+                        "id": "forged-cover",
+                        "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                        "sourceAssetMode": "reference_asset",
+                        "sourceAssetVerified": True,
+                        "sourceAssetFile": "/media/untrusted.jpg",
+                        "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                        "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+                    }],
+                })
+
+        self.assertEqual(cleaned["generatedImages"][0]["sourceAssetMode"], "context_only")
+        self.assertFalse(cleaned["generatedImages"][0]["sourceAssetVerified"])
+
     def test_official_drug_cover_uses_verified_reference_for_natural_scene(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
@@ -6481,6 +6577,38 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
 
 class ImageManifestRevisionTests(unittest.TestCase):
+    def test_ready_manifest_is_the_single_legacy_placement_approval_source(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "body-a", "sectionId": "section-a", "prompt": "본문 A"},
+            {"role": "action", "slotId": "body-b", "sectionId": "section-b", "prompt": "본문 B"},
+            {"role": "decision", "slotId": "body-c", "sectionId": "section-c", "prompt": "본문 C"},
+        ]
+        assets = [
+            {"id": "hero-asset", "slotId": "hero", "role": "representative", "status": "approved"},
+            {"id": "body-asset", "slotId": "body-a", "role": "context", "sectionId": "section-a", "status": "approved"},
+            {"id": "body-b-asset", "slotId": "body-b", "role": "action", "sectionId": "section-b", "status": "approved"},
+            {"id": "body-c-asset", "slotId": "body-c", "role": "decision", "sectionId": "section-c", "status": "approved"},
+        ]
+        manifest = app.build_image_manifest_revision(
+            article_id="projection", document_revision_id="doc", identity_set=identity,
+            prompts=prompts, assets=assets, required_body_count=1,
+        )
+
+        projected = app.project_validated_manifest_bindings([
+            *assets,
+            {"id": "unbound", "role": "context", "status": "approved"},
+        ], manifest)
+        by_id = {item["id"]: item for item in projected}
+
+        self.assertTrue(manifest["readiness"]["ready"])
+        self.assertEqual(by_id["body-asset"]["placementStatus"], "bound")
+        self.assertEqual(by_id["body-asset"]["assetDecision"], "reuse")
+        self.assertEqual(by_id["body-asset"]["manifestSlotId"], "body-a")
+        self.assertFalse(by_id["body-asset"]["requiresRegeneration"])
+        self.assertNotIn("manifestBindingValidated", by_id["unbound"])
+
     def _source(self, name: str, dosage_form: str, image: str = "https://example.test/product.png") -> dict:
         return {
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",

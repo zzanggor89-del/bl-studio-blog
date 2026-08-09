@@ -625,6 +625,65 @@ def image_manifest_readiness(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def project_validated_manifest_bindings(
+    images: list[dict[str, Any]],
+    manifest: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Project READY manifest decisions onto legacy image rows.
+
+    Render/evidence contracts still consume ``generatedImages`` while the
+    migration to ImageManifest is completed.  This adapter is deliberately
+    one-way: only an exact selected binding from a READY immutable revision can
+    override the old semantic scorer.  An incomplete/held manifest or an
+    unrelated asset receives no approval fields.
+    """
+    result = [dict(item) for item in (images or []) if isinstance(item, dict)]
+    manifest = manifest if isinstance(manifest, dict) else {}
+    if not image_manifest_readiness(manifest).get("ready"):
+        return result
+    manifest_revision_id = _clean(manifest.get("manifestRevisionId"))
+    validated_by_asset: dict[str, dict[str, Any]] = {}
+    for slot in manifest.get("slots") or []:
+        if not isinstance(slot, dict) or _clean(slot.get("executionState")) != "validated":
+            continue
+        validation = slot.get("validation") if isinstance(slot.get("validation"), dict) else {}
+        if (
+            validation.get("source") == "failed"
+            or validation.get("generation") not in {"complete", "passed"}
+            or validation.get("visual") != "passed"
+            or validation.get("placement") not in {"passed", "not_required"}
+        ):
+            continue
+        binding = slot.get("selectedBinding") if isinstance(slot.get("selectedBinding"), dict) else {}
+        asset_id = _clean(binding.get("assetId"))
+        if asset_id:
+            validated_by_asset[asset_id] = slot
+    for item in result:
+        asset_id = _clean(item.get("assetId") or item.get("id"))
+        slot = validated_by_asset.get(asset_id)
+        if not slot:
+            continue
+        hero = _clean(slot.get("layoutRole")) == "hero"
+        item.update({
+            "manifestRevisionId": manifest_revision_id,
+            "manifestSlotId": _clean(slot.get("slotId")),
+            "manifestBindingValidated": True,
+            "manifestBindingRevisionId": _clean(
+                (slot.get("selectedBinding") or {}).get("bindingRevisionId")
+            ),
+            "placementStatus": "representative" if hero else "bound",
+            "assetDecision": "representative" if hero else "reuse",
+            "requiresRegeneration": False,
+        })
+        if not hero:
+            item["sectionId"] = _clean(slot.get("sectionId"))
+        if slot.get("productIdentityMode"):
+            item["productIdentityMode"] = slot.get("productIdentityMode")
+        if slot.get("separateProductIdentitySlotId"):
+            item["separateProductIdentitySlotId"] = slot.get("separateProductIdentitySlotId")
+    return result
+
+
 def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     prompts: list[dict[str, Any]] = []
     for slot in manifest.get("slots") or []:
