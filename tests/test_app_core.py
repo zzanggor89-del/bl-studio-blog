@@ -6738,13 +6738,13 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
     def test_tistory_rewrite_repairs_incomplete_first_projection_and_sums_usage(self) -> None:
         draft = self._draft()
         claim_id = draft["claimSpecs"][0]["claimId"]
-        valid_content = (
+        content_without_claim_marker = (
             "무엇을 먼저 확인할지 짧게 정리해 보겠습니다.\n\n"
             "공식 안내의 범위 안에서 실제 확인 순서를 나눠 보겠습니다.\n\n"
             "## 사용 전에 볼 기준\n"
             + ("공식 안내에 적힌 확인 항목을 차례대로 살펴봅니다. " * 180)
-            + f"〔C:{claim_id}〕"
         )
+        valid_content = content_without_claim_marker + f"〔C:{claim_id}〕"
         responses = [
             {
                 "choices": [{"message": {"content": json.dumps({
@@ -6756,9 +6756,16 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             {
                 "choices": [{"message": {"content": json.dumps({
                     "title": "공식 안내를 읽는 순서와 확인 기준",
-                    "content": valid_content,
+                    "content": content_without_claim_marker,
                 }, ensure_ascii=False)}}],
                 "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+            },
+            {
+                "choices": [{"message": {"content": json.dumps({
+                    "title": "공식 안내를 읽는 순서와 확인 기준",
+                    "content": valid_content,
+                }, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 25},
             },
         ]
         with (
@@ -6767,16 +6774,23 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         ):
             rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
 
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(rewrite["providerAttempts"], 2)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(rewrite["providerAttempts"], 3)
         self.assertIn("content_too_short", rewrite["repairReasons"])
         self.assertIn("intro_paragraphs_missing", rewrite["repairReasons"])
-        self.assertEqual(rewrite["usage"]["inputTokens"], 30)
-        self.assertEqual(rewrite["usage"]["outputTokens"], 20)
+        self.assertIn("missing_claim_ids", rewrite["repairReasons"])
+        self.assertEqual(rewrite["usage"]["inputTokens"], 60)
+        self.assertEqual(rewrite["usage"]["outputTokens"], 45)
         second_request = json.loads(request.call_args_list[1].args[0].data.decode("utf-8"))
         second_prompt = second_request["messages"][1]["content"]
         self.assertIn("직전 본문은", second_prompt)
         self.assertIn("도입 문단을 반드시 2개 이상", second_prompt)
+        self.assertIn("짧은 결과", second_prompt)
+        third_request = json.loads(request.call_args_list[2].args[0].data.decode("utf-8"))
+        third_prompt = third_request["messages"][1]["content"]
+        self.assertIn(claim_id, third_prompt)
+        self.assertIn("사용 전 제품의 공식 안내를 확인합니다.", third_prompt)
+        self.assertIn("공식 안내를 읽는 순서와 확인 기준", third_prompt)
 
 
 if __name__ == "__main__":

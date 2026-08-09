@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.56"
+APP_VERSION = "1.8.57"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -18744,7 +18744,19 @@ def request_tistory_platform_rewrite(
         or os.environ.get("BLOGFLOW_DEEPSEEK_BASE_URL")
         or "https://api.deepseek.com"
     ).rstrip("/")
-    claim_contract = "\n".join(f"- {claim_id}" for claim_id in claim_ids) or "- 명시 Claim ID 없음"
+    claim_text_by_id: dict[str, str] = {}
+    for block in canonical_document.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        block_text = re.sub(r"\s+", " ", str(block.get("text") or "")).strip()
+        for claim_id in block.get("claimIds") or []:
+            normalized_id = str(claim_id or "").strip()
+            if normalized_id and block_text and normalized_id not in claim_text_by_id:
+                claim_text_by_id[normalized_id] = block_text
+    claim_contract = "\n".join(
+        f"- {claim_id}: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 ID 문장'}"
+        for claim_id in claim_ids
+    ) or "- 명시 Claim ID 없음"
     tistory_policy = platform_policy("tistory")
     minimum_chars = int(tistory_policy.minimum_chars)
     target_min_chars = int(tistory_policy.target_min_chars)
@@ -18858,14 +18870,28 @@ def request_tistory_platform_rewrite(
         attempts.append(rewrite)
         validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
         issue_codes = [str(item) for item in (validation.get("issueCodes") or []) if str(item)]
+        print(
+            "Tistory projection attempt "
+            f"{attempt_index + 1}: visible={int(validation.get('visibleChars') or 0)} "
+            f"intro={int(validation.get('introParagraphCount') or 0)} "
+            f"missing_claims={len(validation.get('missingClaimIds') or [])} "
+            f"similarity={float(rewrite.get('similarity') or 0):.4f} "
+            f"issues={','.join(issue_codes) or 'none'}"
+        )
         if not issue_codes:
             break
         repair_reasons.extend(issue_codes)
         if attempt_index >= 2:
             break
 
+        previous_projection = json.dumps(
+            {"title": str(rewrite.get("title") or ""), "content": str(rewrite.get("content") or "")},
+            ensure_ascii=False,
+        )
         repair_instructions = [
-            "직전 결과의 문제만 고친 완전한 JSON 원고를 처음부터 다시 출력하세요. 새 사실은 추가하지 마세요."
+            "아래 직전 생성 결과를 기준으로 지적된 문제만 고쳐 완전한 JSON 원고를 다시 출력하세요. "
+            "통과한 문단과 Claim은 유지하고 새 사실은 추가하지 마세요.",
+            f"직전 생성 결과:\n{previous_projection}",
         ]
         if "missing_title" in issue_codes:
             repair_instructions.append("title 필드에 네이버 제목과 문장 구조가 다른 완전한 한국어 제목을 넣으세요.")
@@ -18879,7 +18905,10 @@ def request_tistory_platform_rewrite(
             repair_instructions.append("첫 H2 앞에 제목이나 목록이 아닌 서로 다른 도입 문단을 반드시 2개 이상 두세요.")
         if "missing_claim_ids" in issue_codes:
             missing_ids = [str(item) for item in (validation.get("missingClaimIds") or []) if str(item)]
-            missing_checklist = "\n".join(f"- {claim_id}" for claim_id in missing_ids) or claim_contract
+            missing_checklist = "\n".join(
+                f"- {claim_id}: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 ID 문장'}"
+                for claim_id in missing_ids
+            ) or claim_contract
             repair_instructions.append(
                 "아래 누락 Claim ID를 해당 근거 문장 끝에 정확히 넣고 하나도 생략하지 마세요:\n"
                 f"{missing_checklist}"
@@ -18893,7 +18922,8 @@ def request_tistory_platform_rewrite(
     final_issues = [str(item) for item in (final_validation.get("issueCodes") or []) if str(item)]
     if final_issues:
         if "missing_claim_ids" in final_issues:
-            raise ValueError("tistory_independent_rewrite_missing_claim_ids")
+            missing_ids = [str(item) for item in (final_validation.get("missingClaimIds") or []) if str(item)]
+            raise ValueError("tistory_independent_rewrite_missing_claim_ids:" + ",".join(missing_ids))
         if "too_similar" in final_issues:
             raise ValueError(f"tistory_independent_rewrite_too_similar:{float(rewrite.get('similarity') or 0):.4f}")
         raise ValueError("tistory_independent_rewrite_incomplete:" + ",".join(final_issues))
