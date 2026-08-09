@@ -3518,7 +3518,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(prompt["intendedText"][0], "피나스테리드 vs 두타스테리드")
         self.assertEqual(prompt["intendedText"][1], "차이 · 효과 · 선택 기준")
-        self.assertIn("오른쪽 42%에는 핵심 피사체를 크게 배치", prompt["prompt"])
+        self.assertIn("전체 면적의 약 35~50%", prompt["prompt"])
         self.assertIn("한국 성인의 현실적인 장면", prompt["prompt"])
         self.assertEqual(prompt["thumbnailSafeArea"]["canvasAspectRatio"], "1:1")
         self.assertEqual(prompt["thumbnailSafeArea"]["safeWidthPct"], 88)
@@ -3529,18 +3529,18 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("원본 자체가 1:1 정사각형", prompt["prompt"])
         self.assertIn("풀블리드", prompt["prompt"])
         self.assertIn("넓은 빈 여백을 만들지 않는다", prompt["prompt"])
-        self.assertEqual(prompt["renderer"], "deterministic_editorial_v3")
-        self.assertTrue(prompt["textFree"])
-        self.assertFalse(prompt["allowText"])
-        self.assertEqual(prompt["coverText"]["fontFamily"], "Noto Sans KR")
-        self.assertIn("결정론적 편집 렌더러", prompt["prompt"])
-        self.assertIn("한글·영문·숫자", prompt["prompt"])
+        self.assertEqual(prompt["renderer"], app.REFERENCE_EDITORIAL_COVER_RENDERER)
+        self.assertEqual(prompt["coverStyleProfile"], app.REFERENCE_EDITORIAL_STYLE_PROFILE)
+        self.assertFalse(prompt["textFree"])
+        self.assertTrue(prompt["allowText"])
+        self.assertEqual(prompt["coverText"]["fontFamily"], "extra-bold condensed Korean display sans")
+        self.assertIn("한글 철자와 띄어쓰기를 그대로 정확히", prompt["prompt"])
         self.assertEqual(prompt["visibleTextBudget"]["maxTextGroups"], 2)
         self.assertFalse(prompt["visibleTextBudget"]["iconLabelsAllowed"])
         self.assertFalse(prompt["visibleTextBudget"]["smallCaptionsAllowed"])
         self.assertFalse(prompt["visibleTextBudget"]["unverifiedIconsAllowed"])
 
-    def test_representative_cover_composes_exact_korean_text_with_bundled_font(self) -> None:
+    def test_representative_cover_keeps_paid_full_editorial_pixels_unchanged(self) -> None:
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -3568,24 +3568,71 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             self.assertTrue(output.is_file())
             with Image.open(output) as rendered:
                 self.assertEqual(rendered.size, (1024, 1024))
-            self.assertTrue(composed["deterministicTextOverlay"])
+            self.assertFalse(composed["deterministicTextOverlay"])
+            self.assertTrue(composed["fullAiEditorialCover"])
             self.assertEqual(composed["intendedText"][0], "세비타비겔")
-            self.assertEqual(composed["typographyRenderer"]["fontFamily"], "Noto Sans KR")
-            self.assertEqual(composed["backgroundAssetFile"], "/media/raw.png")
+            self.assertEqual(composed["typographyRenderer"]["version"], app.REFERENCE_EDITORIAL_COVER_RENDERER)
+            self.assertEqual(composed["backgroundAssetFile"], "")
+            self.assertEqual(Path(composed["localPath"]), raw_path.resolve())
             self.assertFalse(composed["textFree"])
 
-    def test_image_contract_rejects_representative_prompt_that_asks_provider_to_draw_text(self) -> None:
+    def test_reference_guided_cover_uses_full_paid_editorial_without_local_card(self) -> None:
+        from PIL import Image, ImageDraw
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir) / "media"
+            media_dir.mkdir()
+            raw_path = media_dir / "generated-scene.jpg"
+            scene = Image.new("RGB", (1024, 1024), (238, 246, 252))
+            scene_draw = ImageDraw.Draw(scene)
+            scene_draw.rounded_rectangle((650, 120, 970, 910), radius=42, fill=(220, 38, 48))
+            scene.save(raw_path, format="JPEG", quality=92)
+            payload = app.build_representative_image_prompt("코푸 시럽", "코푸 시럽 효능과 사용법", [])
+            payload.update({
+                "sourceAssetMode": "reference_asset",
+                "sourceAssetVerified": True,
+                "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+            })
+            asset = {
+                "id": "reference-cover-test",
+                "status": "generated",
+                "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                "file": "/media/generated-scene.jpg",
+                "sourceAssetMode": "reference_asset",
+                "sourceAssetVerified": True,
+                "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+            }
+            with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
+                app, "ASSETS_FILE", Path(temp_dir) / "assets.json",
+            ):
+                composed = app.compose_representative_cover(asset, payload)
+
+            self.assertEqual(composed["typographyRenderer"]["version"], app.REFERENCE_EDITORIAL_COVER_RENDERER)
+            self.assertEqual(composed["pixelComposition"]["layout"], "full_bleed_integrated_editorial")
+            self.assertEqual(composed["pixelComposition"]["iconPolicy"], "up_to_three_crisp_unlabelled_semantic_icons")
+            self.assertTrue(composed["pixelComposition"]["verifiedReferenceScene"])
+            self.assertFalse(composed["pixelComposition"]["verifiedProductComposite"])
+            with Image.open(composed["localPath"]).convert("RGB") as rendered:
+                right_panel = rendered.crop((650, 100, 1000, 930))
+                red_pixels = sum(
+                    1 for red, green, blue in right_panel.getdata()
+                    if red > 160 and green < 100 and blue < 110
+                )
+                self.assertGreater(red_pixels, 40000)
+
+    def test_image_contract_requires_full_editorial_cover_with_exact_text(self) -> None:
         cover = app.build_representative_image_prompt("제로이드 선크림", "제로이드 선크림 사용법", [])
         body = [
             {"role": role, "prompt": f"{role} 장면을 구체적으로 보여준다."}
             for role in ("context", "action", "decision")
         ]
         valid = app._image_prompt_contract_issues([cover, *body])
-        invalid_cover = {**cover, "textFree": False, "allowText": True}
+        invalid_cover = {**cover, "textFree": True, "allowText": False}
         invalid = app._image_prompt_contract_issues([invalid_cover, *body])
 
         self.assertEqual(valid, [])
-        self.assertIn("대표 이미지 API 입력은 글자 없는 배경이어야 합니다.", invalid)
+        self.assertIn("대표 이미지 API 입력은 정확한 두 문구를 포함하는 완성형 커버여야 합니다.", invalid)
 
     def test_image_contract_rejects_legacy_ai_product_recreation_mode(self) -> None:
         issues = app._image_prompt_contract_issues([{
@@ -3597,14 +3644,16 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertIn("AI가 제품 원본을 재현하는 구형 reference 모드는 사용할 수 없습니다.", issues)
 
-    def test_verified_product_cover_is_composited_without_paid_image_provider(self) -> None:
+    def test_legacy_direct_product_cover_is_migrated_to_verified_reference_scene(self) -> None:
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as temp_dir:
             media_dir = Path(temp_dir) / "media"
             media_dir.mkdir()
             product_path = media_dir / "verified-product.png"
+            generated_path = media_dir / "generated-scene.png"
             Image.new("RGB", (720, 360), (245, 250, 255)).save(product_path)
+            Image.new("RGB", (1024, 1024), (190, 225, 250)).save(generated_path)
             payload = {
                 **app.build_representative_image_prompt("공식 제품", "공식 제품 사용법", []),
                 "sourceAssetRequired": True,
@@ -3623,20 +3672,54 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                     "topicFitScore": 0.95,
                     "visualDefects": [],
                     "actualDescription": "verified product on an editorial cover",
-                    "visibleText": asset.get("visibleText", ""),
+                    "visibleText": "공식 제품 핵심 내용 선택 기준",
+                    "coverTextAuditStatus": "inspected",
+                    "coverTextMatch": True,
+                    "coverTextMissing": [],
+                    "coverUnexpectedProminentText": [],
+                    "coverHeadlineReadabilityScore": 0.94,
+                    "coverThumbnailHierarchyScore": 0.91,
+                    "coverCheapTemplateVisible": False,
+                    "coverBrokenIconVisible": False,
+                    "coverTinyProductVisible": False,
+                    "referenceApplied": True,
+                    "productReferenceAuditStatus": "inspected",
+                    "productReferenceMatchScore": 0.92,
+                    "productReferenceShapeMatch": True,
+                    "productReferenceColorMatch": True,
+                    "productReferenceIdentityMismatch": False,
+                    "productReferencePastedCardVisible": False,
                 }
 
             with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
                 app, "ASSETS_FILE", Path(temp_dir) / "assets.json",
             ), patch.object(
                 app, "_vision_analyze_generated_image", side_effect=inspected,
-            ), patch.object(app, "configured_image_provider") as provider:
+            ), patch.object(
+                app,
+                "_generate_image_with_provider_retries",
+                return_value={
+                    "id": "generated-reference-cover",
+                    "status": "generated",
+                    "provider": "LaoZhang",
+                    "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                    "file": "/media/generated-scene.png",
+                    "sourceAssetMode": "reference_asset",
+                    "sourceAssetVerified": True,
+                    "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                    "referenceApplied": True,
+                    "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+                },
+            ) as provider, patch.object(app, "configured_image_provider", return_value="laozhang"):
                 result = app._generate_image_asset_impl(payload)
 
-            provider.assert_not_called()
+            provider.assert_called_once()
             self.assertEqual(result["status"], "generated")
-            self.assertEqual(result["provider"], "Verified product source")
-            self.assertTrue(result["deterministicTextOverlay"])
+            self.assertEqual(result["provider"], "LaoZhang")
+            self.assertEqual(result["sourceAssetMode"], "reference_asset")
+            self.assertEqual(result["productionMode"], app.REFERENCE_GUIDED_PRODUCTION_MODE)
+            self.assertFalse(result["deterministicTextOverlay"])
+            self.assertTrue(result["fullAiEditorialCover"])
             self.assertTrue(result["approved"])
             self.assertTrue(Path(result["localPath"]).is_file())
 
@@ -4087,11 +4170,12 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         })
         self.assertEqual(
             verified["imagePrompts"][0]["sourceAssetMode"],
-            "direct_verified_product_asset",
+            "reference_asset",
         )
+        self.assertEqual(verified["imagePrompts"][0]["referenceMode"], app.VERIFIED_REFERENCE_SCENE_MODE)
         self.assertEqual(verified["imagePrompts"][0]["referenceImageUrls"], [official_url])
 
-    def test_official_drug_cover_does_not_redraw_verified_product_geometry(self) -> None:
+    def test_official_drug_cover_uses_verified_reference_for_natural_scene(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
             "itemName": "수란트라크림1%",
@@ -4112,17 +4196,20 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         prompt = result["prompt"]
         self.assertEqual(result["referenceImageUrls"], ["https://example.test/soolantra.png"])
-        self.assertEqual(result["referenceMode"], "direct_source_asset")
-        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(result["referenceMode"], app.VERIFIED_REFERENCE_SCENE_MODE)
+        self.assertEqual(result["sourceAssetMode"], "reference_asset")
         self.assertTrue(result["sourceAssetVerified"])
-        self.assertEqual(result["productionMode"], "deterministic_composite")
-        self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
+        self.assertFalse(result["sourceAssetRequired"])
+        self.assertEqual(result["productionMode"], app.REFERENCE_GUIDED_PRODUCTION_MODE)
+        self.assertEqual(result["scenePurpose"], "verified_product_editorial_cover")
         self.assertNotIn("제품 외형의 절대 기준", prompt)
         self.assertNotIn("캡이 달린 쪽과 봉합된 쪽", prompt)
-        self.assertIn("제품 원본을 픽셀 변경 없이 직접 합성", prompt)
-        self.assertIn("1:1 정사각형 대표 썸네일", prompt)
-        self.assertIn("왼쪽 58%는 후처리용 제목 패널", prompt)
-        self.assertIn("정사각형 캔버스의 오른쪽 절반", prompt)
+        self.assertIn("제품 원본은 오른쪽 제품 장면의 외형 기준", prompt)
+        self.assertIn("작은 흰 카드", prompt)
+        self.assertIn("1:1 정사각형 완성형 대표 썸네일", prompt)
+        self.assertIn("큰 제목 ‘수란트라크림1%’", prompt)
+        self.assertIn("완성된 한 장", prompt)
+        self.assertIn("정사각형 캔버스의 오른쪽 42%", prompt)
 
     def test_official_source_cover_is_still_generated_editorial_cover(self) -> None:
         sources = [{
@@ -4138,10 +4225,10 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                 sources,
             )
 
-        self.assertEqual(result["referenceMode"], "direct_source_asset")
-        self.assertTrue(result["sourceAssetRequired"])
-        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
-        self.assertEqual(result["productionMode"], "deterministic_composite")
+        self.assertEqual(result["referenceMode"], app.VERIFIED_REFERENCE_SCENE_MODE)
+        self.assertFalse(result["sourceAssetRequired"])
+        self.assertEqual(result["sourceAssetMode"], "reference_asset")
+        self.assertEqual(result["productionMode"], app.REFERENCE_GUIDED_PRODUCTION_MODE)
         self.assertEqual(result["referenceImageUrls"], ["https://example.test/bactroban.png"])
 
     def test_official_drug_cover_without_reference_does_not_invent_packaging(self) -> None:
@@ -4329,7 +4416,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("oral_liquid_dosing_device_missing", issues)
         self.assertIn("oral_liquid_product_reference_missing", issues)
 
-    def test_official_product_source_is_directly_composited_without_ai_redrawing(self) -> None:
+    def test_official_product_source_guides_generated_cover_without_card_composite(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
             "itemName": "이소티논연질캡슐10밀리그램",
@@ -4350,14 +4437,14 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(result["dosageKind"], "soft_capsule")
         self.assertEqual(result["routeKind"], "oral")
-        self.assertEqual(result["productIdentityMode"], "direct_source_asset")
+        self.assertEqual(result["productIdentityMode"], "verified_reference_scene")
         self.assertEqual(result["referenceAnalysisStatus"], "verified")
         self.assertEqual(result["referenceImageUrls"], ["https://example.test/isotretinoin.png"])
-        self.assertEqual(result["referenceMode"], "direct_source_asset")
-        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
-        self.assertEqual(result["productionMode"], "deterministic_composite")
-        self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
-        self.assertIn("제품 원본을 픽셀 변경 없이 직접 합성", result["prompt"])
+        self.assertEqual(result["referenceMode"], app.VERIFIED_REFERENCE_SCENE_MODE)
+        self.assertEqual(result["sourceAssetMode"], "reference_asset")
+        self.assertEqual(result["productionMode"], app.REFERENCE_GUIDED_PRODUCTION_MODE)
+        self.assertEqual(result["scenePurpose"], "verified_product_editorial_cover")
+        self.assertIn("작은 흰 카드", result["prompt"])
         self.assertNotIn("제품 외형의 절대 기준", result["prompt"])
 
     def test_oral_soft_capsule_plan_rejects_topical_and_ambiguous_scenes(self) -> None:
@@ -4523,7 +4610,9 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                 )
                 self.assertEqual(len(prompts), 4)
                 self.assertEqual(prompts[0]["role"], app.REPRESENTATIVE_IMAGE_ROLE)
-                self.assertTrue(all(item.get("textFree") is True for item in prompts))
+                self.assertFalse(prompts[0].get("textFree"))
+                self.assertTrue(prompts[0].get("allowText"))
+                self.assertTrue(all(item.get("textFree") is True for item in prompts[1:]))
                 self.assertTrue(all(item.get("dosageKind") == expected_type for item in prompts[1:]))
                 self.assertEqual(len(manifest["slots"]), 4)
                 self.assertEqual(manifest["coveragePolicy"]["requiredBodyCount"], 3)
@@ -4538,7 +4627,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         )
         self.assertEqual(len(cosmetic_prompts), 4)
         self.assertEqual(cosmetic_prompts[0]["scenePurpose"], "personal_care_product_illustration_cover")
-        self.assertTrue(all(item.get("textFree") is True for item in cosmetic_prompts))
+        self.assertFalse(cosmetic_prompts[0].get("textFree"))
+        self.assertTrue(all(item.get("textFree") is True for item in cosmetic_prompts[1:]))
 
     def test_official_drug_plan_rejects_generic_people_pattern(self) -> None:
         identity = {"dosageKind": "tablet", "routeKind": "oral"}
@@ -4913,7 +5003,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             result["post"]["imagePrompts"][0]["coverText"]["headline"],
             "피나스테리드 vs 두타스테리드",
         )
-        self.assertNotIn("피나스테리드 vs 두타스테리드", result["post"]["imagePrompts"][0]["prompt"])
+        self.assertIn("큰 제목 ‘피나스테리드 vs 두타스테리드’", result["post"]["imagePrompts"][0]["prompt"])
+        self.assertEqual(
+            result["post"]["imagePrompts"][0]["renderer"],
+            app.REFERENCE_EDITORIAL_COVER_RENDERER,
+        )
 
     def test_body_image_regeneration_keeps_prompt_payload_after_reference_attachment(self) -> None:
         draft = {
@@ -5472,6 +5566,91 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("Expected medicine route and dosage form for mismatch checking only: not supplied", instruction)
         self.assertEqual(result["requiredObjectsMissing"], [])
         self.assertEqual(result["topicFitScore"], 0.95)
+
+    def test_reference_guided_vision_audit_compares_generated_and_official_pixels(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self):
+                analysis = {
+                    "description": "Red single-dose syrup pouch and matching red box in a pharmacy scene.",
+                    "subjects": ["red syrup pouch", "red retail box", "dosing cup"],
+                    "visibleText": "코푸 시럽 효능 사용법 주의사항",
+                    "visualDefects": [],
+                    "semanticKeywords": ["syrup", "pouch", "box", "dosing cup"],
+                    "anatomyProblem": False,
+                    "topicFitScore": 0.96,
+                    "unrelatedToIntendedScene": False,
+                    "dosageFormSeen": "liquid",
+                    "containerTypeSeen": "single-dose pouch",
+                    "topicalApplicationSeen": False,
+                    "medicineProductVisible": True,
+                    "dosingDeviceSeen": "medicine dosing cup",
+                    "dosingActionVisible": True,
+                    "beverageContainerVisible": False,
+                    "pregnancyTestResultVisible": False,
+                    "cosmeticTreatmentSeen": False,
+                    "requiredObjectsSeen": ["검증 제품과 같은 빨간 파우치", "약국 장면"],
+                    "requiredObjectsMissing": [],
+                    "forbiddenObjectsSeen": [],
+                    "comparisonGroupsSeen": 0,
+                    "productReferenceMatchScore": 0.91,
+                    "productReferenceShapeMatch": True,
+                    "productReferenceColorMatch": True,
+                    "productReferenceIdentityMismatch": False,
+                    "productReferenceDifferences": ["contextual lighting"],
+                    "productReferencePastedCardVisible": False,
+                    "coverTextMatch": True,
+                    "missingCoverText": [],
+                    "unexpectedProminentText": [],
+                    "headlineReadabilityScore": 0.96,
+                    "thumbnailHierarchyScore": 0.93,
+                    "cheapTemplateVisible": False,
+                    "brokenIconVisible": False,
+                    "tinyProductVisible": False,
+                }
+                return json.dumps({"choices": [{"message": {"content": json.dumps(analysis)}}]}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=90):
+            captured["request"] = json.loads(request.data.decode("utf-8"))
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cover.png"
+            path.write_bytes(b"generated-cover")
+            with patch.dict(os.environ, {"LAOZHANG_API_KEY": "unit-key"}, clear=False), patch.object(
+                app, "_image_local_path", return_value=path,
+            ), patch.object(app, "compute_perceptual_hash", return_value="sha:cover"), patch.object(
+                app, "config_data", return_value={"image": {"visionAuditEnabled": True}},
+            ), patch.object(
+                app, "_download_generation_reference", return_value=(b"official-reference", "image/jpeg", "jpg"),
+            ), patch.object(app, "urlopen", side_effect=fake_urlopen):
+                result = app._vision_analyze_generated_image({
+                    "file": "/media/cover.png",
+                    "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                    "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
+                    "fullAiEditorialCover": True,
+                    "intendedText": ["코푸 시럽", "효능 · 사용법 · 주의사항"],
+                    "scene": "코푸 시럽 제품을 투약컵에 따르는 약국 장면",
+                    "sourceAssetMode": "reference_asset",
+                    "sourceAssetVerified": True,
+                    "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                    "referenceApplied": True,
+                    "referenceImageUrls": ["https://official.example/kofu.jpg"],
+                    "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+                })
+
+        content = captured["request"]["messages"][0]["content"]
+        self.assertEqual(len(content), 3)
+        self.assertIn("Image 1 is the generated final cover", content[0]["text"])
+        self.assertEqual(result["productReferenceAuditStatus"], "inspected")
+        self.assertEqual(result["productReferenceMatchScore"], 0.91)
+        self.assertFalse(result["productReferencePastedCardVisible"])
+        self.assertEqual(result["coverTextAuditStatus"], "inspected")
+        self.assertTrue(result["coverTextMatch"])
+        self.assertEqual(result["coverThumbnailHierarchyScore"], 0.93)
 
     def test_unavailable_revalidation_clears_stale_pixel_audit_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -6200,7 +6379,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
             self.assertEqual(slot["requiredCount"], 1)
             self.assertIn("validation", slot)
 
-    def test_verified_product_hero_preserves_direct_source_mode(self) -> None:
+    def test_verified_product_hero_migrates_to_reference_guided_scene(self) -> None:
         manifest = app.build_image_manifest_revision(
             article_id="article-cosmetic",
             document_revision_id="doc-cosmetic",
@@ -6217,9 +6396,9 @@ class ImageManifestRevisionTests(unittest.TestCase):
             required_body_count=3,
         )
         hero = manifest["slots"][0]
-        self.assertEqual(hero["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(hero["sourceAssetMode"], "reference_asset")
         self.assertEqual(hero["sourceAsset"], "https://official.example/product.jpg")
-        self.assertEqual(hero["productionMode"], "deterministic_composite")
+        self.assertEqual(hero["productionMode"], "reference_guided_scene")
 
     def test_image_audit_allows_only_fully_verified_deterministic_product_cover(self) -> None:
         verified = {
@@ -6252,6 +6431,43 @@ class ImageManifestRevisionTests(unittest.TestCase):
             [unverified], [], [],
             representative_asset_id="official-cover",
             require_representative=True,
+        )
+        self.assertIn(
+            "representative_image_must_be_generated_cover",
+            {item["code"] for item in rejected["hardFailures"]},
+        )
+
+    def test_image_audit_allows_only_inspected_verified_reference_scene(self) -> None:
+        cover = {
+            "assetId": "reference-cover",
+            "role": "representative",
+            "status": "approved",
+            "approved": True,
+            "actualAuditStatus": "inspected",
+            "sourceAssetMode": "reference_asset",
+            "sourceAssetVerified": True,
+            "referenceMode": "verified_reference_scene",
+            "referenceUsage": "reference",
+            "referenceImageUrls": ["https://official.example/product.jpg"],
+            "referenceProvenance": "mfds",
+            "referenceApplied": True,
+            "productionMode": "reference_guided_scene",
+            "productReferenceAuditStatus": "inspected",
+            "productReferenceMatchScore": 0.91,
+            "productReferenceIdentityMismatch": False,
+            "productReferencePastedCardVisible": False,
+        }
+        allowed = app.audit_images(
+            [cover], [], [], representative_asset_id="reference-cover", require_representative=True,
+        )
+        rejected = app.audit_images(
+            [{**cover, "productReferencePastedCardVisible": True}], [], [],
+            representative_asset_id="reference-cover", require_representative=True,
+        )
+
+        self.assertNotIn(
+            "representative_image_must_be_generated_cover",
+            {item["code"] for item in allowed["hardFailures"]},
         )
         self.assertIn(
             "representative_image_must_be_generated_cover",
@@ -6577,6 +6793,131 @@ class ImageManifestRevisionTests(unittest.TestCase):
         source = inspect.getsource(app.laozhang_image_asset)
         self.assertIn("[필수 금지 요소]", source)
         self.assertIn('payload.get("negativePrompt")', source)
+
+    def test_verified_reference_cover_uses_image_edit_endpoint(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self):
+                encoded = app.base64.b64encode(b"generated-image-bytes").decode("ascii")
+                return json.dumps({"data": [{"b64_json": encoded}]}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=300):
+            captured["url"] = request.full_url
+            captured["contentType"] = request.headers.get("Content-type")
+            captured["body"] = request.data
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ,
+            {"LAOZHANG_API_KEY": "unit-key", "BLOGFLOW_IMAGE_MODEL": "gpt-image-2"},
+            clear=False,
+        ), patch.object(app, "MEDIA_DIR", Path(temporary)), patch.object(
+            app, "ASSETS_FILE", Path(temporary) / "assets.json",
+        ), patch.object(
+            app, "config_data", return_value={"image": {"source": "laozhang", "model": "gpt-image-2"}},
+        ), patch.object(
+            app, "_download_generation_reference", return_value=(b"official-product", "image/jpeg", "jpg"),
+        ), patch.object(app, "urlopen", side_effect=fake_urlopen):
+            result = app.laozhang_image_asset({
+                "prompt": "코푸 시럽 완성형 건강 정보 대표이미지를 만든다.",
+                "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
+                "coverStyleProfile": app.REFERENCE_EDITORIAL_STYLE_PROFILE,
+                "coverText": {"headline": "코푸 시럽", "sublabel": "효능 · 사용법 · 주의사항"},
+                "intendedText": ["코푸 시럽", "효능 · 사용법 · 주의사항"],
+                "textFree": False,
+                "allowText": True,
+                "referenceImageUrls": ["https://official.example/product.jpg"],
+                "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+                "referenceUsage": "reference",
+                "sourceAssetMode": "reference_asset",
+                "sourceAssetVerified": True,
+                "productionMode": app.REFERENCE_GUIDED_PRODUCTION_MODE,
+            })
+
+        self.assertTrue(str(captured["url"]).endswith("/images/edits"))
+        self.assertIn("multipart/form-data", str(captured["contentType"]))
+        self.assertIn(b"official-product-reference.jpg", captured["body"])
+        self.assertIn("코푸 시럽".encode("utf-8"), captured["body"])
+        self.assertIn("효능 · 사용법 · 주의사항".encode("utf-8"), captured["body"])
+        self.assertEqual(result["status"], "generated")
+        self.assertTrue(result["referenceApplied"])
+
+    def test_reference_audit_rejects_mismatch_and_pasted_card(self) -> None:
+        reasons = app._generated_image_retry_reasons({
+            "actualAuditStatus": "inspected",
+            "topicFitScore": 0.95,
+            "visualDefects": [],
+            "visibleText": "",
+            "sourceAssetMode": "reference_asset",
+            "referenceMode": app.VERIFIED_REFERENCE_SCENE_MODE,
+            "referenceApplied": True,
+            "productReferenceAuditStatus": "inspected",
+            "productReferenceMatchScore": 0.41,
+            "productReferenceShapeMatch": False,
+            "productReferenceColorMatch": True,
+            "productReferenceIdentityMismatch": True,
+            "productReferencePastedCardVisible": True,
+        })
+
+        self.assertIn("verified_product_reference_mismatch", reasons)
+        self.assertIn("pasted_product_card_layout", reasons)
+
+    def test_full_editorial_cover_rejects_bad_korean_hierarchy_and_broken_icons(self) -> None:
+        asset = {
+            "role": app.REPRESENTATIVE_IMAGE_ROLE,
+            "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
+            "fullAiEditorialCover": True,
+            "actualAuditStatus": "inspected",
+            "topicFitScore": 0.95,
+            "visualDefects": [],
+            "coverTextAuditStatus": "inspected",
+            "coverTextMatch": False,
+            "coverTextMissing": ["효능 · 사용법 · 주의사항"],
+            "coverUnexpectedProminentText": ["효눙 사용법"],
+            "coverHeadlineReadabilityScore": 0.51,
+            "coverThumbnailHierarchyScore": 0.48,
+            "coverCheapTemplateVisible": True,
+            "coverBrokenIconVisible": True,
+            "coverTinyProductVisible": True,
+        }
+
+        reasons = app._generated_image_retry_reasons(asset)
+
+        self.assertIn("cover_text_mismatch", reasons)
+        self.assertIn("cover_thumbnail_hierarchy_mismatch", reasons)
+        self.assertIn("cheap_cover_template", reasons)
+        self.assertIn("broken_cover_icon", reasons)
+        self.assertFalse(app._representative_cover_passed_pixel_contract(asset))
+
+    def test_full_editorial_cover_accepts_exact_two_text_groups(self) -> None:
+        asset = {
+            "role": app.REPRESENTATIVE_IMAGE_ROLE,
+            "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
+            "fullAiEditorialCover": True,
+            "actualAuditStatus": "inspected",
+            "coverTextAuditStatus": "inspected",
+            "coverTextMatch": True,
+            "coverTextMissing": [],
+            "coverUnexpectedProminentText": [],
+            "coverHeadlineReadabilityScore": 0.95,
+            "coverThumbnailHierarchyScore": 0.92,
+            "coverCheapTemplateVisible": False,
+            "coverBrokenIconVisible": False,
+            "coverTinyProductVisible": False,
+        }
+
+        self.assertTrue(app._representative_cover_passed_pixel_contract(asset))
+        self.assertEqual(
+            app._missing_cover_text(
+                ["코푸 시럽", "효능 · 사용법 · 주의사항"],
+                "코푸시럽 / 효능 사용법 주의사항",
+            ),
+            [],
+        )
 
     def test_ambiguous_provider_timeout_is_not_automatically_retried(self) -> None:
         failed = {"status": "failed", "message": "read operation timed out"}

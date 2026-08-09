@@ -57,6 +57,13 @@ def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _score(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _stable_id(prefix: str, value: Any) -> str:
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
     return f"{prefix}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]}"
@@ -344,13 +351,24 @@ def build_image_manifest_revision(
         verified_hero_source = _clean(raw.get("sourceAsset"))
         if (
             hero
+            and _clean(raw.get("sourceAssetMode")) == "reference_asset"
+            and raw.get("sourceAssetVerified") is True
+            and verified_hero_source
+        ):
+            source_mode = "reference_asset"
+            source_asset = verified_hero_source
+            production_mode = "reference_guided_scene"
+        elif (
+            hero
             and _clean(raw.get("sourceAssetMode")) == "direct_verified_product_asset"
             and raw.get("sourceAssetVerified") is True
             and verified_hero_source
         ):
-            source_mode = "direct_verified_product_asset"
+            # Legacy hero direct-composite prompts are migrated to the same
+            # reference-guided scene policy before execution.
+            source_mode = "reference_asset"
             source_asset = verified_hero_source
-            production_mode = "deterministic_composite"
+            production_mode = "reference_guided_scene"
         elif not hero and semantic_intent == "product_identity" and verified_assets:
             source_mode = "direct_verified_product_asset"
             source_asset = verified_assets[0].get("asset")
@@ -371,7 +389,7 @@ def build_image_manifest_revision(
         execution_state = "pending"
         validation = {
             "plan": "passed",
-            "source": "verified" if source_mode == "direct_verified_product_asset" else "not_required",
+            "source": "verified" if source_mode in {"direct_verified_product_asset", "reference_asset"} else "not_required",
             "generation": "pending",
             "visual": "pending",
             "placement": "pending" if not hero else "not_required",
@@ -399,19 +417,34 @@ def build_image_manifest_revision(
                     )
                 )
                 or (
+                    source_mode == "reference_asset"
+                    and candidate.get("sourceAssetVerified") is not True
+                )
+                or (
                     candidate_source_mode
                     and candidate_source_mode != source_mode
                 )
             )
             production_mode_mismatch = bool(
-                production_mode in {"direct_copy", "deterministic_composite"}
+                production_mode in {"direct_copy", "deterministic_composite", "reference_guided_scene"}
                 and candidate_production_mode != production_mode
+            )
+            reference_audit_status = _clean(candidate.get("productReferenceAuditStatus")).lower()
+            reference_audit_failed = bool(
+                source_mode == "reference_asset"
+                and reference_audit_status == "inspected"
+                and (
+                    _score(candidate.get("productReferenceMatchScore")) < 0.72
+                    or candidate.get("productReferenceIdentityMismatch") is True
+                    or candidate.get("productReferencePastedCardVisible") is True
+                )
             )
             hard_reject = bool(
                 candidate.get("requiresRegeneration")
                 or _asset_status_is_rejected(candidate_status)
                 or source_policy_mismatch
                 or production_mode_mismatch
+                or reference_audit_failed
             ) and not (
                 recorded_human_approval
                 and not source_policy_mismatch
@@ -428,6 +461,10 @@ def build_image_manifest_revision(
                 candidate.get("manualImageReviewRequired")
                 or audit_status in {"inspection_unavailable", "manual_review"}
                 or (audit_required and audit_status != "inspected")
+                or (
+                    source_mode == "reference_asset"
+                    and reference_audit_status != "inspected"
+                )
             )
             execution_state = (
                 "rejected" if hard_reject
@@ -443,10 +480,14 @@ def build_image_manifest_revision(
                 validation["issues"].append("source_asset_policy_mismatch")
             if production_mode_mismatch:
                 validation["issues"].append("production_mode_mismatch")
+            if reference_audit_failed:
+                validation["issues"].append("verified_product_reference_mismatch")
             if human_hold:
                 validation["issues"].append("image_requires_human_visual_review")
                 if audit_required and audit_status != "inspected":
                     validation["issues"].append("image_actual_audit_missing")
+                if source_mode == "reference_asset" and reference_audit_status != "inspected":
+                    validation["issues"].append("product_reference_audit_missing")
             if validation["placement"] == "failed":
                 validation["issues"].append("section_binding_mismatch")
             # Presence in the asset ledger is not a successful binding.  Only
@@ -571,9 +612,12 @@ def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str
             "manifestSlotId": slot.get("slotId"),
             "sourceAssetMode": mode,
             "sourceAssetRequired": mode == "direct_verified_product_asset",
+            "sourceAsset": source_asset,
+            "sourceAssetVerified": mode in {"direct_verified_product_asset", "reference_asset"},
             "sourceAssetFile": source_asset if isinstance(source_asset, str) and not source_asset.startswith(("http://", "https://")) else "",
             "referenceImageUrls": urls if mode in {"direct_verified_product_asset", "reference_asset"} else [],
             "referenceUsage": "direct" if mode == "direct_verified_product_asset" else "reference" if mode == "reference_asset" else "none",
+            "referenceMode": "verified_reference_scene" if mode == "reference_asset" else legacy.get("referenceMode"),
             "productionMode": slot.get("productionMode"),
             "negativePrompt": slot.get("negativePrompt"),
             "productType": slot.get("productType"),

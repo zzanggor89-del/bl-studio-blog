@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.74"
+APP_VERSION = "1.8.76"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10965,6 +10965,10 @@ def _image_prompt_similarity(left: str, right: str) -> float:
 IMAGE_ROLE_SEQUENCE = ("context", "action", "detail", "environment", "decision")
 REPRESENTATIVE_IMAGE_ROLE = "representative"
 OFFICIAL_PRODUCT_VISUAL_PROMPT_VERSION = 3
+VERIFIED_REFERENCE_SCENE_MODE = "verified_reference_scene"
+REFERENCE_GUIDED_PRODUCTION_MODE = "reference_guided_scene"
+REFERENCE_EDITORIAL_COVER_RENDERER = "reference_editorial_ai_v1"
+REFERENCE_EDITORIAL_STYLE_PROFILE = "lahahl_health_editorial_v1"
 PILL_DOSAGE_KINDS = {"soft_capsule", "hard_capsule", "capsule", "tablet"}
 ORAL_LIQUID_DOSAGE_KINDS = {"dry_syrup", "syrup", "oral_suspension", "oral_solution"}
 ORAL_DOSAGE_KINDS = PILL_DOSAGE_KINDS | ORAL_LIQUID_DOSAGE_KINDS
@@ -11998,7 +12002,7 @@ def build_representative_image_prompt(
         if str(url).strip().startswith(("https://", "http://"))
     ]
     candidate_reference_page_urls = list(verified_cover_profile.get("referenceImagePageUrls") or [])
-    product_identity_mode = "direct_source_asset" if verified_cover_source else "dosage_form_only"
+    product_identity_mode = "verified_reference_scene" if verified_cover_source else "dosage_form_only"
     if comparison and (is_medicine_topic or is_personal_care_topic):
         left_subject, right_subject = comparison
         cover_title = f"{left_subject} vs {right_subject}"
@@ -12017,8 +12021,11 @@ def build_representative_image_prompt(
     sublabel = re.sub(r"\s+", " ", sublabel).strip()[:18]
     if verified_cover_source:
         product_clause = (
-            "오른쪽에는 검증된 공식 또는 운영자 업로드 제품 원본을 픽셀 변경 없이 직접 합성한다. "
-            "AI가 제품 포장·용기·라벨·로고를 새로 그리거나 비슷한 제품으로 대체하지 않는다."
+            "첨부된 검증 제품 원본은 오른쪽 제품 장면의 외형 기준으로만 사용한다. "
+            "원본과 같은 제품 유형·용기 또는 포장 구조·주요 색·비율을 유지한 제품을 약국이나 실제 사용 맥락에 "
+            "자연스럽게 크게 배치한다. 원본을 작은 흰 카드에 붙이거나 연한 도형 배경 위에 축소하지 않는다. "
+            "제품의 작은 라벨 문구를 임의로 만들어 읽히게 하지 말고, 확인할 수 없는 글자는 비가독 영역으로 처리한다. "
+            "정확한 제품 식별용 원본은 본문에서 별도 direct asset으로 제공되므로 대표 장면의 포장 글자를 사실처럼 창작하지 않는다."
         )
     elif is_official_drug:
         if visual_identity["dosageKind"] in ORAL_LIQUID_DOSAGE_KINDS:
@@ -12084,8 +12091,8 @@ def build_representative_image_prompt(
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
     if verified_cover_source:
         cover_subject_clause = (
-            "정사각형 캔버스의 오른쪽 절반에는 검증된 제품 원본이 충분히 크게 보이도록 직접 배치한다. "
-            "원본의 제품 비율·용기·라벨·색상은 변경하지 않는다. "
+            "정사각형 캔버스의 오른쪽 42%에는 검증된 제품 원본을 참조한 자연스러운 제품 사진 장면을 충분히 크게 배치한다. "
+            "제품은 배경과 조명·원근·그림자가 일치해야 하며, 작은 원본 카드나 흰 사각형 없이 실제 촬영물처럼 연결한다. "
         )
     elif is_official_drug:
         cover_subject_clause = (
@@ -12113,28 +12120,34 @@ def build_representative_image_prompt(
         "전체 구성을 중앙의 작은 카드처럼 축소하거나 바깥 테두리, 액자, 레터박스, 넓은 빈 여백을 만들지 않는다. "
     )
     prompt = (
-        "한국 네이버 블로그 목록에 사용할 1:1 정사각형 대표 썸네일의 배경 사진 또는 3D 일러스트. "
-        "이 호출은 최종 커버의 배경과 오른쪽 핵심 피사체만 만든다. 한글 제목, 보조 문구, 색상 띠와 아이콘은 "
-        "BL Studio의 결정론적 편집 렌더러가 뒤에서 합성하므로 이미지 모델이 직접 그리지 않는다. "
+        "한국 네이버 건강·의약품 정보 블로그에서 클릭을 부르는 1:1 정사각형 완성형 대표 썸네일 한 장을 만든다. "
+        "배경 재료가 아니라 제품, 장면, 타이포그래피와 정보 위계까지 모두 완성된 한 장이어야 한다. "
         f"{thumbnail_safe_area}"
-        "왼쪽 58%는 후처리용 제목 패널이 완전히 덮을 영역이므로 얼굴·제품·핵심 사물 없이 단순한 밝은 배경과 "
-        "부드러운 색상 연결만 둔다. 오른쪽 42%에는 핵심 피사체를 크게 배치하고, 캔버스 밖으로 잘리거나 "
-        "작은 카드·액자 안에 축소되지 않게 한다. "
+        "최근 한국 건강 정보형 네이버 썸네일처럼 제목은 굵고 응축된 고딕 계열 한글로 매우 크게, 자간은 촘촘하고 "
+        "획은 또렷하게 표현한다. 제품명은 썸네일 크기에서도 즉시 읽혀야 하며 1~2줄을 넘기지 않는다. "
+        f"화면에 넣을 편집 문구는 큰 제목 ‘{cover_title}’과 짧은 강조 문구 ‘{sublabel}’ 두 그룹뿐이다. "
+        "두 문구의 한글 철자와 띄어쓰기를 그대로 정확히 렌더링하고, 임의의 부제·설명문·날짜·가격·용량 문구를 추가하지 않는다. "
+        "제목과 제품이 서로 가리지 않도록 분리하되, 단순한 좌우 반분 카드나 템플릿처럼 보이지 않게 배경색·조명·곡선 또는 "
+        "사진 영역을 자연스럽게 연결한다. 남색·흰색을 기본으로 제품 또는 주제에서 가져온 한 가지 포인트색을 강하게 사용한다. "
+        "제품 또는 핵심 장면은 전체 면적의 약 35~50%를 차지하도록 크게 보여주고, 작은 흰 사각형 안에 축소하거나 "
+        "카탈로그 이미지를 붙여 넣은 모습으로 만들지 않는다. 하단 보조 아이콘이 필요하면 효능·사용·주의를 뜻하는 "
+        "서로 다른 고품질 선형 아이콘을 최대 3개만 또렷하게 배치하고, 흐릿한 원·깨진 테두리·가짜 글자를 넣지 않는다. "
         f"{cover_subject_clause}{product_clause} "
-        "이미지 안에는 한글·영문·숫자·라벨·로고·캡션·표지판·화면·워터마크를 어떤 형태로도 넣지 않는다. "
-        "문자처럼 보이는 무늬나 가짜 글자도 만들지 않는다. 하단 원형 아이콘과 체크 표시는 생성하지 않는다. "
-        "밝고 깨끗한 배경, 선명한 남색과 주제별 포인트색, 사실적인 피사체와 편집 배경이 자연스럽게 연결된 "
-        "전문 정보형 커버의 재료 이미지로 만든다. 치료 전후나 과장된 효과를 표현하지 않는다."
+        "검증 제품 원본이 첨부되면 제품 종류·용기나 포장 구조·주요 색·비율·뚜껑 위치를 유지하여 실제 광고 촬영처럼 "
+        "고품질로 재구성한다. 원본에서 명확히 확인되는 제품명 외의 작은 라벨 문구는 새로 지어내지 말고 자연스러운 비가독 인쇄로 처리한다. "
+        "제품 원본이 없으면 가짜 브랜드 제품을 만들지 말고 제형 또는 문맥 장면을 크게 사용한다. "
+        "치료 전후, 과장된 효능, 공포스러운 환부, 워터마크, 저해상도 합성 흔적은 표현하지 않는다."
     )
     cover_negative_prompt = (
-        "fake brand, fake label, logo, manufacturer name, dosage text, barcode, exact product package imitation, "
-        "product photograph, cream smear as dominant subject, lotion swatch as dominant subject, product applied to skin, "
-        "person holding product, shield as dominant subject, UV arrows as dominant subject, water droplet as dominant subject, "
-        "tablet, capsule, pill bottle, medicine blister, watermark, before-and-after claim, "
-        "text, letters, Korean characters, numbers, pseudo text, icon labels, circular icons, "
-        "thin Korean font, rounded Korean font, serif Korean font, handwritten Korean font"
+        "fake brand, invented package copy, wrong product type, wrong container, tiny pasted product card, white catalogue rectangle, "
+        "cheap geometric template, large empty panel, tiny headline, thin Korean font, rounded Korean font, serif Korean font, "
+        "handwritten Korean font, misspelled Korean, pseudo text, extra caption, date, price, dosage claim, barcode, watermark, "
+        "broken circular icon, blurry icon, before-and-after claim, cream smear as dominant subject, product applied to skin, "
+        "shield as dominant subject, UV arrows as dominant subject, tablet, capsule, pill bottle, medicine blister"
         if is_personal_care_topic and not is_official_drug
-        else "text, letters, Korean characters, numbers, pseudo text, label, logo, caption, watermark"
+        else "wrong product type, wrong package colors, tiny pasted product card, white catalogue rectangle, cheap geometric template, "
+        "large empty panel, tiny headline, thin Korean font, rounded Korean font, serif Korean font, handwritten Korean font, "
+        "misspelled Korean, pseudo text, extra caption, invented dosage text, barcode, watermark, broken icon, blurry icon"
     )
     return {
         "prompt": prompt,
@@ -12145,18 +12158,23 @@ def build_representative_image_prompt(
         "role": REPRESENTATIVE_IMAGE_ROLE,
         "assetRole": REPRESENTATIVE_IMAGE_ROLE,
         "slotId": "representative_cover",
-        "renderer": "deterministic_editorial_v3",
+        "renderer": REFERENCE_EDITORIAL_COVER_RENDERER,
+        "coverStyleProfile": REFERENCE_EDITORIAL_STYLE_PROFILE,
         "visualSubjects": [
             clean_keyword,
             "큰 비브랜드 선크림 튜브 일러스트" if is_sunscreen_topic and not is_official_drug else "대표 카드",
             sublabel,
         ],
         "requiredObjects": (
-            ["뚜껑과 몸체가 보이는 큰 비브랜드 선크림 튜브 1개"]
+            ["검증된 제품 원본과 같은 제품 유형·포장 구조·주요 색", "자연스럽게 연결된 실제 사용 맥락"]
+            if verified_cover_source
+            else ["뚜껑과 몸체가 보이는 큰 비브랜드 선크림 튜브 1개"]
             if is_sunscreen_topic and not is_official_drug else []
         ),
         "forbiddenObjects": (
-            ["주 피사체인 방패", "주 피사체인 자외선 화살표", "주 피사체인 크림 스와치"]
+            ["작은 제품 카드", "흰 사각 원본 배경", "원본과 다른 제품 유형", "읽을 수 있는 가짜 포장 문구"]
+            if verified_cover_source
+            else ["주 피사체인 방패", "주 피사체인 자외선 화살표", "주 피사체인 크림 스와치"]
             if is_sunscreen_topic and not is_official_drug else []
         ),
         "dominantSubject": (
@@ -12174,9 +12192,9 @@ def build_representative_image_prompt(
         "coverText": {
             "headline": cover_title,
             "sublabel": sublabel,
-            "fontFamily": "Noto Sans KR",
+            "fontFamily": "extra-bold condensed Korean display sans",
             "fontWeight": 900,
-            "maxHeadlineLines": 4,
+            "maxHeadlineLines": 2,
         },
         "visibleTextBudget": {
             "maxTextGroups": 2,
@@ -12186,29 +12204,41 @@ def build_representative_image_prompt(
             "smallCaptionsAllowed": False,
             "unverifiedIconsAllowed": False,
         },
-        "textFree": True,
-        "allowText": False,
+        "textFree": False,
+        "allowText": True,
         "referenceImageUrls": reference_image_urls,
         "referenceImagePageUrls": candidate_reference_page_urls,
-        # Verified product pixels are composed directly; otherwise the same
-        # renderer uses a text-free generated context scene.
-        "referenceMode": "direct_source_asset" if verified_cover_source else "context_without_product",
+        # A verified source guides only the provider-generated right-side
+        # scene. Exact product pixels remain a separate body identity asset.
+        "referenceMode": VERIFIED_REFERENCE_SCENE_MODE if verified_cover_source else "context_without_product",
         "referenceAnalysisStatus": "verified" if verified_cover_source else "not_required",
-        "sourceAssetRequired": bool(verified_cover_source),
-        "sourceAssetMode": "direct_verified_product_asset" if verified_cover_source else "context_only",
+        "referenceUsage": "reference" if verified_cover_source else "none",
+        "sourceAssetRequired": False,
+        "sourceAssetMode": "reference_asset" if verified_cover_source else "context_only",
         "sourceAsset": verified_cover_source,
         "sourceAssetFile": str(verified_cover_profile.get("sourceAssetFile") or ""),
         "sourceAssetVerified": bool(verified_cover_source),
-        "productionMode": "deterministic_composite" if verified_cover_source else "generated_scene",
+        "productReferenceAuditRequired": bool(verified_cover_source),
+        "productionMode": REFERENCE_GUIDED_PRODUCTION_MODE if verified_cover_source else "generated_scene",
         "referenceProvenance": str(verified_cover_profile.get("referenceProvenance") or ""),
-        "productName": visual_identity.get("productName") if is_official_drug else "",
+        "allowedReferenceText": unique([
+            str(visual_identity.get("productName") or "").strip(),
+            str(verified_cover_profile.get("productName") or "").strip(),
+        ]),
+        "productName": (
+            visual_identity.get("productName")
+            if is_official_drug
+            else verified_cover_profile.get("productName") or ""
+        ),
         "productIdentityMode": product_identity_mode if is_official_drug else "",
         "dosageKind": visual_identity["dosageKind"] if is_official_drug else "",
         "dosageLabel": visual_identity["dosageLabel"] if is_official_drug else "",
         "routeKind": visual_identity["routeKind"] if is_official_drug else "",
         "containerType": visual_identity["containerType"] if is_official_drug else "",
         "scenePurpose": (
-            "dosage_form_guide_cover"
+            "verified_product_editorial_cover"
+            if verified_cover_source
+            else "dosage_form_guide_cover"
             if is_official_drug
             else "personal_care_product_illustration_cover"
             if is_personal_care_topic
@@ -12301,11 +12331,34 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                     if str(url or "").strip()
                 },
             }
-            if (
+            verified_asset_match = bool(
+                (declared_assets - {""}) & (verified_product_urls | verified_operator_files)
+            )
+            verified_direct_asset = (
                 str(item.get("sourceAssetMode") or "") == "direct_verified_product_asset"
                 and item.get("sourceAssetVerified") is True
-                and bool((declared_assets - {""}) & (verified_product_urls | verified_operator_files))
-            ):
+                and verified_asset_match
+            )
+            verified_reference_scene = (
+                role == REPRESENTATIVE_IMAGE_ROLE
+                and str(item.get("sourceAssetMode") or "") == "reference_asset"
+                and item.get("sourceAssetVerified") is True
+                and str(item.get("referenceMode") or "") == VERIFIED_REFERENCE_SCENE_MODE
+                and str(item.get("productionMode") or "") == REFERENCE_GUIDED_PRODUCTION_MODE
+                and verified_asset_match
+            )
+            if field == "imagePrompts" and role == REPRESENTATIVE_IMAGE_ROLE and verified_direct_asset:
+                # Migrate queued legacy cover prompts before execution. Body
+                # identity slots remain pixel-exact direct assets.
+                item["referenceMode"] = VERIFIED_REFERENCE_SCENE_MODE
+                item["referenceUsage"] = "reference"
+                item["sourceAssetRequired"] = False
+                item["sourceAssetMode"] = "reference_asset"
+                item["productionMode"] = REFERENCE_GUIDED_PRODUCTION_MODE
+                item["productIdentityMode"] = "verified_reference_scene"
+                item["scenePurpose"] = "verified_product_editorial_cover"
+                continue
+            if verified_direct_asset or verified_reference_scene:
                 continue
             unsafe_reference = bool(declared_assets - {""}) or str(item.get("referenceMode") or "") in {
                 "ai_product_recreation", "reference_only", "reference_asset",
@@ -12335,6 +12388,104 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                 item["status"] = "rejected_unverified_source_asset"
                 item["requiresRegeneration"] = True
                 item["message"] = "검증되지 않은 제품 참조 이미지를 사용한 과거 결과이므로 재생성이 필요합니다."
+    return result
+
+
+def canonicalize_representative_product_source(payload: dict[str, Any]) -> dict[str, Any]:
+    """Route a verified hero source into a generated reference scene.
+
+    Older queues described verified representative sources as direct product
+    composites.  That produced a small package-on-card layout.  The canonical
+    hero now uses the verified source only as provider guidance, while product
+    identity remains a separate pixel-exact body asset.
+    """
+    result = dict(payload)
+    role = str(result.get("role") or result.get("assetRole") or "")
+    if role != REPRESENTATIVE_IMAGE_ROLE:
+        return result
+    reference_urls = result.get("referenceImageUrls")
+    first_reference_url = next(
+        (str(item).strip() for item in reference_urls if str(item).strip()),
+        "",
+    ) if isinstance(reference_urls, list) else ""
+    declared_source = str(
+        result.get("sourceAsset")
+        or result.get("sourceAssetFile")
+        or first_reference_url
+    ).strip()
+    if (
+        str(result.get("sourceAssetMode") or "") == "direct_verified_product_asset"
+        and result.get("sourceAssetVerified") is True
+        and declared_source
+    ):
+        result.update({
+            "referenceMode": VERIFIED_REFERENCE_SCENE_MODE,
+            "referenceUsage": "reference",
+            "sourceAssetRequired": False,
+            "sourceAssetMode": "reference_asset",
+            "sourceAsset": declared_source,
+            "productionMode": REFERENCE_GUIDED_PRODUCTION_MODE,
+            "productIdentityMode": "verified_reference_scene",
+            "scenePurpose": "verified_product_editorial_cover",
+        })
+    cover_text = result.get("coverText") if isinstance(result.get("coverText"), dict) else {}
+    intended = [str(item).strip() for item in (result.get("intendedText") or []) if str(item).strip()]
+    headline = re.sub(
+        r"\s+", " ",
+        str(cover_text.get("headline") or (intended[0] if intended else result.get("productName") or "핵심 정보")),
+    ).strip()[:30]
+    sublabel = re.sub(
+        r"\s+", " ",
+        str(cover_text.get("sublabel") or (intended[1] if len(intended) > 1 else "효능 · 사용법 · 주의사항")),
+    ).strip()[:18]
+    if str(result.get("renderer") or "") != REFERENCE_EDITORIAL_COVER_RENDERER or result.get("textFree") is True:
+        verified_reference = bool(
+            str(result.get("sourceAssetMode") or "") == "reference_asset"
+            and result.get("sourceAssetVerified") is True
+            and declared_source
+        )
+        identity_rule = (
+            "첨부된 검증 제품 원본의 제품 유형·포장 구조·주요 색·비율·뚜껑 위치를 유지해 실제 광고 촬영처럼 "
+            "제품을 화면의 35~50% 크기로 자연스럽게 재구성한다. 작은 흰 카드나 카탈로그 사진처럼 붙이지 않는다. "
+            "원본에서 명확히 보이는 제품명 외의 작은 라벨 문구는 새로 만들지 않는다."
+            if verified_reference else
+            "검증된 제품 원본이 없으므로 가짜 브랜드·가짜 포장·민무늬 제품을 만들지 않고, 주제와 맞는 제형 또는 상황을 크게 보여준다."
+        )
+        result["prompt"] = (
+            "한국 건강 정보형 네이버 블로그의 고급 1:1 완성형 대표 썸네일 한 장을 만든다. "
+            f"큰 제목은 ‘{headline}’, 짧은 강조 문구는 ‘{sublabel}’이며 이 두 한글 문구를 철자와 띄어쓰기 그대로 정확히 렌더링한다. "
+            "제목은 굵고 응축된 고딕 계열 한글, 촘촘한 자간, 선명한 획으로 썸네일에서도 즉시 읽히게 하고 1~2줄만 사용한다. "
+            "남색·흰색과 주제 포인트색 한 가지를 사용하고, 제품 또는 핵심 장면과 타이포그래피를 정사각형 전체에 크게 배치한다. "
+            "작은 중앙 카드, 넓은 빈 패널, 흐릿한 원형 아이콘, 깨진 테두리, 작은 설명문, 날짜, 가격, 임의의 부제를 넣지 않는다. "
+            "보조 아이콘이 필요하면 서로 다른 의미의 정교한 선형 아이콘을 최대 3개만 사용하고 글자 라벨은 넣지 않는다. "
+            f"{identity_rule} 치료 전후나 과장된 효능을 표현하지 않는다."
+        )
+        result["negativePrompt"] = (
+            "tiny pasted product card, white catalogue rectangle, cheap geometric template, large empty panel, tiny headline, "
+            "thin Korean font, rounded Korean font, serif Korean font, handwritten Korean font, misspelled Korean, pseudo text, "
+            "extra caption, date, price, invented dosage text, wrong product type, wrong package colors, barcode, watermark, broken icon"
+        )
+        result.update({
+            "renderer": REFERENCE_EDITORIAL_COVER_RENDERER,
+            "coverStyleProfile": REFERENCE_EDITORIAL_STYLE_PROFILE,
+            "textFree": False,
+            "allowText": True,
+            "visibleText": "",
+            "intendedText": [headline, sublabel],
+            "allowedVisibleText": unique([
+                headline,
+                sublabel,
+                *[str(item).strip() for item in (result.get("allowedReferenceText") or []) if str(item).strip()],
+            ]),
+            "coverText": {
+                **cover_text,
+                "headline": headline,
+                "sublabel": sublabel,
+                "fontFamily": "extra-bold condensed Korean display sans",
+                "fontWeight": 900,
+                "maxHeadlineLines": 2,
+            },
+        })
     return result
 
 
@@ -13213,10 +13364,11 @@ def _image_contract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "visualIntent", "slotId", "claimId", "evidenceBinding", "renderer",
         "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
-        "allowedVisibleText", "coverText", "visibleTextBudget", "thumbnailSafeArea",
+        "allowedVisibleText", "coverText", "coverStyleProfile", "visibleTextBudget", "thumbnailSafeArea",
         "planOrder", "articleId", "manifestRevisionId", "manifestSlotId",
         "sourceAssetMode", "sourceAssetRequired", "sourceAssetVerified",
-        "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
+        "sourceAsset", "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
+        "allowedReferenceText", "productReferenceAuditRequired",
     )
     return {
         key: copy.deepcopy(payload.get(key))
@@ -13395,6 +13547,23 @@ def _download_generation_reference(
     return _compose_reference_images(downloaded) if combine_pair and len(downloaded) >= 2 else downloaded[0]
 
 
+def _generation_reference_for_payload(
+    payload: dict[str, Any],
+    reference_sources: list[str],
+    *,
+    combine_pair: bool = False,
+) -> tuple[bytes, str, str]:
+    """Resolve a verified local upload or official URL for provider input."""
+    source_file = local_media_path(str(payload.get("sourceAssetFile") or ""))
+    if source_file and source_file.is_file() and not combine_pair:
+        suffix = source_file.suffix.lower().lstrip(".") or "png"
+        content_type = {
+            "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "png": "image/png",
+        }.get(suffix, "image/png")
+        return source_file.read_bytes(), content_type, "jpg" if suffix == "jpeg" else suffix
+    return _download_generation_reference(reference_sources, combine_pair=combine_pair)
+
+
 def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
     """Persist an approved product source as a body asset without AI editing.
 
@@ -13541,6 +13710,8 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         if str(url).strip().startswith(("https://", "http://"))
     ]
     reference_sources = reference_image_urls or reference_image_page_urls
+    local_reference_file = local_media_path(str(payload.get("sourceAssetFile") or ""))
+    local_reference_available = bool(local_reference_file and local_reference_file.is_file())
     scene_purpose = str(payload.get("scenePurpose") or "")
     dosage_kind = str(payload.get("dosageKind") or "")
     is_oral_liquid_administration = (
@@ -13560,9 +13731,18 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
             str(payload.get("sectionEvidence") or payload.get("visibleText") or prompt)
         )
     )
+    verified_reference_scene = bool(
+        is_representative
+        and reference_mode == VERIFIED_REFERENCE_SCENE_MODE
+        and str(payload.get("sourceAssetMode") or "") == "reference_asset"
+        and payload.get("sourceAssetVerified") is True
+        and str(payload.get("productionMode") or "") == REFERENCE_GUIDED_PRODUCTION_MODE
+    )
     has_product_reference = bool(
-        reference_sources
+        (reference_sources or local_reference_available)
         and (
+            verified_reference_scene
+            or
             comparison_reference
             or comparison_cover
         )
@@ -13570,11 +13750,25 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
     combine_reference_pair = bool(
         len(reference_sources) >= 2 and (comparison_reference or comparison_cover)
     )
+    cover_text = payload.get("coverText") if isinstance(payload.get("coverText"), dict) else {}
+    intended_cover_text = [
+        re.sub(r"\s+", " ", str(item)).strip()
+        for item in (
+            cover_text.get("headline"),
+            cover_text.get("sublabel"),
+        )
+        if str(item or "").strip()
+    ]
     text_rule = (
         "이미지 안에는 읽을 수 있는 글자, 숫자, 라벨, 로고, 캡션, UI, 워터마크를 넣지 마세요. "
         "문자처럼 보이는 가짜 획도 만들지 마세요."
         if provider_text_free
-        else "지정된 문구 외의 글자·숫자·라벨·로고·캡션·UI·워터마크는 넣지 마세요."
+        else (
+            "대표 편집 문구는 다음 두 그룹만 한글 철자와 띄어쓰기를 그대로 렌더링하세요: "
+            + json.dumps(intended_cover_text, ensure_ascii=False)
+            + ". 임의의 부제·설명문·날짜·가격·용량 문구와 가짜 한글을 추가하지 마세요. "
+            "첨부 원본에서 명확히 확인되는 제품명은 제품 포장의 일부로 유지할 수 있지만, 확인되지 않는 작은 문구는 새로 만들지 마세요."
+        )
     )
     crop_rule = (
         (
@@ -13595,7 +13789,16 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         else "한국 블로그 본문에 사용할 4:3 가로 이미지 한 장을 만드세요. "
     )
     reference_rule = ""
-    if has_product_reference and is_oral_liquid_administration:
+    if verified_reference_scene:
+        reference_rule = (
+            " 첨부 이미지는 검증된 공식 또는 운영자 제공 제품 원본입니다. 제품 식별용 원본을 카드처럼 붙이지 말고, "
+            "제품 유형·포장 구조·주요 색·가로세로 비율을 최우선 기준으로 삼아 완성형 건강 정보 커버의 실제 약국 또는 사용 장면에 "
+            "자연스럽게 재구성하세요. 제품은 전체 면적의 약 35~50%로 한눈에 알아볼 만큼 크게 보여야 하며 조명·원근·그림자·피사계 심도가 배경과 "
+            "일치해야 합니다. 흰 사각형, 연한 도형 카드, 작은 카탈로그 사진, 일반 민무늬 병이나 다른 제형으로 바꾸지 마세요. "
+            "제품의 작은 라벨 문구를 새로 만들어 읽히게 하지 말고, 확인할 수 없는 글자는 흐린 인쇄 질감으로만 처리하세요. "
+            "큰 제목과 제품이 서로 가리지 않게 배치하되 단순한 좌우 반분 카드나 넓은 빈 제목 패널처럼 만들지 마세요."
+        )
+    elif has_product_reference and is_oral_liquid_administration:
         reference_rule = (
             " 첨부된 제품 참조 이미지를 투약 장면 속 실제 의약품 용기의 최우선 기준으로 사용하세요. "
             "참조 제품과 같은 용기 비율, 캡 구조, 주요 색을 유지한 제품을 작은 의약품용 투약컵 또는 경구용 투약 주사기 옆에 두세요. "
@@ -13667,8 +13870,8 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
                 # Resolve every product reference through our server first.
                 # This avoids model-provider hotlink failures and guarantees
                 # that the exact pixels we validated are sent to the model.
-                reference_bytes, reference_type, _ = _download_generation_reference(
-                    reference_sources,
+                reference_bytes, reference_type, _ = _generation_reference_for_payload(
+                    payload, reference_sources,
                     combine_pair=combine_reference_pair,
                 )
                 vision_url = f"data:{reference_type};base64,{base64.b64encode(reference_bytes).decode('ascii')}"
@@ -13690,8 +13893,8 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         # GPT/DALL-E/Flux image models use the unified OpenAI Images endpoint.
         if has_product_reference:
             try:
-                reference_bytes, reference_type, reference_suffix = _download_generation_reference(
-                    reference_sources,
+                reference_bytes, reference_type, reference_suffix = _generation_reference_for_payload(
+                    payload, reference_sources,
                     combine_pair=combine_reference_pair,
                 )
             except Exception as exc:
@@ -13827,146 +14030,17 @@ def _image_local_path(asset: dict[str, Any]) -> Path | None:
         return None
 
 
-def _representative_font(size: int, weight: int = 900):
-    """Load the bundled OFL Korean font at an explicit variable weight."""
-    try:
-        from PIL import ImageFont
-    except ImportError as exc:
-        raise RuntimeError("대표 이미지 한글 합성에 Pillow가 필요합니다.") from exc
-    candidates = (
-        RESOURCE_ROOT / "assets" / "fonts" / "NotoSansKR-Variable.ttf",
-        ROOT / "assets" / "fonts" / "NotoSansKR-Variable.ttf",
-    )
-    font_path = next((path for path in candidates if path.is_file()), None)
-    if not font_path:
-        raise RuntimeError("대표 이미지용 Noto Sans KR 글꼴 파일이 없습니다.")
-    font = ImageFont.truetype(str(font_path), size=max(10, int(size)))
-    try:
-        font.set_variation_by_axes([float(max(100, min(900, weight)))])
-    except (AttributeError, OSError, ValueError):
-        pass
-    return font
-
-
-def _wrap_cover_words(draw: Any, text: str, font: Any, max_width: int) -> list[str]:
-    """Wrap at words first and split a long Korean token only when unavoidable."""
-    value = re.sub(r"\s+", " ", str(text or "")).strip()
-    if not value:
-        return []
-
-    def width(candidate: str) -> int:
-        box = draw.textbbox((0, 0), candidate, font=font)
-        return int(box[2] - box[0])
-
-    tokens: list[str] = []
-    for word in value.split(" "):
-        if width(word) <= max_width:
-            tokens.append(word)
-            continue
-        fragment = ""
-        for character in word:
-            candidate = f"{fragment}{character}"
-            if fragment and width(candidate) > max_width:
-                tokens.append(fragment)
-                fragment = character
-            else:
-                fragment = candidate
-        if fragment:
-            tokens.append(fragment)
-
-    lines: list[str] = []
-    current = ""
-    for token in tokens:
-        candidate = f"{current} {token}".strip()
-        if current and width(candidate) > max_width:
-            lines.append(current)
-            current = token
-        else:
-            current = candidate
-    if current:
-        lines.append(current)
-    return lines
-
-
-def _cover_headline_layout(draw: Any, headline: str, max_width: int) -> list[dict[str, Any]]:
-    """Fit one click-oriented headline in at most four compact visual lines."""
-    comparison = re.fullmatch(r"(.+?)\s+vs\.?\s+(.+)", str(headline or "").strip(), re.I)
-    for font_size in range(132, 63, -4):
-        headline_font = _representative_font(font_size, 900)
-        atomic_words = re.sub(r"\s+vs\.?\s+", " ", str(headline or "").strip(), flags=re.I).split()
-        words_fit_without_syllable_split = all(
-            (draw.textbbox((0, 0), word, font=headline_font)[2] - draw.textbbox((0, 0), word, font=headline_font)[0])
-            <= max_width
-            for word in atomic_words
-        )
-        if not words_fit_without_syllable_split and font_size > 64:
-            continue
-        if comparison:
-            left_lines = _wrap_cover_words(draw, comparison.group(1), headline_font, max_width)
-            right_lines = _wrap_cover_words(draw, comparison.group(2), headline_font, max_width)
-            vs_font = _representative_font(max(48, int(font_size * 0.58)), 900)
-            entries = [
-                *({"text": line, "font": headline_font, "tone": "primary"} for line in left_lines),
-                {"text": "VS", "font": vs_font, "tone": "neutral"},
-                *({"text": line, "font": headline_font, "tone": "accent"} for line in right_lines),
-            ]
-        else:
-            lines = _wrap_cover_words(draw, headline, headline_font, max_width)
-            entries = [
-                {
-                    "text": line,
-                    "font": headline_font,
-                    "tone": "accent" if len(lines) > 1 and index == len(lines) - 1 else "primary",
-                }
-                for index, line in enumerate(lines)
-            ]
-        heights = []
-        for entry in entries:
-            box = draw.textbbox((0, 0), entry["text"], font=entry["font"])
-            heights.append(int(box[3] - box[1]))
-        total_height = sum(heights) + max(0, len(entries) - 1) * 13
-        if entries and len(entries) <= 4 and total_height <= 500:
-            for entry, height in zip(entries, heights):
-                entry["height"] = height
-            return entries
-    raise RuntimeError("대표 이미지 제목을 4줄 안전 영역 안에 배치할 수 없습니다.")
-
-
-def _draw_cover_icon_row(draw: Any, *, dark_panel: bool) -> None:
-    """Draw three consistent vector icons; no generated pseudo-icon pixels."""
-    line = (237, 246, 255, 245) if dark_panel else (18, 91, 181, 245)
-    fill = (255, 255, 255, 24) if dark_panel else (235, 245, 255, 230)
-    centers = ((104, 888), (234, 888), (364, 888))
-    radius = 47
-    for cx, cy in centers:
-        draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=fill, outline=line, width=4)
-
-    # Shield + check.
-    draw.line([(104, 854), (129, 865), (125, 897), (104, 918), (83, 897), (79, 865), (104, 854)], fill=line, width=4, joint="curve")
-    draw.line([(91, 885), (101, 896), (118, 875)], fill=line, width=5, joint="curve")
-    # Clipboard + rows.
-    draw.rounded_rectangle((211, 858, 257, 915), radius=5, outline=line, width=4)
-    draw.rounded_rectangle((224, 850, 244, 863), radius=3, fill=fill, outline=line, width=3)
-    for y in (878, 892, 906):
-        draw.line([(220, y), (226, y + 5), (233, y - 4)], fill=line, width=3, joint="curve")
-        draw.line([(238, y), (249, y)], fill=line, width=3)
-    # Warning triangle + exclamation.
-    draw.line([(364, 852), (398, 913), (330, 913), (364, 852)], fill=line, width=4, joint="curve")
-    draw.line([(364, 873), (364, 895)], fill=line, width=5)
-    draw.ellipse((361, 902, 367, 908), fill=line)
-
-
 def compose_representative_cover(
     asset: dict[str, Any],
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compose exact Korean typography over a provider-generated text-free scene."""
+    """Finalize one representative cover according to its canonical renderer."""
     role = str(payload.get("role") or payload.get("assetRole") or asset.get("role") or "")
     if role != REPRESENTATIVE_IMAGE_ROLE:
         return asset
     raw_path = _image_local_path(asset)
     if not raw_path:
-        raise RuntimeError("대표 이미지 배경 파일이 저장되지 않아 한글 합성을 중단했습니다.")
+        raise RuntimeError("대표 이미지 파일이 저장되지 않아 검증을 중단했습니다.")
     cover_text = payload.get("coverText") if isinstance(payload.get("coverText"), dict) else {}
     intended = [str(item).strip() for item in (payload.get("intendedText") or []) if str(item).strip()]
     headline = re.sub(r"\s+", " ", str(cover_text.get("headline") or (intended[0] if intended else ""))).strip()
@@ -13974,137 +14048,51 @@ def compose_representative_cover(
     if not headline or not sublabel:
         raise RuntimeError("대표 이미지 제목 또는 보조 문구가 비어 있습니다.")
 
-    try:
-        from PIL import Image, ImageChops, ImageDraw, ImageOps
-    except ImportError as exc:
-        raise RuntimeError("대표 이미지 한글 합성에 Pillow가 필요합니다.") from exc
+    renderer = str(payload.get("renderer") or "")
+    if renderer == REFERENCE_EDITORIAL_COVER_RENDERER:
+        composed = dict(asset)
+        composed.update({
+            "file": str(asset.get("file") or ""),
+            "localPath": str(raw_path.resolve()),
+            "backgroundAssetFile": "",
+            "renderer": REFERENCE_EDITORIAL_COVER_RENDERER,
+            "coverStyleProfile": str(
+                payload.get("coverStyleProfile") or REFERENCE_EDITORIAL_STYLE_PROFILE
+            ),
+            "deterministicTextOverlay": False,
+            "fullAiEditorialCover": True,
+            "typographyRenderer": {
+                "version": REFERENCE_EDITORIAL_COVER_RENDERER,
+                "fontDirection": "extra-bold condensed Korean display sans",
+                "renderedBy": str(asset.get("model") or "paid-image-provider"),
+            },
+            "coverText": {**cover_text, "headline": headline, "sublabel": sublabel},
+            "intendedText": [headline, sublabel],
+            "allowedVisibleText": unique([
+                headline,
+                sublabel,
+                *[str(item).strip() for item in (payload.get("allowedReferenceText") or []) if str(item).strip()],
+            ]),
+            "visibleText": "",
+            "textFree": False,
+            "allowText": True,
+            "pixelComposition": {
+                "canvas": "1024x1024",
+                "layout": "full_bleed_integrated_editorial",
+                "textGroups": 2,
+                "productScalePct": "35-50",
+                "iconPolicy": "up_to_three_crisp_unlabelled_semantic_icons",
+                "verifiedProductComposite": False,
+                "verifiedReferenceScene": (
+                    str(payload.get("sourceAssetMode") or asset.get("sourceAssetMode") or "")
+                    == "reference_asset"
+                ),
+            },
+        })
+        upsert_asset_record(composed)
+        return composed
 
-    direct_composite = (
-        str(payload.get("sourceAssetMode") or asset.get("sourceAssetMode") or "")
-        == "direct_verified_product_asset"
-        and str(payload.get("productionMode") or asset.get("productionMode") or "")
-        == "deterministic_composite"
-    )
-    with Image.open(raw_path) as source:
-        if direct_composite:
-            product = source.convert("RGBA")
-            if product.getbbox():
-                alpha_bbox = product.getchannel("A").getbbox()
-                if alpha_bbox and alpha_bbox != (0, 0, product.width, product.height):
-                    product = product.crop(alpha_bbox)
-                else:
-                    corner = product.convert("RGB").getpixel((0, 0))
-                    background = Image.new("RGB", product.size, corner)
-                    difference = ImageChops.difference(product.convert("RGB"), background).convert("L")
-                    difference = difference.point(lambda value: 255 if value > 12 else 0)
-                    content_bbox = difference.getbbox()
-                    if content_bbox:
-                        left, top, right, bottom = content_bbox
-                        margin = max(8, int(min(product.size) * 0.025))
-                        product = product.crop((
-                            max(0, left - margin), max(0, top - margin),
-                            min(product.width, right + margin), min(product.height, bottom + margin),
-                        ))
-            canvas = Image.new("RGBA", (1024, 1024), (229, 242, 255, 255))
-            background_draw = ImageDraw.Draw(canvas)
-            background_draw.ellipse((590, 80, 1110, 600), fill=(244, 250, 255, 255))
-            background_draw.ellipse((520, 520, 1040, 1040), fill=(205, 230, 252, 210))
-            product.thumbnail((470, 820), Image.Resampling.LANCZOS)
-            paste_x = 548 + max(0, (452 - product.width) // 2)
-            paste_y = max(70, (1024 - product.height) // 2)
-            canvas.alpha_composite(product, (paste_x, paste_y))
-        else:
-            canvas = ImageOps.fit(source.convert("RGB"), (1024, 1024), method=Image.Resampling.LANCZOS).convert("RGBA")
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    personal_care = str(payload.get("scenePurpose") or "") == "personal_care_product_illustration_cover"
-    dark_panel = not personal_care
-    if dark_panel:
-        panel = (7, 29, 73, 248)
-        primary = (250, 252, 255, 255)
-        accent = (91, 200, 255, 255)
-        neutral = (255, 211, 67, 255)
-        pill_fill = (21, 105, 210, 255)
-        pill_text = (255, 255, 255, 255)
-    else:
-        panel = (248, 251, 255, 250)
-        primary = (7, 31, 75, 255)
-        accent = (24, 112, 220, 255)
-        neutral = (237, 84, 28, 255)
-        pill_fill = (14, 77, 160, 255)
-        pill_text = (255, 255, 255, 255)
-    draw.polygon([(0, 0), (620, 0), (548, 1024), (0, 1024)], fill=panel)
-    draw.polygon([(610, 0), (628, 0), (556, 1024), (538, 1024)], fill=(46, 139, 232, 210))
-
-    entries = _cover_headline_layout(draw, headline, 475)
-    x, y = 56, 86
-    for entry in entries:
-        text_value = str(entry["text"])
-        font = entry["font"]
-        color = {"primary": primary, "accent": accent, "neutral": neutral}[str(entry["tone"])]
-        box = draw.textbbox((0, 0), text_value, font=font)
-        top_adjust = int(box[1])
-        draw.text((x + 2, y - top_adjust + 3), text_value, font=font, fill=(0, 0, 0, 34))
-        draw.text((x, y - top_adjust), text_value, font=font, fill=color)
-        y += int(entry["height"]) + 13
-
-    sub_font_size = 43
-    while sub_font_size >= 29:
-        sub_font = _representative_font(sub_font_size, 800)
-        sub_box = draw.textbbox((0, 0), sublabel, font=sub_font)
-        sub_width = int(sub_box[2] - sub_box[0])
-        if sub_width <= 422:
-            break
-        sub_font_size -= 2
-    else:
-        raise RuntimeError("대표 이미지 보조 문구가 안전 영역보다 깁니다.")
-    pill_y = max(600, min(705, y + 34))
-    pill_height = 84
-    pill_width = min(470, sub_width + 58)
-    draw.rounded_rectangle((50, pill_y, 50 + pill_width, pill_y + pill_height), radius=25, fill=pill_fill)
-    sub_text_y = pill_y + (pill_height - int(sub_box[3] - sub_box[1])) // 2 - int(sub_box[1])
-    draw.text((79, sub_text_y), sublabel, font=sub_font, fill=pill_text)
-    _draw_cover_icon_row(draw, dark_panel=dark_panel)
-
-    final_image = Image.alpha_composite(canvas, overlay).convert("RGB")
-    asset_id = str(asset.get("id") or asset.get("assetId") or uuid.uuid4())
-    file_name = f"{asset_id}-cover.png"
-    output_path = MEDIA_DIR / file_name
-    temp_path = MEDIA_DIR / f"{asset_id}-cover.tmp.png"
-    final_image.save(temp_path, format="PNG", optimize=True)
-    temp_path.replace(output_path)
-
-    composed = dict(asset)
-    composed.update({
-        "file": f"/media/{file_name}",
-        "localPath": str(output_path.resolve()),
-        "backgroundAssetFile": str(asset.get("file") or ""),
-        "outputFormat": "png",
-        "contentType": "image/png",
-        "renderer": str(payload.get("renderer") or "deterministic_editorial_v3"),
-        "deterministicTextOverlay": True,
-        "typographyRenderer": {
-            "version": "bl-cover-v3",
-            "fontFamily": "Noto Sans KR",
-            "fontWeight": 900,
-            "fontLicense": "OFL-1.1",
-        },
-        "coverText": {**cover_text, "headline": headline, "sublabel": sublabel},
-        "intendedText": [headline, sublabel],
-        "allowedVisibleText": [headline, sublabel],
-        "visibleText": f"{headline} / {sublabel}",
-        "textFree": False,
-        "allowText": True,
-        "pixelComposition": {
-            "canvas": "1024x1024",
-            "textPanel": "left_58_percent",
-            "subjectArea": "right_42_percent",
-            "iconSet": "deterministic_line_v1",
-            "verifiedProductComposite": direct_composite,
-        },
-    })
-    upsert_asset_record(composed)
-    return composed
+    raise RuntimeError("구형 로컬 대표이미지 합성기는 제거되었습니다. 대표이미지 계획을 새 렌더러로 재생성하세요.")
 
 
 def _json_object_from_model_text(raw: Any) -> dict[str, Any]:
@@ -14126,6 +14114,19 @@ def _json_object_from_model_text(raw: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             continue
     return {}
+
+
+def _normalized_cover_text(value: Any) -> str:
+    """Normalize OCR only for exact cover-copy comparison."""
+    return re.sub(r"[^0-9A-Za-z가-힣]+", "", str(value or "")).lower()
+
+
+def _missing_cover_text(expected: list[str], visible_text: Any) -> list[str]:
+    actual = _normalized_cover_text(visible_text)
+    return [
+        item for item in expected
+        if _normalized_cover_text(item) and _normalized_cover_text(item) not in actual
+    ]
 
 
 def _reconcile_comparison_required_objects(result: dict[str, Any]) -> dict[str, Any]:
@@ -14190,6 +14191,14 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         "comparisonGroupsSeen", "topicFitScore", "ocrText", "visualDefects",
         "actualAuditStatus", "actualAuditedAt", "visionAuditProvider",
         "visionAuditModel", "visionAuditError", "auditReconciliations",
+        "productReferenceAuditStatus", "productReferenceAuditError",
+        "productReferenceMatchScore", "productReferenceShapeMatch",
+        "productReferenceColorMatch", "productReferenceIdentityMismatch",
+        "productReferenceDifferences", "productReferencePastedCardVisible",
+        "coverTextAuditStatus", "coverTextMatch", "coverTextMissing",
+        "coverUnexpectedProminentText", "coverHeadlineReadabilityScore",
+        "coverThumbnailHierarchyScore", "coverCheapTemplateVisible",
+        "coverBrokenIconVisible", "coverTinyProductVisible",
     ):
         result.pop(field, None)
     path = _image_local_path(result)
@@ -14218,6 +14227,16 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     scene_purpose = str(result.get("scenePurpose") or "").strip()
     source_asset_mode = str(result.get("sourceAssetMode") or "").strip()
+    reference_guided = bool(
+        source_asset_mode == "reference_asset"
+        and str(result.get("referenceMode") or "") == VERIFIED_REFERENCE_SCENE_MODE
+        and result.get("sourceAssetVerified") is True
+    )
+    full_ai_editorial_cover = bool(
+        str(result.get("role") or result.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE
+        and str(result.get("renderer") or "") == REFERENCE_EDITORIAL_COVER_RENDERER
+        and result.get("fullAiEditorialCover") is True
+    )
     context_only = (
         source_asset_mode == "context_only"
         or str(result.get("productIdentityMode") or "") == "context_without_recreated_product"
@@ -14268,6 +14287,59 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
             "Inspect the pixels and report which required objects are actually missing and which forbidden objects are actually visible. "
             "For a paired_identity slot, comparisonGroupsSeen is the number of clearly separate medicine-product groups visible."
         )
+    product_reference_contract = ""
+    reference_audit_image: dict[str, Any] | None = None
+    reference_audit_error = ""
+    if reference_guided:
+        reference_sources = [
+            str(url).strip()
+            for url in (result.get("referenceImageUrls") or [])
+            if str(url).strip().startswith(("https://", "http://"))
+        ]
+        try:
+            source_file = local_media_path(str(result.get("sourceAssetFile") or ""))
+            if source_file and source_file.is_file():
+                reference_bytes = source_file.read_bytes()
+                reference_type = {
+                    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+                }.get(source_file.suffix.lower(), "image/png")
+            else:
+                reference_bytes, reference_type, _ = _download_generation_reference(reference_sources)
+            reference_audit_image = {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{reference_type};base64,{base64.b64encode(reference_bytes).decode('ascii')}",
+                    "detail": "high",
+                },
+            }
+        except Exception as exc:
+            reference_audit_error = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", str(exc))[:300]
+        product_reference_contract = (
+            "\nThis is a verified-reference editorial cover comparison. Image 1 is the generated final cover and Image 2, when present, "
+            "is the verified source product. Compare only product type, package/container silhouette, dominant colors, proportions, and "
+            "recognizable identity; do not demand pixel equality because Image 1 is a contextual scene. Return productReferenceMatchScore "
+            "from 0 to 1, productReferenceShapeMatch (boolean), productReferenceColorMatch (boolean), "
+            "productReferenceIdentityMismatch (boolean), productReferenceDifferences (array), and "
+            "productReferencePastedCardVisible (boolean). A white rectangle, pale infographic card, or tiny pasted catalogue picture counts "
+            "as productReferencePastedCardVisible. Invented prominent package lettering or a different dosage/product form counts as an identity mismatch."
+        )
+    cover_contract = ""
+    expected_cover_text = [
+        re.sub(r"\s+", " ", str(item)).strip()
+        for item in (result.get("intendedText") or [])[:2]
+        if str(item).strip()
+    ]
+    if full_ai_editorial_cover:
+        cover_contract = (
+            "\nThis is a completed Korean Naver health-information cover, not a text-free scene. "
+            f"The exact two editorial text groups are {json.dumps(expected_cover_text, ensure_ascii=False)}. "
+            "Transcribe every prominent readable cover word into visibleText. Return coverTextMatch (boolean), "
+            "missingCoverText (array), unexpectedProminentText (array excluding clearly sourced package print), "
+            "headlineReadabilityScore (0 to 1), thumbnailHierarchyScore (0 to 1), cheapTemplateVisible (boolean), "
+            "brokenIconVisible (boolean), and tinyProductVisible (boolean). The text matches only if both exact Korean groups "
+            "are clearly readable after ignoring spaces and punctuation. A tiny pasted product, large empty title panel, pale catalogue card, "
+            "generic low-effort geometry, broken circular icon, or misspelled/pseudo Korean must be reported. "
+        )
     instruction = (
         "Analyze only the pixels in this blog image. Do not use or repeat any generation prompt. "
         "Return one JSON object with description (specific visible scene), subjects (array), "
@@ -14293,18 +14365,21 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         "Classify a large kitchen measuring cup or glass jug as kitchen measuring jug, not medicine dosing cup. "
         "Set dosingActionVisible to false when the medicine bottle, dosing cup, and syringe are merely placed beside each other without an actual measuring action. "
         "Judge topicFitScore from the visible pixels versus that intended scene; never claim that an object is visible merely because it appears in the intended description."
-        f"{visual_contract}{comparison_contract}"
+        f"{visual_contract}{comparison_contract}{product_reference_contract}{cover_contract}"
     )
+    request_content: list[dict[str, Any]] = [
+        {"type": "text", "text": instruction},
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": detail}},
+    ]
+    if reference_audit_image:
+        request_content.append(reference_audit_image)
     request_body = {
         "model": model,
         "stream": False,
         "temperature": 0,
         "messages": [{
             "role": "user",
-            "content": [
-                {"type": "text", "text": instruction},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": detail}},
-            ],
+            "content": request_content,
         }],
     }
     base_url = (os.environ.get("LAOZHANG_BASE_URL") or "https://api.laozhang.ai/v1").rstrip("/")
@@ -14342,6 +14417,50 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
             comparison_groups_seen = max(0, min(4, int(analysis.get("comparisonGroupsSeen") or 0)))
         except (TypeError, ValueError):
             comparison_groups_seen = 0
+        try:
+            product_reference_match = max(
+                0.0,
+                min(1.0, float(analysis.get("productReferenceMatchScore"))),
+            )
+        except (TypeError, ValueError):
+            product_reference_match = 0.0
+        product_reference_differences = [
+            re.sub(r"\s+", " ", str(item)).strip()
+            for item in (analysis.get("productReferenceDifferences") or [])
+            if str(item).strip()
+        ][:12]
+        visible_text = re.sub(r"\s+", " ", str(analysis.get("visibleText") or "")).strip()
+        model_missing_cover_text = [
+            re.sub(r"\s+", " ", str(item)).strip()
+            for item in (analysis.get("missingCoverText") or [])
+            if str(item).strip()
+        ][:4]
+        detected_missing_cover_text = _missing_cover_text(expected_cover_text, visible_text)
+        missing_cover_text = unique([*detected_missing_cover_text, *model_missing_cover_text])
+        unexpected_prominent_text = [
+            re.sub(r"\s+", " ", str(item)).strip()
+            for item in (analysis.get("unexpectedProminentText") or [])
+            if str(item).strip()
+        ][:8]
+        try:
+            headline_readability_score = max(
+                0.0, min(1.0, float(analysis.get("headlineReadabilityScore")))
+            )
+        except (TypeError, ValueError):
+            headline_readability_score = 0.0 if missing_cover_text else 0.5
+        try:
+            thumbnail_hierarchy_score = max(
+                0.0, min(1.0, float(analysis.get("thumbnailHierarchyScore")))
+            )
+        except (TypeError, ValueError):
+            thumbnail_hierarchy_score = 0.5
+        cover_text_match = bool(
+            full_ai_editorial_cover
+            and expected_cover_text
+            and not missing_cover_text
+            and analysis.get("coverTextMatch") is not False
+            and not unexpected_prominent_text
+        )
         result.update({
             "actualDescription": description,
             "detectedSubjects": subjects,
@@ -14371,9 +14490,29 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
                 if str(item).strip()
             ][:12],
             "comparisonGroupsSeen": comparison_groups_seen,
+            "productReferenceAuditStatus": (
+                "inspected" if reference_guided and reference_audit_image else
+                "unavailable" if reference_guided else "not_required"
+            ),
+            "productReferenceAuditError": reference_audit_error,
+            "productReferenceMatchScore": round(product_reference_match, 3) if reference_guided else None,
+            "productReferenceShapeMatch": bool(analysis.get("productReferenceShapeMatch")) if reference_guided else None,
+            "productReferenceColorMatch": bool(analysis.get("productReferenceColorMatch")) if reference_guided else None,
+            "productReferenceIdentityMismatch": bool(analysis.get("productReferenceIdentityMismatch")) if reference_guided else False,
+            "productReferenceDifferences": product_reference_differences if reference_guided else [],
+            "productReferencePastedCardVisible": bool(analysis.get("productReferencePastedCardVisible")) if reference_guided else False,
             "topicFitScore": round(topic_fit_score, 3),
-            "ocrText": re.sub(r"\s+", " ", str(analysis.get("visibleText") or "")).strip(),
-            "visibleText": re.sub(r"\s+", " ", str(analysis.get("visibleText") or "")).strip(),
+            "ocrText": visible_text,
+            "visibleText": visible_text,
+            "coverTextAuditStatus": "inspected" if full_ai_editorial_cover else "not_required",
+            "coverTextMatch": cover_text_match if full_ai_editorial_cover else None,
+            "coverTextMissing": missing_cover_text if full_ai_editorial_cover else [],
+            "coverUnexpectedProminentText": unexpected_prominent_text if full_ai_editorial_cover else [],
+            "coverHeadlineReadabilityScore": round(headline_readability_score, 3) if full_ai_editorial_cover else None,
+            "coverThumbnailHierarchyScore": round(thumbnail_hierarchy_score, 3) if full_ai_editorial_cover else None,
+            "coverCheapTemplateVisible": bool(analysis.get("cheapTemplateVisible")) if full_ai_editorial_cover else False,
+            "coverBrokenIconVisible": bool(analysis.get("brokenIconVisible")) if full_ai_editorial_cover else False,
+            "coverTinyProductVisible": bool(analysis.get("tinyProductVisible")) if full_ai_editorial_cover else False,
             "visualDefects": defects,
             "actualAuditStatus": "inspected",
             "actualAuditedAt": now_iso(),
@@ -14385,6 +14524,13 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         result["actualAuditStatus"] = "inspection_unavailable"
         result["visionAuditError"] = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", str(exc))[:300]
+        if full_ai_editorial_cover:
+            result["coverTextAuditStatus"] = "unavailable"
+            result["coverTextMatch"] = False
+            result["coverTextMissing"] = expected_cover_text
+        if reference_guided:
+            result["productReferenceAuditStatus"] = "unavailable"
+            result["productReferenceAuditError"] = reference_audit_error or result["visionAuditError"]
     return result
 
 
@@ -14393,6 +14539,54 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
     if str(asset.get("actualAuditStatus") or "") != "inspected":
         return []
     reasons: list[str] = []
+    reference_guided = (
+        str(asset.get("sourceAssetMode") or "") == "reference_asset"
+        and str(asset.get("referenceMode") or "") == VERIFIED_REFERENCE_SCENE_MODE
+    )
+    if reference_guided and asset.get("referenceApplied") is not True:
+        reasons.append("verified_reference_not_applied")
+    if reference_guided and str(asset.get("productReferenceAuditStatus") or "") == "inspected":
+        try:
+            reference_match = float(asset.get("productReferenceMatchScore") or 0)
+        except (TypeError, ValueError):
+            reference_match = 0.0
+        if (
+            reference_match < 0.72
+            or asset.get("productReferenceShapeMatch") is not True
+            or asset.get("productReferenceColorMatch") is not True
+            or asset.get("productReferenceIdentityMismatch") is True
+        ):
+            reasons.append("verified_product_reference_mismatch")
+        if asset.get("productReferencePastedCardVisible") is True:
+            reasons.append("pasted_product_card_layout")
+    full_ai_editorial_cover = bool(
+        str(asset.get("role") or asset.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE
+        and str(asset.get("renderer") or "") == REFERENCE_EDITORIAL_COVER_RENDERER
+        and asset.get("fullAiEditorialCover") is True
+    )
+    if full_ai_editorial_cover:
+        if (
+            str(asset.get("coverTextAuditStatus") or "") != "inspected"
+            or asset.get("coverTextMatch") is not True
+            or asset.get("coverTextMissing")
+            or asset.get("coverUnexpectedProminentText")
+        ):
+            reasons.append("cover_text_mismatch")
+        try:
+            headline_score = float(asset.get("coverHeadlineReadabilityScore") or 0)
+            hierarchy_score = float(asset.get("coverThumbnailHierarchyScore") or 0)
+        except (TypeError, ValueError):
+            headline_score, hierarchy_score = 0.0, 0.0
+        if (
+            headline_score < 0.72
+            or hierarchy_score < 0.72
+            or asset.get("coverTinyProductVisible") is True
+        ):
+            reasons.append("cover_thumbnail_hierarchy_mismatch")
+        if asset.get("coverCheapTemplateVisible") is True:
+            reasons.append("cheap_cover_template")
+        if asset.get("coverBrokenIconVisible") is True:
+            reasons.append("broken_cover_icon")
     defects = {str(item or "").strip().lower() for item in (asset.get("visualDefects") or []) if str(item or "").strip()}
     if (
         str(asset.get("sourceAssetMode") or "") == "direct_verified_product_asset"
@@ -14549,6 +14743,10 @@ _HARD_IMAGE_REJECTION_REASONS = {
     "comparison_forbidden_object",
     "comparison_required_object_missing",
     "comparison_pair_missing",
+    "cover_text_mismatch",
+    "cover_thumbnail_hierarchy_mismatch",
+    "cheap_cover_template",
+    "broken_cover_icon",
 }
 
 
@@ -14597,6 +14795,22 @@ def _image_retry_payload(payload: dict[str, Any], reasons: list[str]) -> dict[st
         corrections.append(f"비교 슬롯의 필수 사물({required})을 실제 화면에서 명확히 식별되게 배치하세요")
     if "comparison_pair_missing" in reasons:
         corrections.append("좌우에 서로 분리된 두 의약품 제형 그룹을 같은 크기와 같은 시점으로 모두 보여주세요")
+    if "verified_reference_not_applied" in reasons or "verified_product_reference_mismatch" in reasons:
+        corrections.append("첨부된 검증 제품 원본의 제품 유형·포장 구조·주요 색·비율을 우선 기준으로 오른쪽 실제 장면에 크게 반영하세요")
+    if "pasted_product_card_layout" in reasons:
+        corrections.append("원본의 흰 사각 배경과 작은 카탈로그 카드 구성을 없애고 제품을 조명·원근·그림자가 맞는 실제 약국 장면에 자연스럽게 통합하세요")
+    if "cover_text_mismatch" in reasons:
+        expected = [str(item).strip() for item in (payload.get("intendedText") or [])[:2] if str(item).strip()]
+        corrections.append(
+            "대표 편집 문구를 다음 두 그룹만 철자와 띄어쓰기 그대로 크고 선명하게 다시 렌더링하세요: "
+            + json.dumps(expected, ensure_ascii=False)
+        )
+    if "cover_thumbnail_hierarchy_mismatch" in reasons:
+        corrections.append("제목은 썸네일에서도 즉시 읽히는 1~2줄 대형 굵은 고딕으로, 제품은 화면의 35~50% 크기로 키우세요")
+    if "cheap_cover_template" in reasons:
+        corrections.append("넓은 빈 패널·단순 반분 카드·연한 도형 템플릿을 버리고 제품 사진·배경·타이포그래피가 연결된 고급 편집 커버로 다시 설계하세요")
+    if "broken_cover_icon" in reasons:
+        corrections.append("깨진 원·희미한 테두리·중복 아이콘을 없애고 필요하면 의미가 다른 선명한 선형 아이콘을 최대 3개만 사용하세요")
     correction = ". ".join(corrections)
     retry["prompt"] = f"{visual_only_prompt(str(payload.get('prompt') or ''))}. 재생성 보정: {correction}.".strip()
     retry["generationAttempt"] = int(payload.get("generationAttempt") or 1) + 1
@@ -14700,6 +14914,16 @@ def _adult_safe_image_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _request_image_from_provider(provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if (
+        str(payload.get("sourceAssetMode") or "") == "reference_asset"
+        and str(payload.get("referenceMode") or "") == VERIFIED_REFERENCE_SCENE_MODE
+        and provider != "laozhang"
+    ):
+        return {
+            "status": "failed",
+            "provider": provider,
+            "message": "검증 제품 참조형 대표 장면은 이미지 편집 입력을 지원하는 LaoZhang 경로에서만 생성할 수 있습니다.",
+        }
     if provider == "laozhang":
         return laozhang_image_asset(payload)
     return replicate_image_asset(payload)
@@ -14758,48 +14982,41 @@ def _generate_image_with_provider_retries(
     return result
 
 
+def _representative_cover_passed_pixel_contract(asset: dict[str, Any]) -> bool:
+    if str(asset.get("role") or asset.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE:
+        return False
+    if str(asset.get("actualAuditStatus") or "") != "inspected":
+        return False
+    if asset.get("deterministicTextOverlay") is True:
+        return True
+    try:
+        headline_score = float(asset.get("coverHeadlineReadabilityScore") or 0)
+        hierarchy_score = float(asset.get("coverThumbnailHierarchyScore") or 0)
+    except (TypeError, ValueError):
+        return False
+    return bool(
+        str(asset.get("renderer") or "") == REFERENCE_EDITORIAL_COVER_RENDERER
+        and asset.get("fullAiEditorialCover") is True
+        and str(asset.get("coverTextAuditStatus") or "") == "inspected"
+        and asset.get("coverTextMatch") is True
+        and not asset.get("coverTextMissing")
+        and not asset.get("coverUnexpectedProminentText")
+        and headline_score >= 0.72
+        and hierarchy_score >= 0.72
+        and asset.get("coverCheapTemplateVisible") is not True
+        and asset.get("coverBrokenIconVisible") is not True
+        and asset.get("coverTinyProductVisible") is not True
+    )
+
+
 def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = canonicalize_representative_product_source(payload)
     if (
         payload.get("sourceAssetRequired")
         and str(payload.get("sourceAssetMode") or "") == "direct_verified_product_asset"
     ):
         direct_asset = direct_product_source_asset(payload)
         if direct_asset.get("status") != "generated":
-            return direct_asset
-        is_composite_cover = (
-            str(payload.get("role") or payload.get("assetRole") or "") == REPRESENTATIVE_IMAGE_ROLE
-            and str(payload.get("productionMode") or "") == "deterministic_composite"
-        )
-        if is_composite_cover:
-            direct_asset.update({
-                "sourceAsset": str(
-                    payload.get("sourceAsset")
-                    or payload.get("sourceAssetFile")
-                    or next(iter(payload.get("referenceImageUrls") or []), "")
-                ),
-                "sourceAssetVerified": True,
-                "sourceAssetMode": "direct_verified_product_asset",
-                "productionMode": "deterministic_composite",
-                "referenceProvenance": str(payload.get("referenceProvenance") or "verified_product_source"),
-            })
-            try:
-                direct_asset = compose_representative_cover(direct_asset, payload)
-            except Exception as exc:
-                return {
-                    **direct_asset,
-                    "status": "failed",
-                    "message": f"검증된 제품 원본 대표 이미지 합성 실패: {exc}",
-                    "compositionError": str(exc),
-                }
-            direct_asset = _vision_analyze_generated_image(direct_asset)
-            reasons = _generated_image_retry_reasons(direct_asset)
-            if reasons:
-                direct_asset["status"] = "rejected_after_pixel_audit"
-                direct_asset["rejectionReasons"] = reasons
-                direct_asset["message"] = "검증된 제품 원본 합성 이미지가 시각 검사를 통과하지 못했습니다: " + ", ".join(reasons)
-            elif direct_asset.get("actualAuditStatus") == "inspected":
-                direct_asset["approved"] = True
-            upsert_asset_record(direct_asset)
             return direct_asset
         upsert_asset_record(direct_asset)
         return direct_asset
@@ -14817,6 +15034,12 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
             "compositionError": str(exc),
         }
     generated = _vision_analyze_generated_image(generated)
+    reference_audit_hold = bool(
+        str(generated.get("sourceAssetMode") or "") == "reference_asset"
+        and str(generated.get("productReferenceAuditStatus") or "") != "inspected"
+    )
+    if reference_audit_hold:
+        generated["manualImageReviewRequired"] = True
     settings = config_data()
     image_settings = settings.get("image") if isinstance(settings.get("image"), dict) else {}
     visual_retry_enabled = bool(
@@ -14824,7 +15047,7 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
     )
     reasons = _generated_image_retry_reasons(generated)
     if not reasons:
-        if generated.get("deterministicTextOverlay") and generated.get("actualAuditStatus") == "inspected":
+        if _representative_cover_passed_pixel_contract(generated) and not reference_audit_hold:
             generated["approved"] = True
         upsert_asset_record(generated)
         return generated
@@ -14857,6 +15080,12 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
             "compositionError": str(exc),
         }
     regenerated = _vision_analyze_generated_image(regenerated)
+    regenerated_reference_hold = bool(
+        str(regenerated.get("sourceAssetMode") or "") == "reference_asset"
+        and str(regenerated.get("productReferenceAuditStatus") or "") != "inspected"
+    )
+    if regenerated_reference_hold:
+        regenerated["manualImageReviewRequired"] = True
     regenerated["generationAttempt"] = (
         int(generated.get("generationAttempt") or 1)
         + int(regenerated.get("generationAttempt") or 1)
@@ -14872,7 +15101,7 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
         regenerated["status"] = "rejected_after_pixel_audit"
         regenerated["message"] = "재생성 후에도 이미지 품질 검사를 통과하지 못했습니다: " + ", ".join(remaining_reasons)
         regenerated["rejectionReasons"] = remaining_reasons
-    elif regenerated.get("deterministicTextOverlay") and regenerated.get("actualAuditStatus") == "inspected":
+    elif _representative_cover_passed_pixel_contract(regenerated) and not regenerated_reference_hold:
         regenerated["approved"] = True
     _mark_image_superseded(
         generated,
@@ -14885,6 +15114,7 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
 
 def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one manifest slot as an idempotent saga around the paid call."""
+    payload = canonicalize_representative_product_source(payload)
     article_id = str(payload.get("articleId") or "").strip()
     manifest_id = str(payload.get("manifestRevisionId") or "").strip()
     slot_id = str(payload.get("manifestSlotId") or "").strip()
@@ -14968,21 +15198,30 @@ def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
             break
         if role == REPRESENTATIVE_IMAGE_ROLE:
             cover_text = item.get("coverText") if isinstance(item.get("coverText"), dict) else {}
-            if item.get("sourceAssetRequired") and not (
-                str(item.get("sourceAssetMode") or "") == "direct_verified_product_asset"
-                and item.get("sourceAssetVerified") is True
-                and str(item.get("productionMode") or "") == "deterministic_composite"
+            source_mode = str(item.get("sourceAssetMode") or "")
+            if source_mode == "direct_verified_product_asset":
+                issues.append("대표 이미지의 구형 직접 제품 카드 합성 모드는 사용할 수 없습니다.")
+                break
+            if source_mode == "reference_asset" and not (
+                item.get("sourceAssetVerified") is True
+                and str(item.get("referenceMode") or "") == VERIFIED_REFERENCE_SCENE_MODE
+                and str(item.get("referenceUsage") or "") == "reference"
+                and str(item.get("productionMode") or "") == REFERENCE_GUIDED_PRODUCTION_MODE
+                and bool(item.get("referenceImageUrls") or item.get("sourceAssetFile"))
             ):
-                issues.append("대표 이미지의 제품 원본은 검증된 결정론적 합성 모드에서만 사용할 수 있습니다.")
+                issues.append("대표 이미지의 제품 참조 장면에는 검증된 원본과 전용 reference 모드가 필요합니다.")
                 break
-            if str(item.get("renderer") or "") != "deterministic_editorial_v3":
-                issues.append("대표 이미지는 결정론적 편집 렌더러 v3를 사용해야 합니다.")
+            if str(item.get("renderer") or "") != REFERENCE_EDITORIAL_COVER_RENDERER:
+                issues.append("대표 이미지는 검증 제품 참조형 완성 커버 렌더러를 사용해야 합니다.")
                 break
-            if item.get("textFree") is not True or item.get("allowText") is not False:
-                issues.append("대표 이미지 API 입력은 글자 없는 배경이어야 합니다.")
+            if item.get("textFree") is not False or item.get("allowText") is not True:
+                issues.append("대표 이미지 API 입력은 정확한 두 문구를 포함하는 완성형 커버여야 합니다.")
                 break
             if not str(cover_text.get("headline") or "").strip() or not str(cover_text.get("sublabel") or "").strip():
                 issues.append("대표 이미지의 합성용 제목 또는 보조 문구가 없습니다.")
+                break
+            if str(item.get("coverStyleProfile") or "") != REFERENCE_EDITORIAL_STYLE_PROFILE:
+                issues.append("대표 이미지의 기준 스타일 프로필이 없습니다.")
                 break
         if item.get("sourceAssetRequired") and not (
             item.get("referenceImageUrls")
@@ -15007,7 +15246,11 @@ def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
 
 
 def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
-    prompts = payload.get("prompts") or []
+    prompts = [
+        canonicalize_representative_product_source(item)
+        if isinstance(item, dict) else item
+        for item in (payload.get("prompts") or [])
+    ]
     if not isinstance(prompts, list) or not prompts:
         raise ValueError("생성할 이미지 프롬프트가 없습니다.")
     contract_issues = _image_prompt_contract_issues(prompts)

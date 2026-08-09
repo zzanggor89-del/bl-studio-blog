@@ -1581,6 +1581,10 @@ def audit_images(assets: list[dict[str, Any]], placements: list[dict[str, Any]],
         if not representative:
             hard.append({"code": "representative_image_missing_asset"})
         else:
+            try:
+                product_reference_match = float(representative.get("productReferenceMatchScore") or 0)
+            except (TypeError, ValueError):
+                product_reference_match = 0.0
             verified_product_composite = (
                 representative.get("sourceAssetMode") == "direct_verified_product_asset"
                 and representative.get("sourceAssetVerified") is True
@@ -1590,8 +1594,25 @@ def audit_images(assets: list[dict[str, Any]], placements: list[dict[str, Any]],
                 and representative.get("approved") is True
                 and representative.get("actualAuditStatus") == "inspected"
             )
-            if not verified_product_composite and (
+            verified_reference_scene = (
+                representative.get("sourceAssetMode") == "reference_asset"
+                and representative.get("sourceAssetVerified") is True
+                and representative.get("referenceMode") == "verified_reference_scene"
+                and representative.get("referenceUsage") == "reference"
+                and representative.get("productionMode") == "reference_guided_scene"
+                and bool(representative.get("referenceImageUrls") or representative.get("sourceAssetFile"))
+                and bool(str(representative.get("referenceProvenance") or "").strip())
+                and representative.get("referenceApplied") is True
+                and representative.get("productReferenceAuditStatus") == "inspected"
+                and product_reference_match >= 0.72
+                and representative.get("productReferenceIdentityMismatch") is not True
+                and representative.get("productReferencePastedCardVisible") is not True
+                and representative.get("approved") is True
+                and representative.get("actualAuditStatus") == "inspected"
+            )
+            if not (verified_product_composite or verified_reference_scene) and (
                 representative.get("referenceUsage") == "direct"
+                or representative.get("referenceUsage") == "reference"
                 or representative.get("provider") == "MFDS official source"
                 or representative.get("sourceAssetRequired") is True
             ):
