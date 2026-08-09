@@ -6179,12 +6179,19 @@ class ImageManifestRevisionTests(unittest.TestCase):
         ]
         partial = app.build_image_manifest_revision(
             article_id="article-b", document_revision_id="doc-b", identity_set=identity,
-            prompts=prompts, assets=[{"id": "hero-asset", "slotId": "hero", "role": "representative", "status": "generated"}],
+            prompts=prompts, assets=[{
+                "id": "hero-asset", "slotId": "hero", "role": "representative",
+                "status": "generated", "actualAuditStatus": "inspected",
+            }],
             required_body_count=3,
         )
         self.assertEqual(partial["readiness"]["state"], "partial")
         complete_assets = [
-            {"id": f"asset-{item['slotId']}", "slotId": item["slotId"], "role": item["role"], "sectionId": item.get("sectionId", ""), "status": "generated"}
+            {
+                "id": f"asset-{item['slotId']}", "slotId": item["slotId"],
+                "role": item["role"], "sectionId": item.get("sectionId", ""),
+                "status": "generated", "actualAuditStatus": "inspected",
+            }
             for item in prompts
         ]
         complete = app.build_image_manifest_revision(
@@ -6194,6 +6201,65 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertEqual(complete["readiness"]["state"], "ready")
         self.assertTrue(complete["readiness"]["ready"])
         self.assertTrue(complete["readiness"]["coverageComplete"])
+
+    def test_generated_asset_without_pixel_audit_keeps_manifest_on_human_hold(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "a", "sectionId": "a", "prompt": "맥락"},
+            {"role": "action", "slotId": "b", "sectionId": "b", "prompt": "사용"},
+            {"role": "decision", "slotId": "c", "sectionId": "c", "prompt": "주의"},
+        ]
+        assets = [
+            {
+                "id": f"asset-{item['slotId']}", "slotId": item["slotId"],
+                "role": item["role"], "sectionId": item.get("sectionId", ""),
+                "status": "generated",
+                **({"actualAuditStatus": "inspected"} if item["slotId"] != "b" else {}),
+            }
+            for item in prompts
+        ]
+
+        manifest = app.build_image_manifest_revision(
+            article_id="audit-hold", document_revision_id="doc", identity_set=identity,
+            prompts=prompts, assets=assets, required_body_count=3,
+        )
+
+        self.assertEqual(manifest["readiness"]["state"], "human_hold")
+        held = next(slot for slot in manifest["slots"] if slot["slotId"] == "b")
+        self.assertEqual(held["executionState"], "human_hold")
+        self.assertIn("image_actual_audit_missing", held["validation"]["issues"])
+
+    def test_verified_direct_copy_does_not_require_ai_pixel_audit(self) -> None:
+        identity = {
+            "schemaVersion": 1,
+            "revisionId": "identity-direct",
+            "subjects": [{
+                "subjectId": "product-1", "physicalForm": "cream",
+                "officialAssets": [{
+                    "asset": "https://official.example/product.jpg",
+                    "publicationRights": {"status": "allowed"},
+                    "exactSubject": True, "exactVariant": True,
+                }],
+            }],
+        }
+        manifest = app.build_image_manifest_revision(
+            article_id="direct-copy", document_revision_id="doc", identity_set=identity,
+            prompts=[{
+                "role": "detail", "slotId": "identity", "sectionId": "a",
+                "scenePurpose": "dosage_form_identity", "prompt": "공식 제품 원본",
+            }],
+            assets=[{
+                "id": "official-asset", "slotId": "identity", "role": "detail",
+                "sectionId": "a", "status": "generated",
+            }],
+            required_body_count=3,
+        )
+
+        slot = manifest["slots"][0]
+        self.assertEqual(slot["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(slot["productionMode"], "direct_copy")
+        self.assertEqual(slot["validation"]["visual"], "passed")
 
     def test_human_approved_asset_is_a_validated_manifest_binding(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])

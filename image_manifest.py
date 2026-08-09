@@ -369,16 +369,31 @@ def build_image_manifest_revision(
                     "cancelled", "canceled",
                 }
             )
+            audit_status = _clean(candidate.get("actualAuditStatus")).lower()
+            human_approved = candidate_status == "approved" or candidate.get("approved") is True
+            audit_exempt = (
+                source_mode == "direct_verified_product_asset"
+                and production_mode == "direct_copy"
+            )
+            audit_required = completed_status and not human_approved and not audit_exempt
             human_hold = bool(
                 candidate.get("manualImageReviewRequired")
-                or _clean(candidate.get("actualAuditStatus")) in {"inspection_unavailable", "manual_review"}
+                or audit_status in {"inspection_unavailable", "manual_review"}
+                or (audit_required and audit_status != "inspected")
             )
-            execution_state = "rejected" if hard_reject else "validated" if completed_status else "running"
+            execution_state = (
+                "rejected" if hard_reject
+                else "human_hold" if human_hold
+                else "validated" if completed_status
+                else "running"
+            )
             validation["generation"] = "failed" if hard_reject else "complete" if completed_status else candidate_status
             validation["visual"] = "human_hold" if human_hold else "passed" if not hard_reject else "failed"
             validation["placement"] = "passed" if hero or _clean(candidate.get("sectionId")) == _clean(raw.get("sectionId")) else "failed"
             if human_hold:
                 validation["issues"].append("image_requires_human_visual_review")
+                if audit_required and audit_status != "inspected":
+                    validation["issues"].append("image_actual_audit_missing")
             if validation["placement"] == "failed":
                 validation["issues"].append("section_binding_mismatch")
             selected_binding = {
