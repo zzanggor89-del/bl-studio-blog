@@ -3516,6 +3516,16 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(valid, [])
         self.assertIn("대표 이미지 API 입력은 글자 없는 배경이어야 합니다.", invalid)
 
+    def test_image_contract_rejects_legacy_ai_product_recreation_mode(self) -> None:
+        issues = app._image_prompt_contract_issues([{
+            "role": "context",
+            "prompt": "제품 포장을 참조해 다시 그린다.",
+            "referenceMode": "ai_product_recreation",
+            "referenceImageUrls": ["https://blogthumb.pstatic.net/unverified.png"],
+        }])
+
+        self.assertIn("AI가 제품 원본을 재현하는 구형 reference 모드는 사용할 수 없습니다.", issues)
+
     def test_verified_product_cover_is_composited_without_paid_image_provider(self) -> None:
         from PIL import Image
 
@@ -3673,6 +3683,16 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertTrue(all(item["evidenceBinding"]["claimId"] for item in prompts))
         self.assertTrue(all(item["requiredObjects"] for item in prompts))
         self.assertTrue(all(item["dosageKind"] == "soft_capsule" for item in prompts))
+        paired = prompts[0]
+        self.assertEqual(paired["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertTrue(paired["sourceAssetVerified"])
+        self.assertEqual(paired["productionMode"], "deterministic_composite")
+        self.assertEqual(paired["referenceMode"], "direct_source_asset")
+        self.assertEqual(
+            paired["referenceImageUrls"],
+            ["https://example.test/eve.png", "https://example.test/pro.png"],
+        )
+        self.assertTrue(all(not item["referenceImageUrls"] for item in prompts[1:]))
         self.assertEqual([item["planOrder"] for item in prompts], [0, 1, 2])
         self.assertEqual(len({item["sectionId"] for item in prompts}), 3)
         mapped_images, mapped_prompts = app._map_shared_images_to_content(
@@ -3965,7 +3985,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
         self.assertNotIn("제품 외형의 절대 기준", prompt)
         self.assertNotIn("캡이 달린 쪽과 봉합된 쪽", prompt)
-        self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", prompt)
+        self.assertIn("제품 원본을 픽셀 변경 없이 직접 합성", prompt)
         self.assertIn("1:1 정사각형 대표 썸네일", prompt)
         self.assertIn("왼쪽 58%는 후처리용 제목 패널", prompt)
         self.assertIn("정사각형 캔버스의 오른쪽 절반", prompt)
@@ -4034,49 +4054,96 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(identity["routeKind"], "oral")
         self.assertEqual(identity["containerType"], "bottle")
 
-    def test_exact_product_source_supplies_visual_reference_when_mfds_image_is_missing(self) -> None:
-        with patch.object(app, "_extract_open_graph_image_url") as extractor:
-            identity = app.official_drug_visual_identity([
-                {
-                    "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
-                    "itemName": "포리부틴드라이시럽(트리메부틴)",
-                    "dosageForm": "시럽",
-                    "itemSeq": "198000169",
-                },
-                {
-                    "collectionProvider": "Naver Mobile VIEW",
-                    "title": "포리부틴드라이시럽 복용법",
-                    "url": "https://m.blog.naver.com/example/earlier",
-                },
-                {
-                    "collectionProvider": "Naver Mobile VIEW",
-                    "title": "포리부틴드라이시럽, 아이 복용 전 확인할 점",
-                    "url": "https://m.blog.naver.com/example/123",
-                    "productReferenceImageUrl": "https://example.test/polybutine-product.jpg",
-                },
-            ])
+    def test_exact_blog_product_source_is_not_a_publishable_visual_reference(self) -> None:
+        identity = app.official_drug_visual_identity([
+            {
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "포리부틴드라이시럽(트리메부틴)",
+                "dosageForm": "시럽",
+            },
+            {
+                "collectionProvider": "Naver Mobile VIEW",
+                "title": "포리부틴드라이시럽, 아이 복용 전 확인할 점",
+                "url": "https://m.blog.naver.com/example/123",
+                "productReferenceImageUrl": "https://example.test/polybutine-product.jpg",
+            },
+        ])
 
-        extractor.assert_not_called()
-        self.assertEqual(identity["referenceImageUrls"], ["https://example.test/polybutine-product.jpg"])
-        self.assertEqual(identity["referenceProvenance"], "collected_exact_product_source")
+        self.assertEqual(identity["referenceImageUrls"], [])
+        self.assertEqual(identity["directSourceImageUrls"], [])
+        self.assertEqual(identity["referenceProvenance"], "")
+
+    def test_mfds_detail_page_is_allowed_as_a_direct_product_source(self) -> None:
+        source = {
+            "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+            "itemName": "포리부틴드라이시럽(트리메부틴)",
+            "dosageForm": "시럽",
+            "itemSeq": "198000169",
+        }
+        expected = "https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq=198000169"
+
+        identity = app.official_drug_visual_identity([source])
+        verified = app.verified_product_source_profile([source], "포리부틴드라이시럽")
+
+        self.assertEqual(identity["referenceImageUrls"], [expected])
+        self.assertEqual(identity["directSourceImageUrls"], [expected])
+        self.assertEqual(identity["referenceProvenance"], "mfds")
+        self.assertEqual(verified["referenceImageUrls"], [expected])
+        self.assertEqual(verified["referenceMode"], "direct_source_asset")
+
+        with patch.object(app, "official_product_reference_visual_context", return_value=""):
+            prompts = app.build_official_drug_image_prompts(
+                "포리부틴드라이시럽",
+                "포리부틴드라이시럽 복용 전 확인",
+                "## 제품 확인\n공식 제품 원본을 확인합니다.\n\n## 복용 방법\n전용 도구를 사용합니다.\n\n## 보관\n안전하게 보관합니다.",
+                3,
+                [source],
+            )
+        product = next(item for item in prompts if item["scenePurpose"] == "dosage_form_identity")
+        self.assertEqual(product["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertTrue(product["sourceAssetVerified"])
+        self.assertEqual(product["requiredObjects"], ["검증된 공식 제품 원본", "제품 외형 식별"])
+        self.assertIn("AI로 편집하거나 재생성하지 않고", product["prompt"])
+
+    def test_unverified_body_reference_is_rejected_during_draft_sanitization(self) -> None:
+        cleaned = app.sanitize_unverified_representative_references({
+            "sources": [{
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "세비타비겔",
+            }],
+            "generatedImages": [{
+                "id": "old-blog-derived-image",
+                "status": "generated",
+                "role": "detail",
+                "scenePurpose": "dosage_form_identity",
+                "referenceImageUrls": ["https://blogthumb.pstatic.net/unverified.png"],
+                "referenceMode": "ai_product_recreation",
+                "referenceProvenance": "collected_exact_product_source",
+            }],
+        })
+
+        image = cleaned["generatedImages"][0]
+        self.assertEqual(image["referenceImageUrls"], [])
+        self.assertEqual(image["sourceAssetMode"], "context_only")
+        self.assertEqual(image["productIdentityMode"], "dosage_form_only")
+        self.assertEqual(image["status"], "rejected_unverified_source_asset")
+        self.assertTrue(image["requiresRegeneration"])
 
     def test_related_but_different_product_cannot_supply_visual_reference(self) -> None:
-        with patch.object(app, "_extract_open_graph_image_url") as extractor:
-            identity = app.official_drug_visual_identity([
-                {
-                    "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
-                    "itemName": "포리부틴드라이시럽(트리메부틴)",
-                    "dosageForm": "시럽",
-                },
-                {
-                    "collectionProvider": "Naver Mobile VIEW",
-                    "title": "하미돈현탁액 복용법",
-                    "url": "https://m.blog.naver.com/example/456",
-                    "productReferenceImageUrl": "https://example.test/wrong-product.jpg",
-                },
-            ])
+        identity = app.official_drug_visual_identity([
+            {
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "포리부틴드라이시럽(트리메부틴)",
+                "dosageForm": "시럽",
+            },
+            {
+                "collectionProvider": "Naver Mobile VIEW",
+                "title": "하미돈현탁액 복용법",
+                "url": "https://m.blog.naver.com/example/456",
+                "productReferenceImageUrl": "https://example.test/wrong-product.jpg",
+            },
+        ])
 
-        extractor.assert_not_called()
         self.assertEqual(identity["referenceImageUrls"], [])
 
     def test_dry_syrup_administration_uses_official_product_and_dosing_device(self) -> None:
@@ -4149,14 +4216,14 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(result["dosageKind"], "soft_capsule")
         self.assertEqual(result["routeKind"], "oral")
-        self.assertEqual(result["productIdentityMode"], "dosage_form_only")
+        self.assertEqual(result["productIdentityMode"], "direct_source_asset")
         self.assertEqual(result["referenceAnalysisStatus"], "verified")
         self.assertEqual(result["referenceImageUrls"], ["https://example.test/isotretinoin.png"])
         self.assertEqual(result["referenceMode"], "direct_source_asset")
         self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
         self.assertEqual(result["productionMode"], "deterministic_composite")
         self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
-        self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", result["prompt"])
+        self.assertIn("제품 원본을 픽셀 변경 없이 직접 합성", result["prompt"])
         self.assertNotIn("제품 외형의 절대 기준", result["prompt"])
 
     def test_oral_soft_capsule_plan_rejects_topical_and_ambiguous_scenes(self) -> None:
@@ -4397,7 +4464,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             "referenceImagePageUrls": ["https://example.test/zeroid-md"],
         }
 
-        app.attach_official_drug_scene_reference(item, identity, "제품 참조 이미지 분석 완료")
+        app.attach_official_drug_scene_reference(item, identity)
 
         self.assertEqual(item["referenceMode"], "context_without_product")
         self.assertEqual(item["productIdentityMode"], "context_without_product")
@@ -5834,8 +5901,8 @@ class ImageManifestRevisionTests(unittest.TestCase):
                 self.assertEqual(subject["domain"], "medicinal_product")
                 self.assertEqual(subject["physicalForm"], physical_form)
                 self.assertEqual(subject["route"], route)
-                self.assertEqual(subject["publicationRights"]["status"], "unknown")
-                self.assertEqual(subject["publicationRights"]["basis"], "official_source_rights_unverified")
+                self.assertEqual(subject["publicationRights"]["status"], "allowed")
+                self.assertEqual(subject["publicationRights"]["basis"], "mfds_official_public_asset")
 
     def test_manifest_splits_layout_semantics_and_uses_only_canonical_source_modes(self) -> None:
         identity = app.build_product_identity_set(
@@ -5947,7 +6014,8 @@ class ImageManifestRevisionTests(unittest.TestCase):
         corpus = " ".join(item["prompt"] for item in prompts)
         self.assertIn("정제", corpus)
         self.assertNotRegex(corpus, r"청색 타원형 연질캡슐|EVE|PRO")
-        self.assertEqual(prompts[0]["requiredObjects"][0].find("정제") >= 0, True)
+        self.assertEqual(prompts[0]["requiredObjects"][0], "검증된 공식 제품 원본 2개")
+        self.assertEqual(prompts[0]["sourceAssetMode"], "direct_verified_product_asset")
         self.assertEqual(prompts[0]["allowedVisibleText"], [])
 
     def test_consultation_detail_is_not_misclassified_as_product_identity(self) -> None:
@@ -6311,7 +6379,7 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertTrue(store.finish_outbox_event(first["event_id"], success=False, error="invalid section", retryable=False))
             self.assertEqual(store.claim_outbox_event_by_key(event_key, "worker-3")["state"], "dead_letter")
 
-    def test_unknown_mfds_rights_downgrades_product_identity_to_context(self) -> None:
+    def test_mfds_product_asset_stays_direct_product_identity(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고", "베아로반연고 식별",
             [{"collectionProvider": "MFDS DrugPrdtPrmsnInfoService07", "itemName": "베아로반연고", "dosageForm": "연고", "referenceImageUrl": "https://example.test/mfds.png"}],
@@ -6323,16 +6391,17 @@ class ImageRevisionStoreTests(unittest.TestCase):
             assets=[], required_body_count=3,
         )
         slot = manifest["slots"][0]
-        self.assertFalse(manifest["productVisualEssential"])
+        self.assertTrue(manifest["productVisualEssential"])
         self.assertEqual(slot["requestedSemanticIntent"], "product_identity")
-        self.assertEqual(slot["semanticIntent"], "context")
-        self.assertEqual(slot["sourceAssetMode"], "context_only")
-        self.assertEqual(slot["fallbackReason"], "verified_product_asset_missing_context_fallback")
-        self.assertNotIn("verified_product_asset_required", slot["validation"]["issues"])
+        self.assertEqual(slot["semanticIntent"], "product_identity")
+        self.assertEqual(slot["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(slot["sourceAsset"], "https://example.test/mfds.png")
+        self.assertEqual(slot["fallbackReason"], "")
+        self.assertEqual(slot["validation"]["source"], "verified")
         generated_prompt = app.image_manifest_generation_prompts(manifest)[0]
-        self.assertEqual(generated_prompt["scenePurpose"], "context_without_product")
-        self.assertEqual(generated_prompt["productIdentityMode"], "context_without_recreated_product")
-        self.assertIn("Do not show any medicine package", generated_prompt["prompt"])
+        self.assertEqual(generated_prompt["scenePurpose"], "dosage_form_identity")
+        self.assertEqual(generated_prompt["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(generated_prompt["referenceImageUrls"], ["https://example.test/mfds.png"])
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):

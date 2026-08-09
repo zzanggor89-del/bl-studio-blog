@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.51"
+APP_VERSION = "1.8.52"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10908,9 +10908,6 @@ OFFICIAL_DRUG_COMPARISON_BANNED_VISUAL_TERMS = (
     "달력", "휴대전화", "스마트폰", "서랍", "수납장", "일반 약병",
     "정체불명의 병", "고민하는 사람", "거울 앞", "물컵만",
 )
-PRODUCT_SOURCE_REFERENCE_CACHE: dict[str, str] = {}
-
-
 def _official_drug_scene_corpus(item: dict[str, Any]) -> str:
     return " ".join(
         str(item.get(field) or "")
@@ -10960,118 +10957,6 @@ def _product_reference_key(value: str) -> str:
     """Return a strict product-name key for visual source matching."""
     text = re.sub(r"\([^)]*\)", "", str(value or ""))
     return re.sub(r"[^0-9A-Za-z가-힣]", "", text).lower()
-
-
-def _extract_open_graph_image_url(page_url: str) -> str:
-    """Read one public article page and return its declared preview image."""
-    page_url = str(page_url or "").strip()
-    if page_url in PRODUCT_SOURCE_REFERENCE_CACHE:
-        return PRODUCT_SOURCE_REFERENCE_CACHE[page_url]
-    parsed = urlparse(page_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return ""
-    request = Request(
-        page_url,
-        headers={
-            "Accept": "text/html,application/xhtml+xml",
-            "User-Agent": f"BLStudio/{APP_VERSION}",
-        },
-        method="GET",
-    )
-    image_url = ""
-    try:
-        with urlopen(request, timeout=12) as response:
-            markup = response.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
-        for tag in re.findall(r"<meta\b[^>]*>", markup, flags=re.I | re.S):
-            if not re.search(r'''(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']''', tag, flags=re.I):
-                continue
-            match = re.search(r'''content\s*=\s*["']([^"']+)["']''', tag, flags=re.I | re.S)
-            if match:
-                candidate = html.unescape(match.group(1)).strip()
-                if candidate.startswith(("https://", "http://")):
-                    image_url = candidate
-                    break
-    except Exception as exc:
-        print(f"Product source preview unavailable: {type(exc).__name__}")
-    PRODUCT_SOURCE_REFERENCE_CACHE[page_url] = image_url
-    return image_url
-
-
-def product_source_reference_urls(
-    sources: list[dict[str, Any]] | None,
-    product_name: str,
-) -> list[str]:
-    """Return exact-product visual references from already collected sources.
-
-    These are generation-only references, never article evidence or published
-    copies. A strict title match prevents a related medicine from supplying the
-    package shape for the requested product.
-    """
-    product_key = _product_reference_key(product_name)
-    if len(product_key) < 4:
-        return []
-    matches: list[str] = []
-    eligible_sources: list[dict[str, Any]] = []
-    for item in sources or []:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("collectionProvider") or "").startswith("MFDS "):
-            continue
-        title_key = _product_reference_key(str(item.get("title") or ""))
-        if product_key not in title_key:
-            continue
-        eligible_sources.append(item)
-        explicit = str(item.get("productReferenceImageUrl") or "").strip()
-        if explicit.startswith(("https://", "http://")):
-            matches.append(explicit)
-    if matches:
-        return unique(matches)
-    for item in eligible_sources:
-        page_url = str(item.get("url") or "").strip()
-        host = urlparse(page_url).netloc.lower()
-        if host not in {"blog.naver.com", "m.blog.naver.com"}:
-            continue
-        preview_url = _extract_open_graph_image_url(page_url)
-        if preview_url:
-            matches.append(preview_url)
-        if len(matches) >= 3:
-            break
-    return unique(matches)
-
-
-def product_source_reference_profile(
-    sources: list[dict[str, Any]] | None,
-    product_name: str,
-) -> dict[str, Any]:
-    """Find product references while preserving an exact, useful name anchor.
-
-    A post keyword often adds generic words such as ``크림``, ``로션`` or
-    ``사용법`` after the actual brand/product name.  Source titles do not
-    always repeat that full display keyword, so try its progressively shorter
-    prefixes.  The returned name is the one that actually matched a collected
-    product source; it is never inferred by the image model.
-    """
-    raw = re.sub(r"\s+", " ", str(product_name or "")).strip()
-    tokens = raw.split()
-    candidates = [raw]
-    candidates.extend(" ".join(tokens[:count]) for count in range(len(tokens) - 1, 0, -1))
-    for candidate in unique(candidates):
-        if len(_product_reference_key(candidate)) < 4:
-            continue
-        references = product_source_reference_urls(sources, candidate)
-        if references:
-            return {
-                "productName": candidate,
-                "referenceImageUrls": references,
-                "referenceMode": "ai_product_recreation",
-                "referenceProvenance": "collected_exact_product_source",
-            }
-    return {
-        "productName": "",
-        "referenceImageUrls": [],
-        "referenceMode": "",
-        "referenceProvenance": "",
-    }
 
 
 def verified_product_source_profile(
@@ -11129,6 +11014,15 @@ def verified_product_source_profile(
                 or source.get("referenceImageUrl")
                 or ""
             ).strip()
+            official_page_url = (
+                _mfds_reference_page_url(source)
+                if provider.startswith("MFDS ")
+                else ""
+            )
+            if not image_url and official_page_url:
+                # ``direct_product_source_asset`` extracts the packaging image
+                # from the MFDS detail page without redrawing any pixels.
+                image_url = official_page_url
             if image_url.startswith(("https://", "http://")):
                 return {
                     "productName": candidate,
@@ -11136,6 +11030,7 @@ def verified_product_source_profile(
                     "referenceImageUrls": [image_url],
                     "referenceImagePageUrls": unique([
                         str(source.get("referenceImagePageUrl") or "").strip(),
+                        official_page_url,
                         str(source.get("url") or "").strip(),
                     ]),
                     "referenceMode": "direct_source_asset",
@@ -11161,16 +11056,6 @@ def _mfds_reference_page_url(item: dict[str, Any]) -> str:
         f"https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq={item_seq}"
         if item_seq
         else ""
-    )
-
-
-def _official_reference_visual_verified(context: str) -> bool:
-    normalized = re.sub(r"\s+", " ", str(context or "")).strip()
-    if not normalized:
-        return False
-    return not any(
-        marker in normalized
-        for marker in ("분석 불가", "이미지 없음", "API 미설정", "확인할 수 없", "inspection unavailable")
     )
 
 
@@ -11257,10 +11142,6 @@ def official_drug_visual_identity(
         and str(item.get("collectionProvider") or "").startswith("MFDS ")
         and str(item.get("referenceImageUrl") or "").startswith(("https://", "http://"))
     ])
-    collected_reference_urls = (
-        [] if official_reference_urls else product_source_reference_urls(sources, product_name)
-    )
-    reference_urls = official_reference_urls or collected_reference_urls
     reference_page_urls = unique([
         _mfds_reference_page_url(item)
         for item in (sources or [])
@@ -11268,6 +11149,7 @@ def official_drug_visual_identity(
         and str(item.get("collectionProvider") or "").startswith("MFDS ")
         and _mfds_reference_page_url(item)
     ])
+    direct_source_urls = official_reference_urls or reference_page_urls[:1]
     return {
         "productName": product_name,
         "dosageForm": dosage_form,
@@ -11277,19 +11159,13 @@ def official_drug_visual_identity(
         "appearance": appearance,
         "containerType": container_type,
         "containerLabel": container_label,
-        "referenceImageUrls": reference_urls,
-        "directSourceImageUrls": official_reference_urls,
+        "referenceImageUrls": direct_source_urls,
+        "directSourceImageUrls": direct_source_urls,
         "referenceImagePageUrls": reference_page_urls,
         "referenceProvenance": (
-            "mfds"
-            if official_reference_urls
-            else "collected_exact_product_source"
-            if collected_reference_urls
-            else "mfds_detail_page"
-            if reference_page_urls
-            else ""
+            "mfds" if direct_source_urls else ""
         ),
-        "referenceAvailable": bool(reference_urls or reference_page_urls),
+        "referenceAvailable": bool(direct_source_urls),
         # A URL is only a candidate reference. It becomes verified after the
         # separate vision inspection succeeds.
         "productIdentityMode": "dosage_form_only",
@@ -11322,15 +11198,11 @@ def topical_preparation_clause(identity: dict[str, Any]) -> str:
 def attach_official_drug_scene_reference(
     item: dict[str, Any],
     identity: dict[str, Any],
-    reference_context: str,
 ) -> None:
-    """Attach verified official product details as AI generation references."""
+    """Use a verified original for identity, otherwise force a product-free scene."""
     purpose = str(item.get("scenePurpose") or item.get("scene_purpose") or item.get("role") or "")
     dosage_kind = str(identity.get("dosageKind") or "")
-    reference_urls = list(identity.get("referenceImageUrls") or [])
     reference_page_urls = list(identity.get("referenceImagePageUrls") or [])
-    has_reference = bool(reference_urls or reference_page_urls)
-    reference_verified = _official_reference_visual_verified(reference_context)
     is_topical_preparation = (
         purpose == "preparation_before_use"
         and dosage_kind in TOPICAL_DOSAGE_KINDS
@@ -11353,7 +11225,8 @@ def attach_official_drug_scene_reference(
         return
     has_direct_source = bool(identity.get("directSourceImageUrls") or [])
     if purpose == "dosage_form_identity" and has_direct_source:
-        item["productName"] = str(identity.get("productName") or "")
+        product_name = str(identity.get("productName") or "")
+        item["productName"] = product_name
         item["dosageKind"] = dosage_kind
         item["dosageLabel"] = str(identity.get("dosageLabel") or "")
         item["routeKind"] = str(identity.get("routeKind") or "")
@@ -11366,10 +11239,18 @@ def attach_official_drug_scene_reference(
         item["referenceAnalysisStatus"] = "verified"
         item["sourceAssetRequired"] = True
         item["sourceAssetMode"] = "direct_verified_product_asset"
+        item["sourceAsset"] = next(iter(identity.get("directSourceImageUrls") or []), "")
+        item["sourceAssetVerified"] = True
+        item["productionMode"] = "direct_source_asset"
         item["productIdentityMode"] = "direct_source_asset"
+        item["visualIntent"] = "product_identity"
+        item["visualSubjects"] = [product_name, "검증된 공식 제품 원본", "제품 외형 식별"]
+        item["dominantSubject"] = product_name
+        item["requiredObjects"] = ["검증된 공식 제품 원본", "제품 외형 식별"]
+        item["forbiddenObjects"] = ["AI로 새로 그린 포장", "다른 제품", "가짜 라벨"]
         item["prompt"] = (
-            f"{str(item.get('prompt') or '').rstrip()} "
-            "이 슬롯은 AI가 제품 포장을 재현하지 않고, 검증된 공식 제품 원본 이미지를 그대로 사용한다."
+            f"{product_name}의 검증된 MFDS 제품 원본을 AI로 편집하거나 재생성하지 않고 "
+            "제품 식별용 이미지로 그대로 사용한다."
         )
         return
     if purpose == "administration_context" and dosage_kind in ORAL_LIQUID_DOSAGE_KINDS and has_direct_source:
@@ -11400,21 +11281,14 @@ def attach_official_drug_scene_reference(
     item["dosageLabel"] = str(identity.get("dosageLabel") or "")
     item["routeKind"] = str(identity.get("routeKind") or "")
     item["containerType"] = str(identity.get("containerType") or "")
-    item["referenceImageUrls"] = reference_urls
-    item["referenceImagePageUrls"] = reference_page_urls
-    reference_provenance = str(identity.get("referenceProvenance") or "")
-    item["referenceProvenance"] = reference_provenance
-    item["referenceMode"] = "ai_product_recreation" if has_reference else ""
-    item["referenceAnalysisStatus"] = "verified" if reference_verified else "unavailable"
+    item["referenceImageUrls"] = []
+    item["referenceImagePageUrls"] = []
+    item["referenceProvenance"] = ""
+    item["referenceMode"] = "context_without_product"
+    item["referenceAnalysisStatus"] = "not_required"
     item["sourceAssetRequired"] = False
-    item["sourceAssetMode"] = "reference_only" if has_reference else ""
-    item["productIdentityMode"] = (
-        "verified_reference"
-        if reference_verified
-        else "reference_required"
-        if has_reference
-        else "dosage_form_only"
-    )
+    item["sourceAssetMode"] = "context_only"
+    item["productIdentityMode"] = "dosage_form_only"
     if purpose == "administration_context" and dosage_kind in ORAL_LIQUID_DOSAGE_KINDS:
         item["prompt"] = f"{str(item.get('prompt') or '').rstrip()}{oral_liquid_administration_clause(identity)}"
 
@@ -11850,12 +11724,19 @@ def build_official_drug_comparison_image_prompts(
         }
         for item in profiles[:2]
     ]
-    reference_urls = unique([
-        str(url).strip()
+    pair_source_urls = [
+        next(
+            (
+                str(url).strip()
+                for url in (item.get("directSourceImageUrls") or [])
+                if str(url).strip().startswith(("https://", "http://"))
+            ),
+            "",
+        )
         for item in profiles[:2]
-        for url in (item.get("referenceImageUrls") or [])
-        if str(url).strip().startswith(("https://", "http://"))
-    ])
+    ]
+    has_verified_pair = len(pair_source_urls) == 2 and all(pair_source_urls)
+    reference_urls = unique(pair_source_urls) if has_verified_pair else []
     reference_pages = unique([
         str(url).strip()
         for item in profiles[:2]
@@ -11873,10 +11754,18 @@ def build_official_drug_comparison_image_prompts(
     ]
     left_visual, right_visual = comparison_profiles
     paired_prompt = (
-        f"'{title}' 비교 글의 두 제품 정체를 같은 조건에서 확인하는 비생성형 공식 원본 비교판이다. "
-        f"왼쪽에는 {left_visual['descriptor']}, 오른쪽에는 {right_visual['descriptor']}의 공식 원본을 같은 크기로 배치한다. "
-        "원본 픽셀의 제품 외형·색·표면·각인·용기·라벨을 변경하거나 다시 그리지 않는다. "
-        "두 제품 사이에는 충분한 간격을 두고 어느 쪽도 더 크거나 밝게 강조하지 않는다."
+        (
+            f"'{title}' 비교 글의 두 제품 정체를 같은 조건에서 확인하는 비생성형 공식 원본 비교판이다. "
+            f"왼쪽에는 {left_visual['descriptor']}, 오른쪽에는 {right_visual['descriptor']}의 공식 원본을 같은 크기로 배치한다. "
+            "원본 픽셀의 제품 외형·색·표면·각인·용기·라벨을 변경하거나 다시 그리지 않는다. "
+            "두 제품 사이에는 충분한 간격을 두고 어느 쪽도 더 크거나 밝게 강조하지 않는다."
+        )
+        if has_verified_pair
+        else (
+            f"'{title}' 비교 글에서 공식 제품 원본이 모두 확보되지 않은 경우의 제품 없는 제형 비교 장면이다. "
+            f"왼쪽에는 {left_visual['formNoun']}을 뜻하는 중성 제형 도해, 오른쪽에는 {right_visual['formNoun']}을 뜻하는 "
+            "중성 제형 도해만 같은 크기로 배치한다. 브랜드 포장·제품명·라벨·로고·각인을 상상해 만들지 않는다."
+        )
     )
     difference_prompt = (
         f"'{title}'의 핵심 차이 축인 {axis}를 보여주는 제품 없는 글자 없는 비교 장면이다. "
@@ -11898,6 +11787,7 @@ def build_official_drug_comparison_image_prompts(
     ]
     results: list[dict[str, Any]] = []
     for index, (slot_id, claim, prompt, visual_subjects) in enumerate(scene_specs):
+        is_direct_pair = slot_id == "paired_identity" and has_verified_pair
         results.append({
             "prompt": prompt,
             "alt": f"{product_names[0]}와 {product_names[1]}의 {claim['section']} 비교 장면",
@@ -11920,8 +11810,12 @@ def build_official_drug_comparison_image_prompts(
             "visualIntent": "comparison",
             "slotId": slot_id,
             "scenePurpose": slot_id,
-            "renderer": "reference_composite" if slot_id == "paired_identity" else "evidence_diagram",
-            "requiredObjects": visual_subjects,
+            "renderer": "deterministic_reference_composite" if is_direct_pair else "evidence_diagram",
+            "requiredObjects": (
+                ["검증된 공식 제품 원본 2개", "분리된 좌우 비교판"]
+                if is_direct_pair
+                else visual_subjects
+            ),
             "forbiddenObjects": list(OFFICIAL_DRUG_COMPARISON_BANNED_VISUAL_TERMS),
             "productIds": product_ids[:2],
             "productProfiles": profile_payload,
@@ -11930,15 +11824,22 @@ def build_official_drug_comparison_image_prompts(
             "dosageLabel": dosage_label,
             "routeKind": str(primary.get("routeKind") or ""),
             "containerType": str(primary.get("containerType") or ""),
-            "productIdentityMode": "evidence_bound_comparison",
-            "referenceImageUrls": reference_urls,
-            "referenceImagePageUrls": reference_pages,
-            "referenceProvenance": "mfds_comparison_set" if reference_urls or reference_pages else "",
-            "referenceAnalysisStatus": "candidate" if reference_urls or reference_pages else "unavailable",
-            "referenceMode": "comparison_reference_set" if reference_urls or reference_pages else "",
+            "productIdentityMode": "direct_source_comparison" if is_direct_pair else "dosage_form_comparison",
+            "referenceImageUrls": reference_urls if is_direct_pair else [],
+            "referenceImagePageUrls": reference_pages if is_direct_pair else [],
+            "referenceProvenance": "mfds_comparison_set" if is_direct_pair else "",
+            "referenceAnalysisStatus": "verified" if is_direct_pair else "not_required",
+            "referenceMode": "direct_source_asset" if is_direct_pair else "context_without_product",
+            "referenceUsage": "direct" if is_direct_pair else "none",
+            "sourceAssetRequired": is_direct_pair,
+            "sourceAssetMode": "direct_verified_product_asset" if is_direct_pair else "context_only",
+            "sourceAsset": reference_urls[0] if is_direct_pair else "",
+            "sourceAssetVerified": is_direct_pair,
+            "productionMode": "deterministic_composite" if is_direct_pair else "generated_scene",
             "allowedVisibleText": [],
             "visibleText": "",
-            "textFree": True,
+            "textFree": not is_direct_pair,
+            "allowText": is_direct_pair,
             "promptQuality": 100,
             "planOrder": index,
         })
@@ -12009,7 +11910,7 @@ def build_representative_image_prompt(
         if str(url).strip().startswith(("https://", "http://"))
     ]
     candidate_reference_page_urls = list(verified_cover_profile.get("referenceImagePageUrls") or [])
-    product_identity_mode = "dosage_form_only"
+    product_identity_mode = "direct_source_asset" if verified_cover_source else "dosage_form_only"
     if comparison and (is_medicine_topic or is_personal_care_topic):
         left_subject, right_subject = comparison
         cover_title = f"{left_subject} vs {right_subject}"
@@ -12026,7 +11927,12 @@ def build_representative_image_prompt(
             sublabel = "핵심 내용 · 선택 기준"
     cover_title = re.sub(r"\s+", " ", cover_title).strip()[:30]
     sublabel = re.sub(r"\s+", " ", sublabel).strip()[:18]
-    if is_official_drug:
+    if verified_cover_source:
+        product_clause = (
+            "오른쪽에는 검증된 공식 또는 운영자 업로드 제품 원본을 픽셀 변경 없이 직접 합성한다. "
+            "AI가 제품 포장·용기·라벨·로고를 새로 그리거나 비슷한 제품으로 대체하지 않는다."
+        )
+    elif is_official_drug:
         if visual_identity["dosageKind"] in ORAL_LIQUID_DOSAGE_KINDS:
             product_clause = (
                 "공식 제품 참조 사진의 외형 분석을 완료하지 못했으므로 브랜드 포장과 라벨을 상상해 만들지 않는다. "
@@ -12088,7 +11994,12 @@ def build_representative_image_prompt(
         )
     else:
         product_clause = "주제와 직접 관련된 대표 사물 또는 상황 하나만 오른쪽 시각 요소로 보여준다."
-    if is_official_drug:
+    if verified_cover_source:
+        cover_subject_clause = (
+            "정사각형 캔버스의 오른쪽 절반에는 검증된 제품 원본이 충분히 크게 보이도록 직접 배치한다. "
+            "원본의 제품 비율·용기·라벨·색상은 변경하지 않는다. "
+        )
+    elif is_official_drug:
         cover_subject_clause = (
             "정사각형 캔버스의 오른쪽 절반에는 공식 자료에서 확인된 제형 안내 요소만 충분히 크게 배치한다. "
             "인물·얼굴·팔·손·주사기·주삿바늘·주사·시술·처치 장면은 넣지 않는다. "
@@ -12097,7 +12008,7 @@ def build_representative_image_prompt(
         cover_subject_clause = (
             "정사각형 캔버스의 오른쪽 절반에는 인물과 핵심 대상을 충분히 크게 배치해 첫 화면에서 식별되게 한다. "
         )
-    if is_personal_care_topic and not is_official_drug:
+    if is_personal_care_topic and not is_official_drug and not verified_cover_source:
         cover_subject_clause = (
             "정사각형 캔버스 오른쪽 35~45% 영역의 주 피사체는 뚜껑과 튜브 몸체가 명확히 보이는 큰 선크림 튜브 3D 일러스트 하나여야 한다. "
             "튜브를 방패·물방울·자외선 화살표·피부 단면·크림 스와치로 대체하지 않는다. 방패나 화살표는 보조 아이콘으로도 크게 넣지 않는다. "
@@ -12244,24 +12155,30 @@ def append_representative_image_prompt(
 
 
 def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict[str, Any]:
-    """Remove stale product-reference metadata from non-official covers."""
+    """Remove every product reference that is not an approved publishable asset.
+
+    Historical prompts could use matching blog thumbnails as visual references.
+    Exact product identity now comes only from MFDS, another explicitly official
+    source, or an operator-uploaded local file; every other slot becomes a
+    product-free context scene.
+    """
     if not isinstance(draft, dict):
         return draft
     sources = draft.get("sources") if isinstance(draft.get("sources"), list) else []
-    has_official_drug = any(
-        isinstance(item, dict) and str(item.get("collectionProvider") or "").startswith("MFDS ")
-        for item in sources
-    )
-    if has_official_drug:
-        return draft
     verified_product_urls = {
         str(url).strip()
         for source in sources
         if isinstance(source, dict)
-        and bool(source.get("official") or source.get("isOfficialSource"))
+        and (
+            bool(source.get("official") or source.get("isOfficialSource"))
+            or str(source.get("collectionProvider") or "").startswith("MFDS ")
+        )
         for url in (
             source.get("officialProductImageUrl"),
             source.get("referenceImageUrl"),
+            _mfds_reference_page_url(source)
+            if str(source.get("collectionProvider") or "").startswith("MFDS ")
+            else "",
         )
         if str(url or "").strip()
     }
@@ -12284,8 +12201,9 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
         if not isinstance(items, list):
             continue
         for item in items:
-            if not isinstance(item, dict) or str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE:
+            if not isinstance(item, dict):
                 continue
+            role = str(item.get("role") or item.get("assetRole") or "")
             declared_assets = {
                 str(item.get("sourceAsset") or "").strip(),
                 str(item.get("sourceAssetFile") or "").strip(),
@@ -12301,6 +12219,11 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                 and bool((declared_assets - {""}) & (verified_product_urls | verified_operator_files))
             ):
                 continue
+            unsafe_reference = bool(declared_assets - {""}) or str(item.get("referenceMode") or "") in {
+                "ai_product_recreation", "reference_only", "reference_asset",
+            }
+            if role != REPRESENTATIVE_IMAGE_ROLE and not unsafe_reference:
+                continue
             item["referenceImageUrls"] = []
             item["referenceImagePageUrls"] = []
             item["referenceProvenance"] = ""
@@ -12313,8 +12236,17 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
             item["sourceAssetFile"] = ""
             item["sourceAssetVerified"] = False
             item["productionMode"] = "generated_scene"
+            item["productIdentityMode"] = (
+                "dosage_form_only"
+                if str(item.get("scenePurpose") or "") == "dosage_form_identity"
+                else "context_without_product"
+            )
             if not str(item.get("scenePurpose") or "").strip() or item.get("scenePurpose") == "official_product_cover":
                 item["scenePurpose"] = "personal_care_context_cover"
+            if field == "generatedImages" and unsafe_reference:
+                item["status"] = "rejected_unverified_source_asset"
+                item["requiresRegeneration"] = True
+                item["message"] = "검증되지 않은 제품 참조 이미지를 사용한 과거 결과이므로 재생성이 필요합니다."
     return result
 
 
@@ -12445,7 +12377,14 @@ def product_visual_context(sources: list[dict[str, Any]] | None) -> str:
                 details.append(f"{label}={value[:300]}")
         image_url = str(item.get("referenceImageUrl") or "").strip()
         image_page_url = _mfds_reference_page_url(item) if not image_url else ""
-        details.append(f"공식 제품 이미지={'확보됨' if image_url or image_page_url else '없음'}")
+        image_status = (
+            "원본 URL 확보됨"
+            if image_url
+            else "MFDS 포장 이미지 조회 경로 확보됨"
+            if image_page_url
+            else "없음"
+        )
+        details.append(f"공식 제품 이미지={image_status}")
         rows.append(" · ".join(details))
     return "\n".join(f"- {row}" for row in rows[:3]) or "- 확인된 특정 제품 메타데이터 없음"
 
@@ -12704,7 +12643,7 @@ def request_ai_image_prompts(
                 item["containerType"] = identity["containerType"]
                 item["productIdentityMode"] = identity["productIdentityMode"]
                 item["scenePurpose"] = str(item.get("scenePurpose") or item.get("role") or "")
-                attach_official_drug_scene_reference(item, identity, product_reference_context)
+                attach_official_drug_scene_reference(item, identity)
             if official_drug_prompt_contract_issues(parsed, identity):
                 return [], "official-drug-identity-safe-fallback"
         if len(parsed) == image_count:
@@ -12732,20 +12671,6 @@ def build_official_drug_image_prompts(
     sections = _content_image_sections(keyword, title, [], content)
     identity = official_drug_visual_identity(sources, keyword)
     product_context = product_visual_context(sources)
-    has_reference_candidate = bool(identity.get("referenceImageUrls") or identity.get("referenceImagePageUrls")) or any(
-        isinstance(item, dict)
-        and (
-            str(item.get("referenceImageUrl") or "").startswith(("https://", "http://"))
-            or any(str(url).startswith(("https://", "http://")) for url in (item.get("referenceImageUrls") or []))
-            or str(item.get("referenceImagePageUrl") or "").startswith(("https://", "http://"))
-        )
-        for item in (sources or [])
-    )
-    reference_context = (
-        official_product_reference_visual_context(sources)
-        if has_reference_candidate
-        else ""
-    )
     product_clause = ""
     if "특정 제품 메타데이터 없음" not in product_context:
         product_clause = (
@@ -13075,7 +13000,7 @@ def build_official_drug_image_prompts(
             "productIdentityMode": identity["productIdentityMode"],
             "promptQuality": 95,
         })
-        attach_official_drug_scene_reference(results[-1], identity, reference_context)
+        attach_official_drug_scene_reference(results[-1], identity)
     return results
 
 
@@ -13529,7 +13454,6 @@ def laozhang_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         and (
             comparison_reference
             or comparison_cover
-            or reference_mode == "ai_product_recreation"
         )
     )
     combine_reference_pair = bool(
@@ -14892,6 +14816,9 @@ def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
         issues.append("비어 있는 이미지 프롬프트가 있습니다.")
     for item in prompts:
         role = str(item.get("role") or item.get("assetRole") or "").strip()
+        if str(item.get("referenceMode") or "") in {"ai_product_recreation", "comparison_reference_set"}:
+            issues.append("AI가 제품 원본을 재현하는 구형 reference 모드는 사용할 수 없습니다.")
+            break
         if role == REPRESENTATIVE_IMAGE_ROLE:
             cover_text = item.get("coverText") if isinstance(item.get("coverText"), dict) else {}
             if item.get("sourceAssetRequired") and not (
@@ -15366,7 +15293,6 @@ def build_content_image_prompts(
     ] or sections
     indexes = [round(index * (len(candidates) - 1) / max(1, image_count - 1)) for index in range(image_count)] if candidates else []
     prompts: list[dict[str, str]] = []
-    product_reference = product_source_reference_profile(sources, keyword)
     direct_product_source = verified_product_source_profile(sources, keyword)
     has_direct_product_source = bool(
         direct_product_source["sourceAssetFile"] or direct_product_source["referenceImageUrls"]
@@ -15481,7 +15407,7 @@ def build_content_image_prompts(
             "sourceAssetMode": "direct_verified_product_asset" if is_direct_product_slot else "none",
             "sourceAssetFile": direct_product_source["sourceAssetFile"] if is_direct_product_slot else "",
             "productIdentityMode": "direct_source_asset" if is_direct_product_slot else "context_without_recreated_product",
-            "productName": direct_product_source["productName"] if is_direct_product_slot else product_reference["productName"] if has_direct_product_source else "",
+            "productName": direct_product_source["productName"] if is_direct_product_slot else "",
         })
     return prompts
 
@@ -17169,13 +17095,9 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
                         draft.get("sources") if isinstance(draft.get("sources"), list) else [],
                         str(draft.get("keyword") or ""),
                     )
-                    reference_context = official_product_reference_visual_context(
-                        draft.get("sources") if isinstance(draft.get("sources"), list) else []
-                    )
                     attach_official_drug_scene_reference(
                         prompt_payload,
                         identity,
-                        reference_context,
                     )
             active_manifest = JOB_STORE.active_image_revision(draft_id)
             if not active_manifest:

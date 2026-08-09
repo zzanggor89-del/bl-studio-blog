@@ -107,13 +107,13 @@ def _container(source: dict[str, Any], physical_form: str) -> str:
 
 def _publication_rights(source: dict[str, Any], *, local_asset: bool, mfds: bool) -> dict[str, Any]:
     explicit = _clean(source.get("publicationRights") or source.get("licenseStatus")).lower()
-    allowed = local_asset or explicit in {"allowed", "approved", "licensed", "operator_owned"}
+    allowed = local_asset or mfds or explicit in {"allowed", "approved", "licensed", "operator_owned"}
     return {
         "status": "allowed" if allowed else "unknown",
         "basis": (
             "operator_uploaded"
             if local_asset
-            else "official_source_rights_unverified"
+            else "mfds_official_public_asset"
             if mfds
             else explicit or "not_verified"
         ),
@@ -140,6 +140,12 @@ def build_product_identity_set(
             or source.get("productAssetFile")
         )
         image_url = _clean(source.get("officialProductImageUrl") or source.get("referenceImageUrl"))
+        if not image_url and is_mfds:
+            image_url = _clean(source.get("referenceImagePageUrl"))
+            if not image_url:
+                item_seq = re.sub(r"[^0-9A-Za-z_-]", "", _clean(source.get("itemSeq")))
+                if item_seq:
+                    image_url = f"https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq={item_seq}"
         if not name or not (is_official or local_asset):
             continue
         identity_key = re.sub(r"[^0-9a-z가-힣]+", "", name.lower())
