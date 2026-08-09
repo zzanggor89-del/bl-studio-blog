@@ -2021,6 +2021,14 @@ A1. 필요한 돌봄에 따라 다릅니다.
             "content": "도입 문단입니다.\n\n## 복용법\n이 약은 하루 15mg 복용합니다.",
             "annotatedContent": "도입 문단입니다.\n\n## 복용법\n이 약은 하루 15mg 복용합니다.",
             "platformVariants": {},
+            "imageManifest": {
+                "state": "ready",
+                "slots": [{
+                    "slotId": "body-1",
+                    "layoutRole": "body",
+                    "selectedBinding": {"assetId": "missing-image"},
+                }],
+            },
         }
 
         with tempfile.TemporaryDirectory() as temp_dir:

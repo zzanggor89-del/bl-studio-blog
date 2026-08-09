@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.69"
+APP_VERSION = "1.8.70"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -17104,6 +17104,7 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
             draft,
             article_id=draft_id,
             allow_focused_expansion=True,
+            validate_images=False,
         )
         bundle = _merge_platform_audit_gate(draft, bundle)
         audit = dict(draft.get("finalEvidenceValidationV2") or {})
@@ -17121,12 +17122,14 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
                     draft,
                     variant,
                     article_id=draft_id,
+                    validate_images=False,
                 )
             else:
                 variant, variant_bundle = finalize_naver_draft(
                     variant,
                     article_id=draft_id,
                     allow_focused_expansion=True,
+                    validate_images=False,
                 )
             variant_bundle = _merge_platform_audit_gate(variant, variant_bundle)
             variant["checks"] = run_checks(variant)
