@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.71"
+APP_VERSION = "1.8.72"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -16347,6 +16347,51 @@ def activate_ready_manifest_from_lineage(
     )
 
 
+def build_final_document_image_manifest(
+    draft: dict[str, Any],
+    bundle: dict[str, Any],
+    *,
+    article_id: str,
+    previous_manifest: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Build the only image projection allowed for a finalized document.
+
+    Text enrichment can create a planning manifest before the final platform
+    document hash exists.  Rebuilding through this helper prevents save,
+    evidence-repair, and editor paths from each carrying a different JSON
+    snapshot of image readiness.
+    """
+    identity_set = (
+        draft.get("productIdentitySet")
+        if isinstance(draft.get("productIdentitySet"), dict)
+        else build_product_identity_set(
+            str(draft.get("keyword") or ""),
+            str(draft.get("title") or ""),
+            [item for item in (draft.get("sources") or []) if isinstance(item, dict)],
+        )
+    )
+    prompts = [
+        dict(item) for item in (draft.get("imagePrompts") or []) if isinstance(item, dict)
+    ]
+    assets = [
+        dict(item) for item in (draft.get("generatedImages") or []) if isinstance(item, dict)
+    ]
+    manifest = build_image_manifest_revision(
+        article_id=str(article_id),
+        document_revision_id=str(bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
+        identity_set=identity_set,
+        prompts=prompts,
+        assets=assets,
+        required_body_count=max(3, len([
+            item for item in prompts
+            if str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+        ])),
+        previous_manifest=previous_manifest or None,
+    )
+    readiness = image_manifest_readiness(manifest)
+    return identity_set, manifest, readiness
+
+
 def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     prepared = dict(draft)
     prepared["content"] = reflow_markdown_paragraphs(
@@ -16387,41 +16432,20 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     # hash. enrich_draft can run before prose normalization, so carrying its
     # earlier documentRevisionId into activation creates a false stale-document
     # conflict even when the image set itself is valid.
-    identity_set = (
-        saved.get("productIdentitySet")
-        if isinstance(saved.get("productIdentitySet"), dict)
-        else build_product_identity_set(
-            str(saved.get("keyword") or ""),
-            str(saved.get("title") or ""),
-            [item for item in (saved.get("sources") or []) if isinstance(item, dict)],
-        )
-    )
-    final_prompts = [
-        dict(item) for item in (saved.get("imagePrompts") or []) if isinstance(item, dict)
-    ]
-    final_assets = [
-        dict(item) for item in (saved.get("generatedImages") or []) if isinstance(item, dict)
-    ]
     active_before_save = JOB_STORE.active_image_revision(str(saved["id"]))
-    saved["imageManifest"] = build_image_manifest_revision(
+    identity_set, final_manifest, readiness = build_final_document_image_manifest(
+        saved,
+        bundle,
         article_id=str(saved["id"]),
-        document_revision_id=str(bundle.get("revisionHash") or saved.get("revisionHashV2") or ""),
-        identity_set=identity_set,
-        prompts=final_prompts,
-        assets=final_assets,
-        required_body_count=max(3, len([
-            item for item in final_prompts
-            if str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
-        ])),
         previous_manifest=active_before_save or None,
     )
+    saved["imageManifest"] = final_manifest
     saved["productIdentitySet"] = identity_set
     JOB_STORE.persist_image_revision(str(saved["id"]), identity_set, saved["imageManifest"])
     # SQLite is the durable source of truth.  Only update the compatibility
     # JSON snapshot after the complete transaction succeeds.
     _persist_v3_revision(str(saved["id"]), saved, bundle, platform, shared_ledger=True)
     manifest = saved.get("imageManifest") if isinstance(saved.get("imageManifest"), dict) else {}
-    readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
     saved["imageManifestReadiness"] = readiness
     if readiness.get("ready"):
         active_manifest = activate_ready_manifest_from_lineage(
@@ -17040,6 +17064,9 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
                 continue
+            variant = dict(variant)
+            variant["imageManifest"] = dict(draft.get("imageManifest") or {})
+            variant["imageManifestReadiness"] = dict(draft.get("imageManifestReadiness") or {})
             if str(platform).lower() == "tistory":
                 variant, variant_bundle = finalize_tistory_variant(
                     draft,
@@ -17085,6 +17112,7 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         if not draft:
             results.append({"id": draft_id, "status": "failed", "error": "작성글을 찾지 못했습니다."})
             continue
+        active_manifest_before_repair = JOB_STORE.active_image_revision(draft_id)
         draft["evidenceRepairV2"] = {
             "status": "claim_spec_contract_rebuilt",
             "mode": "canonical_ir",
@@ -17108,7 +17136,51 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         )
         bundle = _merge_platform_audit_gate(draft, bundle)
         audit = dict(draft.get("finalEvidenceValidationV2") or {})
+        identity_set, candidate_manifest, candidate_readiness = build_final_document_image_manifest(
+            draft,
+            bundle,
+            article_id=draft_id,
+            previous_manifest=active_manifest_before_repair or None,
+        )
+        draft["productIdentitySet"] = identity_set
+        draft["imageManifest"] = candidate_manifest
+        draft["imageManifestReadiness"] = candidate_readiness
+        JOB_STORE.persist_image_revision(draft_id, identity_set, candidate_manifest)
+        # Activation checks the manifest's documentRevisionId against the
+        # current article revision, so persist the finalized text transaction
+        # first.  A READY candidate is then activated with CAS; a non-ready
+        # candidate remains an immutable repair revision and cannot replace a
+        # previously active image set.
+        _persist_v3_revision(draft_id, draft, bundle, "naver", shared_ledger=True)
+        if candidate_readiness.get("ready"):
+            authoritative_manifest = activate_ready_manifest_from_lineage(
+                draft_id,
+                candidate_manifest,
+                platforms=("naver", "tistory"),
+            )
+            reconciliation_status = "rebased_and_activated"
+        elif active_manifest_before_repair:
+            authoritative_manifest = active_manifest_before_repair
+            reconciliation_status = "active_preserved_candidate_not_ready"
+        else:
+            authoritative_manifest = candidate_manifest
+            reconciliation_status = "pending_without_active_manifest"
+        authoritative_readiness = image_manifest_readiness(authoritative_manifest)
+        draft["imageManifest"] = authoritative_manifest
+        draft["imageManifestReadiness"] = authoritative_readiness
+        draft["representativeAssetId"] = (
+            image_manifest_representative_asset_id(authoritative_manifest)
+            or str(draft.get("representativeAssetId") or "")
+        )
+        draft["imageManifestReconciliationV2"] = {
+            "status": reconciliation_status,
+            "candidateManifestRevisionId": str(candidate_manifest.get("manifestRevisionId") or ""),
+            "candidateReadiness": candidate_readiness,
+            "activeManifestRevisionId": str(authoritative_manifest.get("manifestRevisionId") or ""),
+            "evidenceAndImageFailuresIndependent": True,
+        }
         draft["checks"] = run_checks(draft)
+        JOB_STORE.update_image_projection(draft_id, identity_set, authoritative_manifest)
         _persist_v3_revision(draft_id, draft, bundle, "naver", shared_ledger=True)
         platform_records: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             "naver": (draft, bundle),
@@ -17117,6 +17189,9 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
                 continue
+            variant = dict(variant)
+            variant["imageManifest"] = dict(authoritative_manifest)
+            variant["imageManifestReadiness"] = dict(authoritative_readiness)
             if str(platform).lower() == "tistory":
                 variant, variant_bundle = finalize_tistory_variant(
                     draft,
@@ -19535,6 +19610,61 @@ def apply_final_platform_structure_repairs(
     return target, annotated_after != annotated_before
 
 
+def finalize_post_structure_evidence(
+    draft: dict[str, Any],
+    platform: str,
+    *,
+    article_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Revalidate claims after the last structure-changing transform.
+
+    A focused expansion or deterministic paragraph reflow can create a new
+    block boundary after the earlier evidence pass.  That exact persisted text
+    must receive one final ClaimSpec repair; unresolved evidence failures are
+    never reported as a successful platform projection.
+    """
+    previous_audit = (
+        dict(draft.get("finalEvidenceValidationV2"))
+        if isinstance(draft.get("finalEvidenceValidationV2"), dict)
+        else {}
+    )
+    target, bundle = finalize_platform_evidence_contract(
+        draft,
+        platform,
+        article_id=article_id,
+    )
+    audit = target.get("finalEvidenceValidationV2") if isinstance(target.get("finalEvidenceValidationV2"), dict) else {}
+    # A clean final pass must not erase an earlier successful ClaimSpec repair
+    # from the same finalization transaction.
+    if previous_audit.get("attempted") and not audit.get("attempted"):
+        audit = {
+            **audit,
+            "attempted": True,
+            "hardClaimFailuresBefore": list(previous_audit.get("hardClaimFailuresBefore") or []),
+            "evidenceRepair": dict(previous_audit.get("evidenceRepair") or {}),
+            "status": "passed" if not audit.get("hardClaimFailuresAfter") else str(audit.get("status") or "failed"),
+            "validationPasses": unique([
+                *(previous_audit.get("validationPasses") or []),
+                "pre_structure",
+                "post_structure",
+            ]),
+        }
+        target["finalEvidenceValidationV2"] = audit
+    repaired = bool(
+        audit.get("attempted")
+        and str((audit.get("evidenceRepair") or {}).get("status") or "")
+        == "regenerated_from_claim_specs"
+    )
+    unresolved = _evidence_contract_hard_failures(bundle)
+    if unresolved:
+        codes = unique([str(item.get("code") or "unknown_evidence_failure") for item in unresolved])
+        normalized_platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+        raise ValueError(
+            f"{normalized_platform}_post_finalize_evidence_invalid:" + ",".join(codes[:6])
+        )
+    return target, bundle, repaired
+
+
 def finalize_naver_draft(
     draft: dict[str, Any],
     *,
@@ -19613,6 +19743,13 @@ def finalize_naver_draft(
     target, structure_repaired = apply_final_platform_structure_repairs(target)
     if structure_repaired:
         repairs.append("deterministic_structure_repair")
+    target, bundle, claim_repaired = finalize_post_structure_evidence(
+        target,
+        "naver",
+        article_id=str(article_id or target.get("id") or ""),
+    )
+    if claim_repaired:
+        repairs.append("deterministic_claim_repair")
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
@@ -19783,6 +19920,13 @@ def finalize_tistory_variant(
     target, structure_repaired = apply_final_platform_structure_repairs(target)
     if structure_repaired:
         repairs.append("deterministic_structure_repair")
+    target, bundle, claim_repaired = finalize_post_structure_evidence(
+        target,
+        "tistory",
+        article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+    )
+    if claim_repaired:
+        repairs.append("deterministic_claim_repair")
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
@@ -22015,6 +22159,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 canonical_bundle = {}
                 canonical_draft: dict[str, Any] = {}
                 image_contract = {"assets": [], "placements": []}
+                active_manifest: dict[str, Any] = {}
                 # Rebuild from the current JSON draft before validating.  This
                 # self-heals stale SQLite image placements left by retries or
                 # image regeneration, while keeping SQLite authoritative after
@@ -22027,6 +22172,19 @@ class AppHandler(BaseHTTPRequestHandler):
                     None,
                 ) if draft_id else None
                 if current_post:
+                    active_manifest = JOB_STORE.active_image_revision(draft_id)
+                    if not active_manifest:
+                        return json_response(self, {
+                            "error": "활성 이미지 manifest가 없어 에디터 전송을 중단했습니다.",
+                            "code": "active_image_manifest_missing",
+                        }, 409)
+                    # SQLite's active pointer is authoritative.  Inject it
+                    # before either platform finalizer builds placements so a
+                    # stale compatibility JSON snapshot cannot produce a
+                    # different Naver/Tistory image package.
+                    current_post = dict(current_post)
+                    current_post["imageManifest"] = active_manifest
+                    current_post["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
                     current_post = sanitize_nonpublic_citations_in_draft(current_post)
                     current_draft = dict(current_post)
                     if platform == "tistory":
@@ -22037,6 +22195,8 @@ class AppHandler(BaseHTTPRequestHandler):
                                 "id": draft_id,
                                 "parentId": draft_id,
                                 "sources": variant.get("sources") or current_post.get("sources") or [],
+                                "imageManifest": active_manifest,
+                                "imageManifestReadiness": image_manifest_readiness(active_manifest),
                             }
                     current_draft = sanitize_nonpublic_citations_in_draft(current_draft)
                     current_draft = ensure_draft_internal_links(current_draft, platform)
@@ -22069,12 +22229,6 @@ class AppHandler(BaseHTTPRequestHandler):
                         "assets": refreshed_bundle.get("imageAssets") or [],
                         "placements": refreshed_bundle.get("imagePlacements") or [],
                     }
-                    active_manifest = JOB_STORE.active_image_revision(draft_id)
-                    if not active_manifest:
-                        return json_response(self, {
-                            "error": "활성 이미지 manifest가 없어 에디터 전송을 중단했습니다.",
-                            "code": "active_image_manifest_missing",
-                        }, 409)
                     canonical_draft["imageManifest"] = active_manifest
                     bound_asset_ids = set(image_manifest_bound_asset_ids(active_manifest))
                     if bound_asset_ids:

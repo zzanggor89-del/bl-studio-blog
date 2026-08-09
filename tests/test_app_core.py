@@ -2045,6 +2045,9 @@ A1. 필요한 돌봄에 따라 다릅니다.
                 patch.object(app, "publishable_content_minimum", return_value=0),
                 patch.object(app.JOB_STORE, "latest_human_review", return_value={}),
                 patch.object(app.JOB_STORE, "list_jobs", return_value=[]),
+                patch.object(app.JOB_STORE, "active_image_revision", return_value={}),
+                patch.object(app.JOB_STORE, "persist_image_revision"),
+                patch.object(app.JOB_STORE, "update_image_projection"),
             ):
                 result = app.repair_saved_draft_evidence({"ids": [draft["id"]]})
 
@@ -2054,6 +2057,46 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertEqual(result["results"][0]["status"], "passed")
         self.assertNotIn("15mg", stored["content"])
         self.assertEqual(stored["finalEvidenceValidationV2"]["status"], "passed")
+        self.assertEqual(
+            stored["imageManifestReconciliationV2"]["status"],
+            "pending_without_active_manifest",
+        )
+
+    def test_final_document_manifest_rebases_validated_assets_to_new_revision(self) -> None:
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "context", "sectionId": "a", "prompt": "맥락"},
+            {"role": "action", "slotId": "usage", "sectionId": "b", "prompt": "사용"},
+            {"role": "decision", "slotId": "warning", "sectionId": "c", "prompt": "주의"},
+        ]
+        assets = [
+            {
+                "id": f"asset-{item['slotId']}", "slotId": item["slotId"],
+                "role": item["role"], "sectionId": item.get("sectionId", ""),
+                "status": "approved",
+            }
+            for item in prompts
+        ]
+        draft = {
+            "id": "rebase-final-images",
+            "keyword": "생활정보",
+            "title": "생활정보 확인",
+            "sources": [],
+            "imagePrompts": prompts,
+            "generatedImages": assets,
+        }
+        identity, manifest, readiness = app.build_final_document_image_manifest(
+            draft,
+            {"revisionHash": "document-new"},
+            article_id=draft["id"],
+            previous_manifest={"manifestRevisionId": "manifest-old", "lifecycle": "active"},
+        )
+
+        self.assertEqual(identity["schemaVersion"], 1)
+        self.assertEqual(manifest["documentRevisionId"], "document-new")
+        self.assertEqual(manifest["previousManifestRevisionId"], "manifest-old")
+        self.assertTrue(readiness["ready"])
+        self.assertEqual(readiness["boundCount"], 4)
 
     def test_generate_draft_does_not_reprocess_validated_ai_candidate(self) -> None:
         headings = [
@@ -4702,10 +4745,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
     def test_draft_save_rebuilds_manifest_against_final_document_before_persistence(self) -> None:
         source = inspect.getsource(app.save_draft_record)
-        rebuild = source.index('saved["imageManifest"] = build_image_manifest_revision')
+        rebuild = source.index("build_final_document_image_manifest(")
         article_persist = source.index('_persist_v3_revision(str(saved["id"])')
         self.assertLess(rebuild, article_persist)
-        self.assertIn('document_revision_id=str(bundle.get("revisionHash")', source)
+        helper_source = inspect.getsource(app.build_final_document_image_manifest)
+        self.assertIn('document_revision_id=str(bundle.get("revisionHash")', helper_source)
         self.assertIn('JOB_STORE.persist_image_revision(str(saved["id"])', source)
 
     def test_structural_final_contract_failure_still_blocks_persistence(self) -> None:
@@ -6290,6 +6334,49 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertTrue(complete["readiness"]["ready"])
         self.assertTrue(complete["readiness"]["coverageComplete"])
 
+    def test_rejected_or_running_assets_never_satisfy_manifest_coverage(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
+        prompts = [
+            {"role": "representative", "slotId": "hero", "prompt": "대표"},
+            {"role": "context", "slotId": "a", "sectionId": "a", "prompt": "맥락"},
+            {"role": "action", "slotId": "b", "sectionId": "b", "prompt": "사용"},
+            {"role": "decision", "slotId": "c", "sectionId": "c", "prompt": "주의"},
+        ]
+        base_assets = [
+            {
+                "id": f"asset-{item['slotId']}", "slotId": item["slotId"],
+                "role": item["role"], "sectionId": item.get("sectionId", ""),
+                "status": "approved",
+            }
+            for item in prompts
+        ]
+        rejected_assets = [dict(item) for item in base_assets]
+        rejected_assets[2]["status"] = "rejected_unverified_source_asset"
+        rejected = app.build_image_manifest_revision(
+            article_id="rejected-coverage", document_revision_id="doc",
+            identity_set=identity, prompts=prompts, assets=rejected_assets,
+            required_body_count=3,
+        )
+        rejected_slot = next(slot for slot in rejected["slots"] if slot["slotId"] == "b")
+        self.assertEqual(rejected["readiness"]["state"], "failed")
+        self.assertFalse(rejected["readiness"]["coverageComplete"])
+        self.assertEqual(rejected["readiness"]["boundCount"], 3)
+        self.assertIsNone(rejected_slot["selectedBinding"])
+        self.assertEqual(rejected_slot["executionState"], "rejected")
+
+        running_assets = [dict(item) for item in base_assets]
+        running_assets[2]["status"] = "running"
+        running = app.build_image_manifest_revision(
+            article_id="running-coverage", document_revision_id="doc",
+            identity_set=identity, prompts=prompts, assets=running_assets,
+            required_body_count=3,
+        )
+        running_slot = next(slot for slot in running["slots"] if slot["slotId"] == "b")
+        self.assertEqual(running["readiness"]["state"], "partial")
+        self.assertFalse(running["readiness"]["coverageComplete"])
+        self.assertIsNone(running_slot["selectedBinding"])
+        self.assertEqual(running_slot["executionState"], "running")
+
     def test_generated_asset_without_pixel_audit_keeps_manifest_on_human_hold(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [
@@ -6411,6 +6498,15 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertNotIn("function semanticImageAnchors", source)
         self.assertIn("활성 이미지 manifest가 없어 에디터 패키지를 만들 수 없습니다", source)
         self.assertIn("이미지 manifest sectionId가 현재 문서에 없습니다", source)
+
+    def test_editor_transfer_injects_sqlite_active_manifest_before_platform_finalize(self) -> None:
+        source = (app.ROOT / "app.py").read_text(encoding="utf-8")
+        segment = source.split('if parsed.path == "/api/editor-transfer":', 1)[1]
+        segment = segment.split('if parsed.path == "/api/server-browser/open":', 1)[0]
+        inject = segment.index('current_post["imageManifest"] = active_manifest')
+        self.assertLess(inject, segment.index("finalize_tistory_variant("))
+        self.assertLess(inject, segment.index("finalize_naver_draft("))
+        self.assertIn("SQLite's active pointer is authoritative", segment)
 
     def test_provider_prompt_applies_manifest_negative_constraints(self) -> None:
         source = inspect.getsource(app.laozhang_image_asset)
@@ -6909,6 +7005,49 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertIn("deterministic_structure_repair", finalized["postFinalizeValidationV2"]["repairs"])
         self.assertIn("먼저, 공식 안내의 첫 조건", finalized["content"])
         self.assertNotIn("셋째, 확인한 범위", finalized["content"])
+
+    def test_naver_revalidates_claims_introduced_by_final_structure_pass(self) -> None:
+        draft = self._draft()
+        draft["articlePlan"] = {"faqCount": 0}
+        draft["lengthProfile"] = app.platform_length_profile("long", "naver")
+        unsafe = (
+            "약국에서 구입할 수 있는 헤르페스 외용제는 크게 항바이러스 연고와 "
+            "상처 감염 예방 연고로 나뉩니다. 항바이러스 연고의 대표 성분은 "
+            "아시클로버로, 특정 제품이 여기에 해당합니다."
+        )
+
+        def introduce_after_structure(target):
+            changed = dict(target)
+            changed["annotatedContent"] = (
+                str(target.get("annotatedContent") or "")
+                + "\n\n## 추가 선택 기준\n\n"
+                + unsafe
+            )
+            changed["content"] = app.strip_claim_markers(changed["annotatedContent"])
+            changed["contentBlocks"] = app.parse_content_blocks(changed["content"])
+            return changed, True
+
+        with (
+            patch.object(app, "apply_final_platform_structure_repairs", side_effect=introduce_after_structure),
+            patch.object(app, "publishable_content_minimum", return_value=0),
+        ):
+            finalized, bundle = app.finalize_naver_draft(
+                draft,
+                article_id=draft["id"],
+                allow_focused_expansion=False,
+                validate_images=False,
+            )
+
+        evidence_codes = {
+            str(item.get("code") or "")
+            for item in (bundle.get("qualityGateV2") or {}).get("hardFailures", [])
+            if isinstance(item, dict)
+        } & app.EVIDENCE_CONTRACT_FAILURE_CODES
+        self.assertEqual(evidence_codes, set())
+        self.assertNotIn("특정 제품이 여기에 해당합니다", finalized["content"])
+        self.assertIn("공식 허가자료", finalized["content"])
+        self.assertIn("deterministic_claim_repair", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertEqual(finalized["finalEvidenceValidationV2"]["status"], "passed")
 
     def test_post_finalize_short_tistory_projection_uses_focused_expansion(self) -> None:
         parent = self._draft()

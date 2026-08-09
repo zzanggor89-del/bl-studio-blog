@@ -33,6 +33,25 @@ PHYSICAL_FORMS = {
     "unknown",
 }
 
+# Asset execution state is deliberately normalized here because historical
+# generators emitted several rejection suffixes (for example
+# ``rejected_unverified_source_asset``).  A rejected or still-running record
+# may remain in the append-only asset ledger, but it must never satisfy a
+# manifest slot or coverage count.
+COMPLETED_ASSET_STATUSES = {"generated", "approved", "validated"}
+TERMINAL_REJECTED_ASSET_STATUSES = {
+    "failed",
+    "error",
+    "rejected",
+    "cancelled",
+    "canceled",
+}
+
+
+def _asset_status_is_rejected(status: str) -> bool:
+    normalized = _clean(status).lower()
+    return normalized in TERMINAL_REJECTED_ASSET_STATUSES or normalized.startswith("rejected_")
+
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -361,13 +380,10 @@ def build_image_manifest_revision(
         if candidate:
             asset_id = _clean(candidate.get("assetId") or candidate.get("id"))
             candidate_status = _clean(candidate.get("status") or "generated").lower()
-            completed_status = candidate_status in {"generated", "approved", "validated"}
+            completed_status = candidate_status in COMPLETED_ASSET_STATUSES
             hard_reject = bool(
                 candidate.get("requiresRegeneration")
-                or candidate_status in {
-                    "failed", "error", "rejected", "rejected_after_pixel_audit",
-                    "cancelled", "canceled",
-                }
+                or _asset_status_is_rejected(candidate_status)
             )
             audit_status = _clean(candidate.get("actualAuditStatus")).lower()
             human_approved = candidate_status == "approved" or candidate.get("approved") is True
@@ -396,11 +412,16 @@ def build_image_manifest_revision(
                     validation["issues"].append("image_actual_audit_missing")
             if validation["placement"] == "failed":
                 validation["issues"].append("section_binding_mismatch")
-            selected_binding = {
-                "assetId": asset_id,
-                "bindingRevisionId": _stable_id("imagebinding", [slot_id, asset_id, document_revision_id]),
-                "immutableAsset": True,
-            }
+            # Presence in the asset ledger is not a successful binding.  Only
+            # a completed, non-rejected immutable asset can be selected; a
+            # pending/running/rejected candidate remains visible through its
+            # execution and validation fields without inflating coverage.
+            if asset_id and completed_status and not hard_reject:
+                selected_binding = {
+                    "assetId": asset_id,
+                    "bindingRevisionId": _stable_id("imagebinding", [slot_id, asset_id, document_revision_id]),
+                    "immutableAsset": True,
+                }
         compatibility_role = "hero" if hero else semantic_intent
         slots.append({
             "slotId": slot_id,
@@ -462,7 +483,11 @@ def image_manifest_readiness(manifest: dict[str, Any]) -> dict[str, Any]:
     required_body = max(3, int(policy.get("requiredBodyCount") or 3))
     hero = [item for item in slots if item.get("layoutRole") == "hero"]
     body = [item for item in slots if item.get("layoutRole") == "body"]
-    bound = [item for item in slots if (item.get("selectedBinding") or {}).get("assetId")]
+    bound = [
+        item for item in slots
+        if (item.get("selectedBinding") or {}).get("assetId")
+        and item.get("executionState") in {"validated", "human_hold"}
+    ]
     rejected = [item for item in slots if item.get("executionState") == "rejected"]
     holds = [item for item in slots if (item.get("validation") or {}).get("visual") == "human_hold"]
     placement_failures = [
