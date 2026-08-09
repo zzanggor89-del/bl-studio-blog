@@ -6666,6 +6666,39 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertIn("old renderer rejected asset", retried["last_error"])
             self.assertFalse(store.requeue_dead_letter_event(event_key))
 
+    def test_expired_outbox_lease_is_reclaimed_but_live_lease_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            event_key = "render:article:manifest-a:naver"
+            first = store.claim_outbox_event_by_key(event_key, "worker-1")
+            live = store.claim_outbox_event_by_key(event_key, "worker-2")
+            self.assertEqual(live["locked_by"], "worker-1")
+            with store._session() as connection:
+                connection.execute(
+                    "UPDATE outbox_events SET locked_at='2000-01-01T00:00:00+00:00' WHERE event_key=?",
+                    (event_key,),
+                )
+            reclaimed = store.claim_outbox_event_by_key(event_key, "worker-2")
+            self.assertEqual(reclaimed["state"], "processing")
+            self.assertEqual(reclaimed["locked_by"], "worker-2")
+            self.assertEqual(reclaimed["attempts"], int(first["attempts"]) + 1)
+
+    def test_successful_session_handoff_closes_processing_outbox_event(self) -> None:
+        event = {"event_id": 17, "state": "processing"}
+        with (
+            patch.object(app.JOB_STORE, "transition_platform_render", return_value=True) as transition,
+            patch.object(app.JOB_STORE, "finish_outbox_event", return_value=True) as finish,
+            patch.object(app.JOB_STORE, "complete_outbox_event") as complete,
+        ):
+            self.assertTrue(app.complete_platform_render_handoff(
+                "article", "manifest-a", "tistory", event,
+            ))
+        transition.assert_called_once_with("article", "manifest-a", "tistory", "verified")
+        finish.assert_called_once_with(17, success=True)
+        complete.assert_not_called()
+
     def test_mfds_product_asset_stays_direct_product_identity(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고", "베아로반연고 식별",

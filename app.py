@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.67"
+APP_VERSION = "1.8.68"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -770,6 +770,31 @@ def upsert_asset_record(asset: dict[str, Any]) -> None:
 
 JOB_STORE = JobStore(JOB_DB_FILE)
 RECOVERED_JOB_COUNT = JOB_STORE.recover_interrupted()
+
+
+def complete_platform_render_handoff(
+    article_id: str,
+    manifest_revision_hash: str,
+    platform: str,
+    outbox_event: dict[str, Any] | None,
+) -> bool:
+    """Close a successful renderer hand-off for both session and queued modes."""
+    if not manifest_revision_hash:
+        return False
+    JOB_STORE.transition_platform_render(
+        article_id, manifest_revision_hash, platform, "verified",
+    )
+    event = outbox_event if isinstance(outbox_event, dict) else {}
+    completed = False
+    if event.get("event_id") and event.get("state") == "processing":
+        completed = JOB_STORE.finish_outbox_event(
+            int(event["event_id"]), success=True,
+        )
+    if not completed:
+        JOB_STORE.complete_outbox_event(
+            f"render:{article_id}:{manifest_revision_hash}:{platform}",
+        )
+    return True
 
 
 JOB_STAGE_PROGRESS = {
@@ -21932,6 +21957,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 }
                 if mode == "session":
                     write_editor_transfer(platform, transfer)
+                    complete_platform_render_handoff(
+                        draft_id, active_manifest_hash, platform, render_outbox_event,
+                    )
                     return json_response(self, {"ok": True, "mode": "session", "platform": platform, "profileKey": transfer["profileKey"]})
                 if not transfer["html"]:
                     return json_response(self, {"error": "에디터로 전달할 초안이 없습니다."}, 400)
@@ -21949,12 +21977,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 JOB_STORE.update_job(editor_job["id"], progress=82)
                 transfer["jobId"] = editor_job["id"]
                 write_editor_transfer(platform, transfer)
-                if active_manifest_hash:
-                    JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "verified")
-                    if render_outbox_event.get("event_id") and render_outbox_event.get("state") == "processing":
-                        JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=True)
-                    else:
-                        JOB_STORE.complete_outbox_event(f"render:{draft_id}:{active_manifest_hash}:{platform}")
+                complete_platform_render_handoff(
+                    draft_id, active_manifest_hash, platform, render_outbox_event,
+                )
                 return json_response(self, {"ok": True, "createdAt": transfer["createdAt"], "jobId": editor_job["id"]})
             if parsed.path == "/api/server-browser/open":
                 state = server_browser_status()

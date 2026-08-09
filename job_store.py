@@ -1439,7 +1439,9 @@ class JobStore:
             finally:
                 connection.close()
 
-    def claim_outbox_event_by_key(self, event_key: str, worker_id: str) -> dict[str, Any]:
+    def claim_outbox_event_by_key(
+        self, event_key: str, worker_id: str, *, lease_timeout_seconds: int = 300,
+    ) -> dict[str, Any]:
         now = _now_iso()
         with self._lock:
             connection = self._connect()
@@ -1462,6 +1464,31 @@ class JobStore:
                         connection.rollback()
                         return {}
                     row = connection.execute("SELECT * FROM outbox_events WHERE event_id=?", (int(row["event_id"]),)).fetchone()
+                elif state == "processing":
+                    try:
+                        locked_at = datetime.fromisoformat(str(row["locked_at"] or ""))
+                        if locked_at.tzinfo is None:
+                            locked_at = locked_at.replace(tzinfo=timezone.utc)
+                        lease_expired = locked_at <= (
+                            datetime.now(timezone.utc).astimezone()
+                            - timedelta(seconds=max(30, int(lease_timeout_seconds)))
+                        )
+                    except (TypeError, ValueError):
+                        lease_expired = True
+                    if lease_expired:
+                        updated = connection.execute(
+                            """UPDATE outbox_events SET locked_by=?, locked_at=?,
+                            attempts=attempts+1, updated_at=?
+                            WHERE event_id=? AND state='processing' AND locked_at=?""",
+                            (
+                                str(worker_id), now, now, int(row["event_id"]),
+                                str(row["locked_at"] or ""),
+                            ),
+                        )
+                        if updated.rowcount == 1:
+                            row = connection.execute(
+                                "SELECT * FROM outbox_events WHERE event_id=?", (int(row["event_id"]),)
+                            ).fetchone()
                 connection.commit()
                 item = dict(row)
                 item["payload"] = _decode(item.pop("payload_json", "{}"), {})
