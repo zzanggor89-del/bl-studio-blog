@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.55"
+APP_VERSION = "1.8.56"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -18815,38 +18815,97 @@ def request_tistory_platform_rewrite(
             for block in re.split(r"\n\s*\n", content[:first_h2.start()] if first_h2 else "")
             if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
         ]
-        if not title or visible_chars < minimum_chars or len(intro_paragraphs) < 2:
-            raise ValueError("tistory_independent_rewrite_incomplete")
         output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
-        if any(claim_id not in output_claim_ids for claim_id in claim_ids):
-            raise ValueError("tistory_independent_rewrite_missing_claim_ids")
+        missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
         body_similarity = platform_body_similarity(str(draft.get("content") or ""), content)
         usage = deepseek_usage_details(response.get("usage") or {})
+        issue_codes: list[str] = []
+        if not title:
+            issue_codes.append("missing_title")
+        if visible_chars < minimum_chars:
+            issue_codes.append("content_too_short")
+        if len(intro_paragraphs) < 2:
+            issue_codes.append("intro_paragraphs_missing")
+        if missing_claim_ids:
+            issue_codes.append("missing_claim_ids")
+        if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
+            issue_codes.append("too_similar")
         return {
             "title": title, "content": content, "annotatedContent": content,
             "similarity": body_similarity, "model": model, "usage": usage,
             "cost": deepseek_cost_usd(model, usage),
+            "validation": {
+                "passed": not issue_codes,
+                "issueCodes": issue_codes,
+                "visibleChars": visible_chars,
+                "minimumChars": minimum_chars,
+                "introParagraphCount": len(intro_paragraphs),
+                "missingClaimIds": missing_claim_ids,
+            },
         }
 
-    rewrite = request_projection()
-    if float(rewrite.get("similarity") or 0) >= PLATFORM_BODY_SIMILARITY_LIMIT:
-        distinct_blueprint = (
-            "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
-            "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요."
-        )
-        try:
-            rewrite = request_projection(distinct_blueprint, temperature=0.7)
-        except ValueError as exc:
-            if "tistory_independent_rewrite_missing_claim_ids" not in str(exc):
-                raise
-            rewrite = request_projection(
-                f"{distinct_blueprint}\n아래 Claim ID 체크리스트의 모든 항목을 본문에 정확히 한 번 이상 넣으세요. "
-                "각 ID를 해당 설명 문장 끝에 붙이고 하나도 생략하지 마세요:\n{claim_contract}",
-                temperature=0.6,
+    distinct_blueprint = (
+        "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
+        "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요."
+    )
+    attempts: list[dict[str, Any]] = []
+    repair_reasons: list[str] = []
+    extra_instruction = ""
+    temperature = 0.55
+    rewrite: dict[str, Any] = {}
+    for attempt_index in range(3):
+        rewrite = request_projection(extra_instruction, temperature=temperature)
+        attempts.append(rewrite)
+        validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
+        issue_codes = [str(item) for item in (validation.get("issueCodes") or []) if str(item)]
+        if not issue_codes:
+            break
+        repair_reasons.extend(issue_codes)
+        if attempt_index >= 2:
+            break
+
+        repair_instructions = [
+            "직전 결과의 문제만 고친 완전한 JSON 원고를 처음부터 다시 출력하세요. 새 사실은 추가하지 마세요."
+        ]
+        if "missing_title" in issue_codes:
+            repair_instructions.append("title 필드에 네이버 제목과 문장 구조가 다른 완전한 한국어 제목을 넣으세요.")
+        if "content_too_short" in issue_codes:
+            visible_chars = int(validation.get("visibleChars") or 0)
+            repair_instructions.append(
+                f"직전 본문은 {visible_chars}자였습니다. 공백·Markdown 제외 최소 {minimum_chars}자를 충족하고 "
+                f"권장 {target_min_chars}~{target_max_chars}자 안에서 각 Claim의 의미를 근거 범위 내에서 충분히 설명하세요."
             )
-    body_similarity = float(rewrite.get("similarity") or 0)
-    if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
-        raise ValueError(f"tistory_independent_rewrite_too_similar:{body_similarity:.4f}")
+        if "intro_paragraphs_missing" in issue_codes:
+            repair_instructions.append("첫 H2 앞에 제목이나 목록이 아닌 서로 다른 도입 문단을 반드시 2개 이상 두세요.")
+        if "missing_claim_ids" in issue_codes:
+            missing_ids = [str(item) for item in (validation.get("missingClaimIds") or []) if str(item)]
+            missing_checklist = "\n".join(f"- {claim_id}" for claim_id in missing_ids) or claim_contract
+            repair_instructions.append(
+                "아래 누락 Claim ID를 해당 근거 문장 끝에 정확히 넣고 하나도 생략하지 마세요:\n"
+                f"{missing_checklist}"
+            )
+        if "too_similar" in issue_codes:
+            repair_instructions.append(distinct_blueprint)
+        extra_instruction = "\n".join(repair_instructions)
+        temperature = 0.7 if "too_similar" in issue_codes else 0.6
+
+    final_validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
+    final_issues = [str(item) for item in (final_validation.get("issueCodes") or []) if str(item)]
+    if final_issues:
+        if "missing_claim_ids" in final_issues:
+            raise ValueError("tistory_independent_rewrite_missing_claim_ids")
+        if "too_similar" in final_issues:
+            raise ValueError(f"tistory_independent_rewrite_too_similar:{float(rewrite.get('similarity') or 0):.4f}")
+        raise ValueError("tistory_independent_rewrite_incomplete:" + ",".join(final_issues))
+
+    usage_keys = ("inputTokens", "outputTokens", "cacheHitTokens", "cacheMissTokens", "reasoningTokens")
+    rewrite["usage"] = {
+        key: sum(int((attempt.get("usage") or {}).get(key) or 0) for attempt in attempts)
+        for key in usage_keys
+    }
+    rewrite["cost"] = round(sum(float(attempt.get("cost") or 0) for attempt in attempts), 8)
+    rewrite["providerAttempts"] = len(attempts)
+    rewrite["repairReasons"] = unique(repair_reasons)
     return rewrite
 
 
@@ -18927,6 +18986,8 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
             **dict(rewrite.get("usage") or {}),
             "cost": rewrite.get("cost") or 0,
             "estimatedCostUsd": rewrite.get("cost") or 0,
+            "providerAttempts": int(rewrite.get("providerAttempts") or 1),
+            "repairReasons": list(rewrite.get("repairReasons") or []),
         },
         "similarityToNaver": round(float(rewrite.get("similarity") or 0) * 100, 2),
         "platformIndependenceAudit": {

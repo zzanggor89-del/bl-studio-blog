@@ -6309,8 +6309,10 @@ class ImageManifestRevisionTests(unittest.TestCase):
         source = inspect.getsource(app.request_tistory_platform_rewrite)
         self.assertIn("def request_projection", source)
         self.assertIn("선택 결론을 먼저 제시하고", source)
-        self.assertIn("temperature=0.7", source)
-        self.assertIn("Claim ID 체크리스트의 모든 항목", source)
+        self.assertIn("for attempt_index in range(3)", source)
+        self.assertIn("intro_paragraphs_missing", source)
+        self.assertIn("missing_checklist", source)
+        self.assertIn('rewrite["providerAttempts"] = len(attempts)', source)
 
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -6732,6 +6734,49 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         draft["annotatedContent"] = draft["content"]
         with self.assertRaisesRegex(ValueError, "claim_contract_unavailable"):
             app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+    def test_tistory_rewrite_repairs_incomplete_first_projection_and_sums_usage(self) -> None:
+        draft = self._draft()
+        claim_id = draft["claimSpecs"][0]["claimId"]
+        valid_content = (
+            "무엇을 먼저 확인할지 짧게 정리해 보겠습니다.\n\n"
+            "공식 안내의 범위 안에서 실제 확인 순서를 나눠 보겠습니다.\n\n"
+            "## 사용 전에 볼 기준\n"
+            + ("공식 안내에 적힌 확인 항목을 차례대로 살펴봅니다. " * 180)
+            + f"〔C:{claim_id}〕"
+        )
+        responses = [
+            {
+                "choices": [{"message": {"content": json.dumps({
+                    "title": "짧은 결과",
+                    "content": "도입 하나만 있습니다.\n\n## 확인\n내용이 짧습니다.",
+                }, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+            {
+                "choices": [{"message": {"content": json.dumps({
+                    "title": "공식 안내를 읽는 순서와 확인 기준",
+                    "content": valid_content,
+                }, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+            },
+        ]
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False),
+            patch.object(app, "_json_request_with_transient_retries", side_effect=responses) as request,
+        ):
+            rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(rewrite["providerAttempts"], 2)
+        self.assertIn("content_too_short", rewrite["repairReasons"])
+        self.assertIn("intro_paragraphs_missing", rewrite["repairReasons"])
+        self.assertEqual(rewrite["usage"]["inputTokens"], 30)
+        self.assertEqual(rewrite["usage"]["outputTokens"], 20)
+        second_request = json.loads(request.call_args_list[1].args[0].data.decode("utf-8"))
+        second_prompt = second_request["messages"][1]["content"]
+        self.assertIn("직전 본문은", second_prompt)
+        self.assertIn("도입 문단을 반드시 2개 이상", second_prompt)
 
 
 if __name__ == "__main__":
