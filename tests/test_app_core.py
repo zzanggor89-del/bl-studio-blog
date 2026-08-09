@@ -7089,6 +7089,10 @@ class ImageRevisionStoreTests(unittest.TestCase):
                         WHERE layout_role='hero';
                     """
                 )
+                connection.execute(
+                    "INSERT INTO job_events(job_id, stage, status, message, progress, created_at) "
+                    "VALUES('legacy-missing-job', 'legacy', 'failed', '', 0, '2026-08-09T00:00:00+09:00')"
+                )
                 connection.execute("PRAGMA foreign_keys = ON")
 
             migrated = JobStore(db_path)

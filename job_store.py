@@ -444,7 +444,13 @@ class JobStore:
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='manifest_slot_bindings'"
         ).fetchone()
         table_sql = str((row[0] if row else "") or "")
-        if not table_sql or "reference_guided_scene" in table_sql:
+        if not table_sql:
+            return
+        if "reference_guided_scene" in table_sql:
+            connection.execute(
+                "INSERT OR REPLACE INTO migrations(name, applied_at) VALUES (?, ?)",
+                ("manifest-slot-reference-guided-scene-v1", _now_iso()),
+            )
             return
 
         # SQLite cannot alter a CHECK expression in place. Rebuild the exact
@@ -499,9 +505,14 @@ class JobStore:
         finally:
             connection.execute("PRAGMA foreign_keys = ON")
         violations = connection.execute("PRAGMA foreign_key_check").fetchall()
-        if violations:
+        relevant_violations = [
+            row for row in violations
+            if str(row[0]) in {"manifest_slot_bindings", "image_execution_records"}
+        ]
+        if relevant_violations:
             raise sqlite3.IntegrityError(
-                f"foreign key violations after manifest slot migration: {len(violations)}"
+                "foreign key violations after manifest slot migration: "
+                f"{len(relevant_violations)}"
             )
         connection.execute(
             "INSERT OR REPLACE INTO migrations(name, applied_at) VALUES (?, ?)",
