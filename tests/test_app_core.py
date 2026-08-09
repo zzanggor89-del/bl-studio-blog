@@ -865,6 +865,129 @@ A1. 필요한 돌봄에 따라 다릅니다.
             claim_specs=[spec],
         ))
 
+    def test_structured_mfds_composition_and_liquid_dosage_become_native_tables(self) -> None:
+        catalog = {
+            "sources": [
+                {"sourceId": "src-a", "title": "식약처 의약품 허가정보 · 코푸시럽에스"},
+                {"sourceId": "src-b", "title": "식약처 의약품 허가정보 · 뮤코코푸시럽"},
+            ]
+        }
+        specs = [
+            {"claimId": "clm_namea", "canonicalStatement": "제품명: 코푸시럽에스", "sourceIds": ["src-a"]},
+            {"claimId": "clm_nameb", "canonicalStatement": "제품명: 뮤코코푸시럽", "sourceIds": ["src-b"]},
+            {
+                "claimId": "clm_compa",
+                "canonicalStatement": "총량: 이 약 100ml 중|성분명: 염화암모늄|분량: 1,000|단위: 밀리그램|규격: BP|비고:",
+                "sourceIds": ["src-a"],
+            },
+            {
+                "claimId": "clm_compb",
+                "canonicalStatement": "총량: 100밀리리터-스틱파우치|성분명: 아세틸시스테인|분량: 2000|단위: 밀리그램|규격: KP|비고:",
+                "sourceIds": ["src-b"],
+            },
+            {
+                "claimId": "clm_dosea",
+                "canonicalStatement": "용법·용량: 성인: 1회 20 mL 소아: 1회 11세 이상 ~ 15세 미만 13 mL 8세 이상 ~ 11세 미만 10 mL",
+                "sourceIds": ["src-a"],
+            },
+            {
+                "claimId": "clm_timea",
+                "canonicalStatement": "1일 3~4회 식후 및 취침 시에 복용한다.",
+                "sourceIds": ["src-a"],
+            },
+            {
+                "claimId": "clm_doseb",
+                "canonicalStatement": "용법·용량: 소아(3~12세): 1회 5ml 통상 1일 3회 성인 및 12세 이상: 1회 10ml 통상 1일 3회",
+                "sourceIds": ["src-b"],
+            },
+        ]
+        annotated = """## 성분 비교
+
+총량: 이 약 100ml 중|성분명: 염화암모늄|분량: 1,000|단위: 밀리그램|규격: BP|비고: 〔C:clm_compa〕
+
+총량: 100밀리리터-스틱파우치|성분명: 아세틸시스테인|분량: 2000|단위: 밀리그램|규격: KP|비고: 〔C:clm_compb〕
+
+## 용량 기준
+
+용법·용량: 성인: 1회 20 mL 소아: 1회 11세 이상 ~ 15세 미만 13 mL 8세 이상 ~ 11세 미만 10 mL 〔C:clm_dosea〕
+
+용법·용량: 성인: 1회 20 mL 소아: 1회 11세 이상 ~ 15세 미만 13 mL 8세 이상 ~ 11세 미만 10 mL 〔C:clm_dosea〕
+
+용법·용량: 소아(3~12세): 1회 5ml 통상 1일 3회 성인 및 12세 이상: 1회 10ml 통상 1일 3회 〔C:clm_doseb〕
+"""
+        normalized, issues = app.normalize_structured_medicine_claim_tables(
+            annotated,
+            evidence_catalog=catalog,
+            claim_specs=specs,
+        )
+        self.assertIn("| 제품 | 함량 기준 | 성분 | 함량 | 규격 |", normalized)
+        self.assertIn("| 제품 | 대상 | 1회 용량 | 횟수·시점 |", normalized)
+        self.assertIn("코푸시럽에스", normalized)
+        self.assertIn("뮤코코푸시럽", normalized)
+        self.assertEqual(normalized.count("용법·용량:"), 0)
+        self.assertIn("structured_composition_table_created", issues)
+        self.assertIn("structured_dosage_table_created", issues)
+
+    def test_claim_repair_preserves_related_post_navigation(self) -> None:
+        related_url = "https://blog.naver.com/fredby/123"
+        annotated = (
+            "## 복용 전 확인\n\n공식 안내를 확인합니다.\n\n"
+            "## 함께 보면 좋은 글\n\n"
+            f"- [코푸시럽 복용 전 확인할 글]({related_url})"
+        )
+        repaired, _issues = app.repair_invalid_claims_from_specs(
+            annotated,
+            keyword="코푸시럽",
+            title="코푸시럽 복용법",
+            outline=["복용 전 확인"],
+            faq_count=0,
+            evidence_catalog={"sources": [], "evidenceItems": []},
+            claim_specs=[],
+        )
+        self.assertIn("## 함께 보면 좋은 글", repaired)
+        self.assertIn(related_url, repaired)
+        self.assertIn("[코푸시럽 복용 전 확인할 글]", repaired)
+
+    def test_claim_repair_excludes_similar_product_outside_article_scope(self) -> None:
+        catalog = {
+            "sources": [
+                {"sourceId": "src-kofu", "title": "식약처 의약품 허가정보 · 코푸시럽에스"},
+                {"sourceId": "src-muco", "title": "식약처 의약품 허가정보 · 뮤코코푸시럽"},
+                {"sourceId": "src-huro", "title": "식약처 의약품 허가정보 · 휴로코푸시럽(클로르페니라민)"},
+            ],
+            "evidenceItems": [],
+        }
+        specs = [
+            {"claimId": "clm_kofuname", "canonicalStatement": "제품명: 코푸시럽에스", "sourceIds": ["src-kofu"]},
+            {"claimId": "clm_muconame", "canonicalStatement": "제품명: 뮤코코푸시럽", "sourceIds": ["src-muco"]},
+            {"claimId": "clm_huroname", "canonicalStatement": "제품명: 휴로코푸시럽(클로르페니라민)", "sourceIds": ["src-huro"]},
+            {
+                "claimId": "clm_hurowarn",
+                "canonicalStatement": "10세 미만 어린이가 복용하는 경우에는 주의깊게 보십시오.",
+                "sourceIds": ["src-huro"],
+                "authoritativeEvidence": True,
+            },
+        ]
+        annotated = (
+            "## 제품 비교\n\n"
+            "코푸시럽에스와 뮤코코푸시럽을 공식 허가자료로 비교합니다.\n\n"
+            "10세 미만 어린이가 복용하는 경우에는 주의깊게 보십시오. 〔C:clm_hurowarn〕"
+        )
+        repaired, issues = app.repair_invalid_claims_from_specs(
+            annotated,
+            keyword="코푸시럽",
+            title="코푸시럽에스와 뮤코코푸시럽 비교",
+            outline=["제품 비교"],
+            faq_count=0,
+            evidence_catalog=catalog,
+            claim_specs=specs,
+        )
+
+        self.assertIn("코푸시럽에스와 뮤코코푸시럽", repaired)
+        self.assertNotIn("10세 미만", repaired)
+        self.assertNotIn("clm_hurowarn", repaired)
+        self.assertIn("out_of_scope_product_claim_removed", issues)
+
     def test_unmarked_supported_numeric_block_is_bound_to_claim_spec(self) -> None:
         catalog = app.build_evidence_catalog([{
             "title": "공식 용량 정보",
@@ -6651,6 +6774,24 @@ class ImageManifestRevisionTests(unittest.TestCase):
                 self.assertEqual(subject["route"], route)
                 self.assertEqual(subject["publicationRights"]["status"], "allowed")
                 self.assertEqual(subject["publicationRights"]["basis"], "mfds_official_public_asset")
+
+    def test_product_identity_uses_only_exact_products_named_in_final_article(self) -> None:
+        sources = [
+            self._source("코푸시럽에스", "시럽"),
+            self._source("뮤코코푸시럽", "시럽"),
+            self._source("휴로코푸시럽(아이비엽건조엑스)", "시럽"),
+        ]
+        identity = app.build_product_identity_set(
+            "코푸시럽",
+            "코푸시럽 성분과 복용법 비교",
+            sources,
+            "코푸시럽에스와 뮤코코푸시럽의 공식 허가자료를 비교합니다.",
+        )
+
+        self.assertEqual(
+            {item["canonicalName"] for item in identity["subjects"]},
+            {"코푸시럽에스", "뮤코코푸시럽"},
+        )
 
     def test_manifest_splits_layout_semantics_and_uses_only_canonical_source_modes(self) -> None:
         identity = app.build_product_identity_set(

@@ -50,6 +50,21 @@ HIGH_RISK_CLAIM_TYPES = {
     "diagnosis", "treatment", "dosage", "side_effect",
 }
 
+AUXILIARY_SECTION_TERMS = (
+    "faq", "자주 묻는", "태그", "참고 자료", "확인한 공식 자료",
+    "함께 보면", "관련 글", "references",
+)
+
+
+def is_auxiliary_section_heading(value: Any) -> bool:
+    """Return True for renderer-owned footer/navigation sections.
+
+    These sections remain in Canonical IR so both platform renderers can place
+    them consistently, but they are not article claims or image destinations.
+    """
+    heading = _clean(value).casefold()
+    return bool(heading) and any(term in heading for term in AUXILIARY_SECTION_TERMS)
+
 YMYL_TOPIC_TERMS = {
     "건강", "질환", "질병", "혈당", "혈압", "콜레스테롤", "당뇨", "암", "약", "복용",
     "부작용", "치료", "진단", "검사", "임플란트", "다이어트", "영양제", "주식", "투자",
@@ -166,6 +181,15 @@ def numeric_tokens(value: Any) -> list[str]:
         "밀리그램": "mg",
         "그램": "g",
         "킬로그램": "kg",
+        "마이크로그램": "mcg",
+        "밀리리터": "ml",
+        "리터": "l",
+        "국제단위": "iu",
+        "㎎": "mg",
+        "㎖": "ml",
+        "㎍": "mcg",
+        "μg": "mcg",
+        "µg": "mcg",
     }
     structured_amount_pattern = (
         r"분량\s*:\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
@@ -177,9 +201,24 @@ def numeric_tokens(value: Any) -> list[str]:
         tokens.add(f"{normalized_number(number)}{canonical_unit}")
 
     unit_pattern = (
-        r"mg/dL|mmHg|°C|℃|만원|억원|달러|개월|시간|밀리그램|킬로그램|그램|"
-        r"mg|kg|cm|g|%|원|주|일|분|세|명|건|배|년|월"
+        r"mg/dL|mmHg|°C|℃|만원|억원|달러|개월|시간|마이크로그램|밀리그램|"
+        r"킬로그램|밀리리터|국제단위|그램|리터|mcg|μg|µg|mg|kg|mL|ml|cm|"
+        r"IU|iu|g|L|l|㎎|㎖|㎍|%|원|주|일|분|세|명|건|배|년|월|회|정|캡슐|포"
     )
+    range_pattern = (
+        rf"(?<![\d,가-힣\w])"
+        rf"(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        rf"\s*[~〜∼-]\s*"
+        rf"(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        rf"\s*({unit_pattern})(?![A-Za-z0-9_])"
+    )
+    for match in re.finditer(range_pattern, text, re.I):
+        start, end, unit = match.groups()
+        canonical_unit = unit_aliases.get(unit, unit.casefold())
+        tokens.update({
+            f"{normalized_number(start)}{canonical_unit}",
+            f"{normalized_number(end)}{canonical_unit}",
+        })
     pattern = (
         rf"(?<![\d,가-힣\w])"
         rf"(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?)"
@@ -1634,6 +1673,7 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
     section_rows = [
         section for section in sections
         if isinstance(section, dict) and str(section.get("sectionId") or "").strip()
+        and not is_auxiliary_section_heading(section.get("heading"))
     ]
     ordered_section_ids = [str(section.get("sectionId") or "") for section in section_rows]
     section_ids = set(ordered_section_ids)

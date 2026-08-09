@@ -150,13 +150,35 @@ def build_product_identity_set(
     keyword: str,
     title: str,
     sources: list[dict[str, Any]] | None,
+    content: str = "",
 ) -> dict[str, Any]:
+    source_rows = [item for item in (sources or []) if isinstance(item, dict)]
+
+    def compact(value: Any) -> str:
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", _clean(value)).lower()
+
+    # Broad product discovery can return similarly named medicines. Once the
+    # finalized article explicitly names one or more exact source products,
+    # the image identity set must use only those products. With no exact match
+    # we preserve the full source set instead of guessing from a short alias.
+    article_corpus = compact(f"{title} {content}")
+    mentioned_product_keys: set[str] = set()
+    source_product_keys: dict[int, str] = {}
+    for source in source_rows:
+        name = _clean(source.get("itemName") or source.get("productName"))
+        key = compact(name)
+        source_product_keys[id(source)] = key
+        variants = (name, re.split(r"[\[(]", name, maxsplit=1)[0].strip())
+        if key and any(len(compact(variant)) >= 3 and compact(variant) in article_corpus for variant in variants):
+            mentioned_product_keys.add(key)
+
     subjects: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for index, source in enumerate(sources or []):
-        if not isinstance(source, dict):
-            continue
+    for index, source in enumerate(source_rows):
         name = _clean(source.get("itemName") or source.get("productName"))
+        source_product_key = source_product_keys.get(id(source), "")
+        if mentioned_product_keys and source_product_key and source_product_key not in mentioned_product_keys:
+            continue
         provider = _clean(source.get("collectionProvider"))
         is_mfds = provider.startswith("MFDS ")
         is_official = bool(is_mfds or source.get("official") or source.get("isOfficialSource"))

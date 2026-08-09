@@ -54,6 +54,7 @@ from pipeline_v2 import (
     classify_claim,
     compile_claim_ledger,
     inspect_image_asset,
+    is_auxiliary_section_heading,
     compute_perceptual_hash,
     normalize_tags,
     numeric_tokens,
@@ -109,7 +110,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.85"
+APP_VERSION = "1.8.86"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -8221,6 +8222,385 @@ def align_generated_h2_to_outline(markdown: str, outline: list[str] | None = Non
     return normalize_draft_markdown("\n".join(lines))
 
 
+def _claim_source_product_labels(
+    evidence_catalog: dict[str, Any],
+    claim_specs: list[dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Resolve reader-facing product labels without guessing identities."""
+    labels: dict[str, str] = {}
+    label_claims: dict[str, str] = {}
+    for spec in claim_specs:
+        statement = str(spec.get("canonicalStatement") or "").strip()
+        match = re.match(r"제품명\s*:\s*(.+)$", statement)
+        if not match:
+            continue
+        for source_id in spec.get("sourceIds") or []:
+            source_key = str(source_id or "")
+            if source_key:
+                labels[source_key] = match.group(1).strip()
+                label_claims[source_key] = str(spec.get("claimId") or "")
+    for source in evidence_catalog.get("sources") or []:
+        source_id = str(source.get("sourceId") or "")
+        if not source_id or labels.get(source_id):
+            continue
+        title = re.sub(r"\s+", " ", str(source.get("title") or "")).strip()
+        if "·" in title:
+            title = title.rsplit("·", 1)[-1].strip()
+        title = re.sub(r"^(?:식약처|MFDS)\s*(?:의약품\s*)?(?:허가정보|e약은요)?\s*[-:·]?\s*", "", title, flags=re.I).strip()
+        if title:
+            labels[source_id] = title
+    return labels, label_claims
+
+
+def _scope_claim_specs_to_mentioned_products(
+    annotated_markdown: str,
+    *,
+    title: str,
+    evidence_catalog: dict[str, Any],
+    claim_specs: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """Exclude similarly named product evidence that is outside article scope.
+
+    Discovery may return several official products sharing a keyword. Once the
+    article explicitly names at least one canonical product, only the named
+    products may contribute ClaimSpecs. If no canonical product is named, the
+    result is left untouched so generic single-product drafts are not guessed
+    into a narrower scope.
+    """
+    value = normalize_draft_markdown(annotated_markdown)
+    product_labels, product_label_claims = _claim_source_product_labels(
+        evidence_catalog, claim_specs,
+    )
+    product_name_pattern = re.compile(
+        r"(?:정(?:\d|$)|캡슐|연질캡슐|시럽|현탁액|크림|연고|로션|겔|액(?:\(|$)|산(?:\(|$)|주(?:\(|$))",
+        re.I,
+    )
+    canonical_labels = {
+        source_id: label
+        for source_id, label in product_labels.items()
+        if source_id in product_label_claims or product_name_pattern.search(label)
+    }
+    if len(canonical_labels) < 2:
+        return value, claim_specs, []
+
+    def compact(text: Any) -> str:
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", str(text or "")).casefold()
+
+    corpus = compact(f"{title} {value}")
+    mentioned_source_ids: set[str] = set()
+    for source_id, label in canonical_labels.items():
+        variants = unique([
+            label,
+            re.split(r"[\[(]", label, maxsplit=1)[0].strip(),
+        ])
+        if any(len(compact(variant)) >= 3 and compact(variant) in corpus for variant in variants):
+            mentioned_source_ids.add(source_id)
+    if not mentioned_source_ids:
+        return value, claim_specs, []
+
+    excluded_source_ids = set(canonical_labels) - mentioned_source_ids
+    if not excluded_source_ids:
+        return value, claim_specs, []
+    excluded_claim_ids = {
+        str(spec.get("claimId") or "")
+        for spec in claim_specs
+        if str(spec.get("claimId") or "")
+        and (source_ids := {str(item or "") for item in (spec.get("sourceIds") or []) if str(item or "")})
+        and source_ids.issubset(excluded_source_ids)
+    }
+    if not excluded_claim_ids:
+        return value, claim_specs, []
+
+    def strip_excluded_markers(text: str) -> str:
+        for claim_id in excluded_claim_ids:
+            text = re.sub(rf"\s*〔C:{re.escape(claim_id)}〕", "", text, flags=re.I)
+        return text.strip()
+
+    kept_blocks: list[str] = []
+    removed = False
+    for raw_block in re.split(r"\n\s*\n", value):
+        block = raw_block.strip()
+        if not block:
+            continue
+        heading_match = re.match(r"^(#{1,6}\s+[^\n]+)(?:\n+([\s\S]+))?$", block)
+        heading = str(heading_match.group(1) or "").strip() if heading_match else ""
+        body = str(heading_match.group(2) or "").strip() if heading_match else block
+        if heading:
+            kept_blocks.append(heading)
+        if not body:
+            continue
+        if "|" in body:
+            kept_lines: list[str] = []
+            for line in body.splitlines():
+                marker_ids = set(re.findall(r"〔C:(clm_[a-z0-9]+)〕", line, re.I))
+                if marker_ids and marker_ids.issubset(excluded_claim_ids):
+                    removed = True
+                    continue
+                kept_lines.append(strip_excluded_markers(line))
+            cleaned_body = "\n".join(line for line in kept_lines if line.strip()).strip()
+        else:
+            marker_ids = set(re.findall(r"〔C:(clm_[a-z0-9]+)〕", body, re.I))
+            if marker_ids and marker_ids.issubset(excluded_claim_ids):
+                removed = True
+                continue
+            cleaned_body = strip_excluded_markers(body)
+        if cleaned_body:
+            kept_blocks.append(cleaned_body)
+
+    filtered_specs = [
+        spec
+        for spec in claim_specs
+        if not (
+            (source_ids := {str(item or "") for item in (spec.get("sourceIds") or []) if str(item or "")})
+            and source_ids.issubset(excluded_source_ids)
+        )
+    ]
+    return (
+        normalize_draft_markdown("\n\n".join(kept_blocks)),
+        filtered_specs,
+        ["out_of_scope_product_claim_removed"] if removed else [],
+    )
+
+
+def _structured_composition_claim(spec: dict[str, Any]) -> dict[str, str] | None:
+    statement = str(spec.get("canonicalStatement") or "")
+    if not all(term in statement for term in ("총량", "성분명", "분량", "단위")):
+        return None
+    fields: dict[str, str] = {}
+    for key in ("총량", "성분명", "분량", "단위", "규격"):
+        match = re.search(rf"{key}\s*:\s*([^|]*)", statement)
+        fields[key] = re.sub(r"\s+", " ", match.group(1)).strip() if match else ""
+    if not fields["성분명"] or not fields["분량"]:
+        return None
+    unit = {
+        "밀리그램": "mg", "그램": "g", "킬로그램": "kg",
+        "마이크로그램": "mcg", "밀리리터": "mL", "리터": "L",
+        "국제단위": "IU",
+    }.get(fields["단위"], fields["단위"])
+    return {
+        "basis": fields["총량"],
+        "ingredient": fields["성분명"],
+        "amount": f"{fields['분량']} {unit}".strip(),
+        "standard": fields["규격"],
+    }
+
+
+def _dosage_rows_from_claim(
+    spec: dict[str, Any],
+    *,
+    product: str,
+    schedule: str = "",
+    schedule_claim_id: str = "",
+    product_claim_id: str = "",
+) -> list[list[str]]:
+    """Parse common MFDS liquid-dose prose into compact evidence-bound rows."""
+    statement = re.sub(r"\s+", " ", str(spec.get("canonicalStatement") or "")).strip()
+    if not re.match(r"(?:용법[·ㆍ.]?용량|사용법)\s*:", statement) or not re.search(
+        r"(?:m\s*l|밀리리터|㎖)", statement, re.I,
+    ):
+        return []
+    claim_id = str(spec.get("claimId") or "")
+    marker = f" 〔C:{claim_id}〕" if claim_id else ""
+    product_marker = f" 〔C:{product_claim_id}〕" if product_claim_id and numeric_tokens(product) else ""
+    cadence_match = re.search(
+        r"(?:통상\s*)?1일\s*\d+(?:\s*[~〜∼-]\s*\d+)?\s*회(?:\s*(?:식후|취침\s*시|복용))?(?:\s*(?:및|과)\s*(?:취침\s*시|식후))?",
+        statement,
+    )
+    cadence = cadence_match.group(0).strip() if cadence_match else schedule.strip()
+    cadence_marker_id = claim_id if cadence_match else schedule_claim_id
+    cadence_cell = cadence or "공식 용법·용량에 따름"
+    if cadence_marker_id and numeric_tokens(cadence_cell):
+        cadence_cell += f" 〔C:{cadence_marker_id}〕"
+
+    rows: list[list[str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+
+    def add(target: str, amount: str) -> None:
+        target = re.sub(r"\s+", " ", target).strip(" :")
+        amount = re.sub(r"\s+", " ", amount).strip()
+        key = (target, amount.lower())
+        if not target or not amount or key in seen_targets:
+            return
+        seen_targets.add(key)
+        rows.append([
+            product + product_marker,
+            target + marker if numeric_tokens(target) else target,
+            amount + marker,
+            cadence_cell,
+        ])
+
+    for match in re.finditer(
+        r"(성인(?:\s+및\s+\d+세\s+이상)?)\s*:\s*(?:1회\s*)?(\d+(?:\.\d+)?\s*(?:m\s*l|밀리리터|㎖))",
+        statement,
+        re.I,
+    ):
+        add(match.group(1), match.group(2))
+    for match in re.finditer(
+        r"(소아\s*\([^)]+\))\s*:\s*(?:1회\s*)?(\d+(?:\.\d+)?\s*(?:m\s*l|밀리리터|㎖))",
+        statement,
+        re.I,
+    ):
+        add(match.group(1), match.group(2))
+    for match in re.finditer(
+        r"(\d+세\s*이상\s*[~〜∼-]\s*\d+세\s*미만)\s*(\d+(?:\.\d+)?\s*(?:m\s*l|밀리리터|㎖))",
+        statement,
+        re.I,
+    ):
+        add(match.group(1), match.group(2))
+    return rows
+
+
+def normalize_structured_medicine_claim_tables(
+    annotated_markdown: str,
+    *,
+    evidence_catalog: dict[str, Any],
+    claim_specs: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """Replace raw MFDS field dumps and repeated liquid doses with native tables.
+
+    The transformation is deterministic and only uses canonical ClaimSpecs.
+    Claim markers stay in the numeric cells so Naver and Tistory receive the
+    same evidence-bound table through their separate renderers.
+    """
+    value = normalize_draft_markdown(annotated_markdown)
+    if not value:
+        return value, []
+    specs_by_id = {
+        str(spec.get("claimId") or ""): spec
+        for spec in claim_specs
+        if str(spec.get("claimId") or "")
+    }
+    product_labels, product_claims = _claim_source_product_labels(evidence_catalog, claim_specs)
+    schedules: dict[str, tuple[str, str]] = {}
+    for spec in claim_specs:
+        statement = re.sub(r"\s+", " ", str(spec.get("canonicalStatement") or "")).strip()
+        if re.search(r"1일\s*\d+(?:\s*[~〜∼-]\s*\d+)?\s*회", statement) and "복용" in statement:
+            for source_id in spec.get("sourceIds") or []:
+                source_key = str(source_id or "")
+                schedules.setdefault(source_key, (statement.rstrip("."), str(spec.get("claimId") or "")))
+
+    section_parts = re.split(r"(?m)(?=^##\s+)", value)
+    issues: list[str] = []
+    rendered_sections: list[str] = []
+    for section in section_parts:
+        if not section.strip():
+            continue
+        heading_match = re.match(r"^##\s+([^\n]+)", section.strip())
+        if heading_match and is_auxiliary_section_heading(heading_match.group(1)):
+            rendered_sections.append(section.strip())
+            continue
+        blocks = [item.strip() for item in re.split(r"\n\s*\n", section.strip()) if item.strip()]
+        section_claim_ids = set(re.findall(r"〔C:(clm_[a-z0-9]+)〕", section, re.I))
+
+        composition_specs = [
+            specs_by_id[claim_id]
+            for claim_id in section_claim_ids
+            if claim_id in specs_by_id and _structured_composition_claim(specs_by_id[claim_id])
+        ]
+        if composition_specs and any("총량" in block and "성분명" in block for block in blocks):
+            rows: list[str] = []
+            composition_ids = {str(spec.get("claimId") or "") for spec in composition_specs}
+            seen_rows: set[tuple[str, str, str]] = set()
+            for spec in composition_specs:
+                parsed = _structured_composition_claim(spec)
+                if not parsed:
+                    continue
+                source_id = str((spec.get("sourceIds") or [""])[0] or "")
+                product = product_labels.get(source_id) or "공식 허가 제품"
+                row_key = (product, parsed["ingredient"], parsed["amount"])
+                if row_key in seen_rows:
+                    continue
+                seen_rows.add(row_key)
+                marker = f"〔C:{spec.get('claimId')}〕"
+                product_cell = product
+                if numeric_tokens(product) and product_claims.get(source_id):
+                    product_cell += f" 〔C:{product_claims[source_id]}〕"
+                rows.append(
+                    "| " + " | ".join((
+                        product_cell,
+                        f"{parsed['basis']} {marker}",
+                        parsed["ingredient"],
+                        f"{parsed['amount']} {marker}",
+                        parsed["standard"] or "-",
+                    )) + " |"
+                )
+            if rows:
+                table = "\n".join([
+                    "| 제품 | 함량 기준 | 성분 | 함량 | 규격 |",
+                    "| --- | --- | --- | --- | --- |",
+                    *rows,
+                ])
+                first_removed: int | None = None
+                kept: list[str] = []
+                for block in blocks:
+                    marker_ids = set(re.findall(r"〔C:(clm_[a-z0-9]+)〕", block, re.I))
+                    plain = strip_claim_markers(block).strip()
+                    raw_dump = "총량" in plain and "성분명" in plain and "분량" in plain
+                    marker_only = not plain and bool(marker_ids & composition_ids)
+                    if raw_dump or marker_only:
+                        if first_removed is None:
+                            first_removed = len(kept)
+                        continue
+                    kept.append(block)
+                kept.insert(first_removed if first_removed is not None else 1, table)
+                blocks = kept
+                issues.append("structured_composition_table_created")
+
+        dosage_specs = [
+            specs_by_id[claim_id]
+            for claim_id in section_claim_ids
+            if claim_id in specs_by_id
+            and re.match(r"(?:용법[·ㆍ.]?용량|사용법)\s*:", str(specs_by_id[claim_id].get("canonicalStatement") or ""))
+            and re.search(r"(?:m\s*l|밀리리터|㎖)", str(specs_by_id[claim_id].get("canonicalStatement") or ""), re.I)
+        ]
+        dosage_rows: list[list[str]] = []
+        dosage_ids: set[str] = set()
+        for spec in dosage_specs:
+            source_id = str((spec.get("sourceIds") or [""])[0] or "")
+            schedule, schedule_claim_id = schedules.get(source_id, ("", ""))
+            parsed_rows = _dosage_rows_from_claim(
+                spec,
+                product=product_labels.get(source_id) or "공식 허가 제품",
+                schedule=schedule,
+                schedule_claim_id=schedule_claim_id,
+                product_claim_id=product_claims.get(source_id, ""),
+            )
+            if parsed_rows:
+                dosage_rows.extend(parsed_rows)
+                dosage_ids.add(str(spec.get("claimId") or ""))
+        if len(dosage_rows) >= 2 and any("용법" in strip_claim_markers(block) for block in blocks):
+            unique_rows: list[list[str]] = []
+            row_keys: set[str] = set()
+            for row in dosage_rows:
+                key = re.sub(r"\s+", "", strip_claim_markers("|".join(row))).casefold()
+                if key not in row_keys:
+                    row_keys.add(key)
+                    unique_rows.append(row)
+            table = "\n".join([
+                "| 제품 | 대상 | 1회 용량 | 횟수·시점 |",
+                "| --- | --- | --- | --- |",
+                *("| " + " | ".join(row) + " |" for row in unique_rows),
+            ])
+            first_removed = None
+            kept = []
+            for block in blocks:
+                marker_ids = set(re.findall(r"〔C:(clm_[a-z0-9]+)〕", block, re.I))
+                plain = strip_claim_markers(block).strip()
+                raw_dosage = bool(marker_ids & dosage_ids) and bool(re.search(r"용법[·ㆍ.]?용량", plain))
+                marker_only = not plain and bool(marker_ids & dosage_ids)
+                if raw_dosage or marker_only:
+                    if first_removed is None:
+                        first_removed = len(kept)
+                    continue
+                kept.append(block)
+            kept.insert(first_removed if first_removed is not None else 1, table)
+            blocks = kept
+            issues.append("structured_dosage_table_created")
+
+        rendered_sections.append("\n\n".join(blocks))
+    return normalize_draft_markdown("\n\n".join(rendered_sections)), unique(issues)
+
+
 def repair_invalid_claims_from_specs(
     annotated_markdown: str,
     *,
@@ -8242,6 +8622,27 @@ def repair_invalid_claims_from_specs(
     high_risk_topic = is_ymyl_topic(keyword, "", f"{title} {value}")
     value = promote_exact_outline_labels_to_h2(value, outline)
     value = align_generated_h2_to_outline(value, outline)
+    value, claim_specs, scope_repair_issues = _scope_claim_specs_to_mentioned_products(
+        value,
+        title=title,
+        evidence_catalog=evidence_catalog,
+        claim_specs=claim_specs,
+    )
+
+    # Recompute the numeric contract from the canonical statement so drafts
+    # saved before new unit support (mL, dose counts, pouches) self-heal during
+    # editor transfer instead of keeping stale, partial allowedNumbers.
+    claim_specs = [
+        {
+            **spec,
+            "allowedNumbers": sorted({
+                *[str(item) for item in (spec.get("allowedNumbers") or [])],
+                *numeric_tokens(spec.get("canonicalStatement") or ""),
+            }),
+        }
+        for spec in claim_specs
+        if isinstance(spec, dict)
+    ]
 
     specs_with_numbers = [
         spec for spec in claim_specs
@@ -8342,8 +8743,9 @@ def repair_invalid_claims_from_specs(
             repaired_lines.append("|".join(cells))
         return "\n".join(repaired_lines)
 
-    initial_repair_issues: list[str] = []
+    initial_repair_issues: list[str] = list(scope_repair_issues)
     blocks: list[str] = []
+    inside_auxiliary_section = False
     for block in re.split(r"\n\s*\n", value):
         clean_block = block.strip()
         if not clean_block:
@@ -8354,10 +8756,21 @@ def repair_invalid_claims_from_specs(
             clean_block,
         )
         if heading_match:
-            blocks.append(str(heading_match.group(1) or "").strip())
+            heading_row = str(heading_match.group(1) or "").strip()
+            heading_text_match = re.match(r"^#{1,6}\s+(.+)$", heading_row)
+            inside_auxiliary_section = bool(
+                heading_text_match and is_auxiliary_section_heading(heading_text_match.group(1))
+            )
+            blocks.append(heading_row)
             clean_block = str(heading_match.group(2) or "").strip()
             if not clean_block:
                 continue
+        if inside_auxiliary_section:
+            # Related-post navigation, references, tags, and FAQ chrome are
+            # renderer-owned structures. They are not medical assertions and
+            # must never be replaced by the neutral evidence template.
+            blocks.append(clean_block)
+            continue
         if "|" in clean_block and re.search(r"(?m)^\s*\|?.+\|.+", clean_block):
             repaired_table = bind_table_numeric_cells(clean_block)
             if repaired_table != clean_block:
@@ -8430,6 +8843,12 @@ def repair_invalid_claims_from_specs(
         value = align_generated_h2_to_outline(value, outline)
     value = promote_exact_outline_labels_to_h2(value, outline)
     value = align_generated_h2_to_outline(value, outline)
+    value, structured_issues = normalize_structured_medicine_claim_tables(
+        value,
+        evidence_catalog=evidence_catalog,
+        claim_specs=claim_specs,
+    )
+    all_repair_issues.extend(structured_issues)
     return value, unique(all_repair_issues)
 
 
@@ -16823,14 +17242,11 @@ def build_final_document_image_manifest(
     evidence-repair, and editor paths from each carrying a different JSON
     snapshot of image readiness.
     """
-    identity_set = (
-        draft.get("productIdentitySet")
-        if isinstance(draft.get("productIdentitySet"), dict)
-        else build_product_identity_set(
-            str(draft.get("keyword") or ""),
-            str(draft.get("title") or ""),
-            [item for item in (draft.get("sources") or []) if isinstance(item, dict)],
-        )
+    identity_set = build_product_identity_set(
+        str(draft.get("keyword") or ""),
+        str(draft.get("title") or ""),
+        [item for item in (draft.get("sources") or []) if isinstance(item, dict)],
+        str(draft.get("annotatedContent") or draft.get("content") or ""),
     )
     prompts = [
         dict(item) for item in (draft.get("imagePrompts") or []) if isinstance(item, dict)
@@ -17519,7 +17935,7 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         current_bundle = JOB_STORE.article_bundle(draft_id)
         active_before = JOB_STORE.active_image_revision(draft_id)
         identity = build_product_identity_set(
-            str(draft.get("keyword") or ""), str(draft.get("title") or ""), hydrated_sources,
+            str(draft.get("keyword") or ""), str(draft.get("title") or ""), hydrated_sources, content,
         )
         previous_attempt = JOB_STORE.latest_incomplete_image_revision(draft_id)
         planning_manifest = build_image_manifest_revision(

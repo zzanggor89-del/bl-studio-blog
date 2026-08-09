@@ -326,6 +326,17 @@ class EGeneralTopicTests(unittest.TestCase):
 
 
 class GImageTests(unittest.TestCase):
+    def test_numeric_contract_preserves_liquid_dose_and_frequency_units(self):
+        tokens = numeric_tokens(
+            "성인 1회 20 mL, 소아 1회 13mL로 1일 3~4회 복용합니다."
+        )
+        self.assertIn("20ml", tokens)
+        self.assertIn("13ml", tokens)
+        self.assertIn("1회", tokens)
+        self.assertIn("1일", tokens)
+        self.assertIn("3회", tokens)
+        self.assertIn("4회", tokens)
+
     def test_43_section_reorder_keeps_section_id_mapping(self):
         sections = build_outline_plan([{"sectionId": "a", "heading": "첫째"}, {"sectionId": "b", "heading": "둘째"}])["sections"]
         draft = {"id": "d", "generatedImages": [{"id": "i", "sectionId": "b", "actualDescription": "둘째 설명", "ocrText": "", "approved": True}]}
@@ -377,6 +388,25 @@ class GImageTests(unittest.TestCase):
         self.assertEqual(rendered["manifest"]["imageCount"], 3)
         self.assertEqual(contract["representativeAssetId"], "")
         self.assertIn("representative_image_missing", [item["code"] for item in contract["audit"]["manualHolds"]])
+
+    def test_43d_platform_rewrite_never_targets_related_post_footer(self):
+        sections = build_outline_plan([
+            {"sectionId": "content", "heading": "복용 시간과 간격"},
+            {"sectionId": "related", "heading": "함께 보면 좋은 글"},
+        ])["sections"]
+        draft = {
+            "id": "d",
+            "generatedImages": [{
+                "id": "timing",
+                "sectionId": "deleted-section",
+                "section": "복용 시간대",
+                "file": "/media/timing.png",
+                "status": "generated",
+            }],
+        }
+        contract = build_image_contract(draft, sections, platform="tistory")
+        self.assertEqual(contract["placements"][0]["targetSectionId"], "content")
+        self.assertNotEqual(contract["placements"][0]["targetSectionId"], "related")
 
     def test_44_deleted_target_section_makes_image_orphan(self):
         doc = {"sections": [], "blocks": [{"type": "image", "sectionId": "gone", "blockId": "i", "order": 1}], "title": "x"}
