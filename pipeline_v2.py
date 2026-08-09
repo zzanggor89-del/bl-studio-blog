@@ -1506,6 +1506,26 @@ def image_fit_score(asset: dict[str, Any], placement: dict[str, Any], section: d
         hard_conflicts.append("forbidden_implication")
     if not inspected:
         manual_holds.append("actual_image_not_inspected")
+    manifest_approved_binding = (
+        bool(str(asset.get("manifestSlotId") or "").strip())
+        and bool(str(asset.get("manifestRevisionId") or "").strip())
+        and str(asset.get("placementStatus") or "") in {"ready", "bound"}
+        and str(asset.get("assetDecision") or "") == "reuse"
+        and asset.get("requiresRegeneration") is not True
+        and inspected
+        and topic_fit >= 0.75
+    )
+    # ImageManifest is the single approval boundary. Recomputing a weaker
+    # literal-heading score in the renderer used to discard an already audited
+    # Naver body asset, while Tistory kept the same byte-for-byte asset. Hard
+    # conflicts, duplicate penalties, and explicit review findings still win.
+    if (
+        manifest_approved_binding
+        and not hard_conflicts
+        and not manual_holds
+        and duplicate_penalty == 0.0
+    ):
+        score = max(score, 0.80)
     # Naver and Tistory intentionally rewrite their headings independently.
     # A vision-inspected image can therefore remain strongly relevant to the
     # article while literal overlap with the rewritten target heading is low.

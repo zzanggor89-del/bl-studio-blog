@@ -3849,6 +3849,31 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("actual_image_not_inspected", decision["manualHolds"])
         self.assertEqual(decision["decision"], "reuse")
 
+    def test_ready_manifest_binding_wins_over_weaker_renderer_heading_score(self) -> None:
+        decision = image_fit_score({
+            "assetId": "approved-context",
+            "manifestSlotId": "body-slot-1",
+            "manifestRevisionId": "manifest-ready",
+            "placementStatus": "ready",
+            "assetDecision": "reuse",
+            "requiresRegeneration": False,
+            "actualAuditStatus": "inspected",
+            "actualDescription": "손을 닦는 욕실 생활 장면",
+            "topicFitScore": 0.9,
+            "semanticIntent": "사용 전 준비",
+        }, {
+            "assetId": "approved-context",
+            "targetSectionId": "section-1",
+        }, {
+            "sectionId": "section-1",
+            "heading": "저녁 루틴에서 확인할 조건",
+            "semanticIntent": "저녁 사용 조건",
+            "requiredClaimIds": [],
+        })
+
+        self.assertGreaterEqual(decision["fitScore"], 0.8)
+        self.assertEqual(decision["decision"], "reuse")
+
     def test_comparison_audit_reconciles_confirmed_pair_structure(self) -> None:
         result = app._reconcile_comparison_required_objects({
             "visualIntent": "comparison",
