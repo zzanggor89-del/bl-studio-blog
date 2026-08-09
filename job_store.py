@@ -1383,6 +1383,24 @@ class JobStore:
         manifest["activatedAt"] = str(row["activated_at"] or "")
         return manifest
 
+    def latest_incomplete_image_revision(self, article_id: str) -> dict[str, Any]:
+        """Return the newest durable non-READY package attempt for safe resume."""
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                """SELECT payload_json, lifecycle, readiness, created_at
+                FROM image_manifest_revisions
+                WHERE article_id=? AND readiness!='ready'
+                ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                (str(article_id),),
+            ).fetchone()
+        if not row:
+            return {}
+        manifest = _decode(row["payload_json"], {})
+        manifest["lifecycle"] = str(row["lifecycle"] or "draft")
+        manifest["persistedReadiness"] = str(row["readiness"] or "incomplete")
+        manifest["persistedAt"] = str(row["created_at"] or "")
+        return manifest
+
     def image_revision_has_ancestor(
         self,
         article_id: str,

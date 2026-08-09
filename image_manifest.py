@@ -514,6 +514,15 @@ def build_image_manifest_revision(
             "sourcePolicy": source_mode,
             "sourceAsset": source_asset,
             "productionMode": production_mode,
+            # Product identity is part of the canonical slot contract.  It
+            # must not live only inside legacyPrompt because generation and
+            # pixel validation consume the normalized manifest projection.
+            "productIdentityMode": (
+                "direct_source_asset"
+                if source_mode == "direct_verified_product_asset" and semantic_intent == "product_identity"
+                else _clean(raw.get("productIdentityMode"))
+                or ("context_without_recreated_product" if source_mode == "context_only" else "")
+            ),
             "prompt": _clean(raw.get("prompt")),
             "negativePrompt": _clean(raw.get("negativePrompt")) or _negative_prompt(physical_form, semantic_intent),
             "requiredCount": 1,
@@ -524,6 +533,23 @@ def build_image_manifest_revision(
             "selectedBinding": selected_binding,
             "validation": validation,
         })
+    verified_identity_slot_id = next((
+        _clean(slot.get("slotId"))
+        for slot in slots
+        if slot.get("semanticIntent") == "product_identity"
+        and slot.get("sourceAssetMode") == "direct_verified_product_asset"
+        and slot.get("validation", {}).get("source") == "verified"
+    ), "")
+    for slot in slots:
+        if slot.get("productIdentityMode") != "context_with_separate_product_asset":
+            continue
+        if verified_identity_slot_id:
+            slot["separateProductIdentitySlotId"] = verified_identity_slot_id
+        else:
+            # The product may be omitted from a context scene only when the
+            # same immutable package includes a separately verified identity
+            # slot.  Without that link this is a normal product-free fallback.
+            slot["productIdentityMode"] = "context_without_recreated_product"
     manifest_projection = {
         "articleId": _clean(article_id),
         "documentRevisionId": _clean(document_revision_id),
@@ -621,11 +647,14 @@ def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str
             "productionMode": slot.get("productionMode"),
             "negativePrompt": slot.get("negativePrompt"),
             "productType": slot.get("productType"),
+            "productIdentityMode": slot.get("productIdentityMode") or legacy.get("productIdentityMode"),
+            "separateProductIdentitySlotId": slot.get("separateProductIdentitySlotId") or "",
         })
         if mode == "context_only":
             legacy["referenceImagePageUrls"] = []
             legacy["referenceProvenance"] = ""
-            legacy["productIdentityMode"] = "context_without_recreated_product"
+            if legacy.get("productIdentityMode") != "context_with_separate_product_asset":
+                legacy["productIdentityMode"] = "context_without_recreated_product"
         if str(slot.get("fallbackReason") or "").endswith("context_fallback"):
             legacy["role"] = "context"
             legacy["semanticIntent"] = "context"

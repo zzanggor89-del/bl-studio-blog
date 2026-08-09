@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import re
 import json
 import os
@@ -4523,7 +4524,9 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         )
         self.assertNotRegex(corpus, r"욕실 거울|책상에서 .*고민|식탁에서 .*잠시 확인")
         self.assertTrue(all(not app._official_drug_scene_archetype(item) for item in prompts))
-        self.assertIn("숫자와 문자가 없는 아날로그 시계", prompts[2]["prompt"])
+        self.assertIn("아침빛에서 중앙의 맑은 낮빛", prompts[2]["prompt"])
+        self.assertIn("빈 원·차트·게이지", prompts[2]["prompt"])
+        self.assertNotIn("세 개의 빈 원형 구간", prompts[2]["prompt"])
         self.assertEqual(app.official_drug_prompt_contract_issues(prompts, app.official_drug_visual_identity(sources)), [])
 
     def test_topical_timing_article_uses_morning_evening_scene_instead_of_generic_warning_props(self) -> None:
@@ -6002,7 +6005,9 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             "visualDefects": [],
             "visibleText": "",
             "role": "action",
+            "sourceAssetMode": "context_only",
             "productIdentityMode": "context_with_separate_product_asset",
+            "separateProductIdentitySlotId": "verified-product-slot",
             "dosageKind": "dry_syrup",
             "scenePurpose": "administration_context",
             "medicineProductVisible": False,
@@ -6017,6 +6022,70 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("administration_product_missing", reasons)
         self.assertNotIn("administration_dosing_device_mismatch", reasons)
         self.assertNotIn("administration_action_missing", reasons)
+
+    def test_oral_liquid_administration_requires_explicit_separate_product_slot_link(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected",
+            "topicFitScore": 0.9,
+            "visualDefects": [],
+            "visibleText": "",
+            "role": "action",
+            "sourceAssetMode": "context_only",
+            "productIdentityMode": "context_with_separate_product_asset",
+            "dosageKind": "dry_syrup",
+            "scenePurpose": "administration_context",
+            "medicineProductVisible": False,
+            "dosingDeviceSeen": "oral syringe",
+            "dosingActionVisible": True,
+            "beverageContainerVisible": False,
+            "actualDescription": "A caregiver draws liquid medicine into an oral syringe without a package in frame.",
+        }
+
+        reasons = app._generated_image_retry_reasons(asset)
+        self.assertIn("separate_product_identity_link_missing", reasons)
+        self.assertIn("administration_product_missing", reasons)
+
+    def test_oral_liquid_context_without_verified_product_does_not_demand_fake_bottle(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected", "topicFitScore": 0.9, "visualDefects": [],
+            "visibleText": "", "role": "action", "sourceAssetMode": "context_only",
+            "productIdentityMode": "context_without_recreated_product", "dosageKind": "dry_syrup",
+            "scenePurpose": "administration_context", "medicineProductVisible": False,
+            "dosingDeviceSeen": "oral syringe", "dosingActionVisible": True,
+            "beverageContainerVisible": False,
+            "actualDescription": "An adult hand withdraws amber liquid from a small dosing cup with an oral syringe.",
+        }
+
+        reasons = app._generated_image_retry_reasons(asset)
+
+        self.assertNotIn("administration_product_missing", reasons)
+        self.assertNotIn("context_product_prop_visible", reasons)
+
+    def test_oral_liquid_context_rejects_generic_brown_bottle_prop(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected", "topicFitScore": 0.9, "visualDefects": [],
+            "visibleText": "", "role": "action", "sourceAssetMode": "context_only",
+            "productIdentityMode": "context_without_recreated_product", "dosageKind": "dry_syrup",
+            "scenePurpose": "administration_context", "medicineProductVisible": False,
+            "dosingDeviceSeen": "medicine dosing cup", "dosingActionVisible": True,
+            "beverageContainerVisible": False,
+            "actualDescription": "An adult pours syrup from an unlabeled brown bottle into a dosing cup.",
+        }
+
+        self.assertIn("context_product_prop_visible", app._generated_image_retry_reasons(asset))
+
+    def test_body_image_rejects_empty_infographic_placeholders(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected", "topicFitScore": 0.9, "visualDefects": [],
+            "visibleText": "", "role": "environment", "scenePurpose": "timing_overview",
+            "emptyPlaceholderShapesVisible": True,
+            "actualDescription": "A clock above three empty chart rings.",
+        }
+
+        reasons = app._generated_image_retry_reasons(asset)
+
+        self.assertIn("empty_body_template", reasons)
+        self.assertIn("empty_body_template", app._hard_image_rejection_reasons(reasons))
 
     def test_oral_liquid_administration_rejects_static_product_arrangement(self) -> None:
         asset = {
@@ -7070,6 +7139,54 @@ class ImageRevisionStoreTests(unittest.TestCase):
             "readiness": {"state": "ready", "ready": True}, "slots": slots,
         }
 
+    def test_latest_incomplete_image_revision_returns_durable_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            manifest = self._manifest("manifest-partial")
+            manifest["readiness"] = {"state": "partial", "ready": False}
+            store.persist_image_revision("article", self._identity(), manifest)
+
+            latest = store.latest_incomplete_image_revision("article")
+
+        self.assertEqual(latest["manifestRevisionId"], "manifest-partial")
+        self.assertEqual(latest["persistedReadiness"], "partial")
+
+    def test_incomplete_package_resume_reuses_only_contract_identical_validated_slots(self) -> None:
+        slot_base = {
+            "layoutRole": "body", "semanticIntent": "usage", "requestedSemanticIntent": "usage",
+            "productType": "liquid", "sourceAssetMode": "context_only", "sourceAsset": None,
+            "productionMode": "generated_scene", "productIdentityMode": "context_without_recreated_product",
+            "negativePrompt": "fake package",
+        }
+        planning = {
+            "documentRevisionId": "doc", "identityRevisionId": "identity",
+            "slots": [
+                {**slot_base, "slotId": "good", "sectionId": "good-sec", "prompt": "good scene"},
+                {**slot_base, "slotId": "failed", "sectionId": "failed-sec", "prompt": "failed scene"},
+            ],
+        }
+        previous = copy.deepcopy(planning)
+        previous["slots"][0].update({
+            "executionState": "validated", "selectedBinding": {"assetId": "asset-good"},
+            "legacyPrompt": {"generationRevision": 0},
+        })
+        previous["slots"][1].update({
+            "executionState": "rejected", "selectedBinding": None,
+            "legacyPrompt": {"generationRevision": 2},
+        })
+        prompts = [
+            {"role": "context", "sectionId": "good-sec", "prompt": "good scene"},
+            {"role": "action", "sectionId": "failed-sec", "prompt": "failed scene"},
+        ]
+        with patch.object(app, "asset_record_by_id", return_value={
+            "id": "asset-good", "status": "generated", "manifestSlotId": "good",
+        }):
+            revised, reusable = app.resume_incomplete_image_package(prompts, planning, previous)
+
+        self.assertEqual([item["id"] for item in reusable], ["asset-good"])
+        self.assertNotIn("generationRevision", revised[0])
+        self.assertEqual(revised[1]["generationRevision"], 3)
+
     def test_store_accepts_reference_guided_cover_production_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = self._store(Path(temporary) / "store.db")
@@ -7404,6 +7521,45 @@ class ImageRevisionStoreTests(unittest.TestCase):
         self.assertEqual(generated_prompt["scenePurpose"], "dosage_form_identity")
         self.assertEqual(generated_prompt["sourceAssetMode"], "direct_verified_product_asset")
         self.assertEqual(generated_prompt["referenceImageUrls"], ["https://example.test/mfds.png"])
+
+    def test_manifest_links_product_free_administration_to_verified_identity_slot(self) -> None:
+        identity = app.build_product_identity_set(
+            "코푸시럽", "코푸시럽 복용 전 확인",
+            [{
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "코푸시럽",
+                "dosageForm": "시럽",
+                "referenceImageUrl": "https://example.test/kofu.png",
+            }],
+        )
+        prompts = [
+            {
+                "role": "detail", "scenePurpose": "dosage_form_identity",
+                "sectionId": "identity", "prompt": "공식 제품 식별",
+            },
+            {
+                "role": "action", "scenePurpose": "administration_context",
+                "sectionId": "administration", "prompt": "전용 투약도구로 계량",
+                "productIdentityMode": "context_with_separate_product_asset",
+                "referenceMode": "context_with_separate_product_asset",
+            },
+        ]
+        manifest = app.build_image_manifest_revision(
+            article_id="article", document_revision_id="doc", identity_set=identity,
+            prompts=prompts, assets=[], required_body_count=2,
+        )
+        identity_slot = next(slot for slot in manifest["slots"] if slot["semanticIntent"] == "product_identity")
+        action_slot = next(slot for slot in manifest["slots"] if slot["legacyRole"] == "action")
+
+        self.assertEqual(action_slot["sourceAssetMode"], "context_only")
+        self.assertEqual(action_slot["productIdentityMode"], "context_with_separate_product_asset")
+        self.assertEqual(action_slot["separateProductIdentitySlotId"], identity_slot["slotId"])
+        generated_prompt = next(
+            item for item in app.image_manifest_generation_prompts(manifest)
+            if item["manifestSlotId"] == action_slot["slotId"]
+        )
+        self.assertEqual(generated_prompt["productIdentityMode"], "context_with_separate_product_asset")
+        self.assertEqual(generated_prompt["separateProductIdentitySlotId"], identity_slot["slotId"])
 
 
 class CanonicalPlatformRendererTests(unittest.TestCase):

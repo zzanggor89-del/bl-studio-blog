@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.81"
+APP_VERSION = "1.8.82"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -11285,8 +11285,9 @@ def oral_liquid_administration_clause(identity: dict[str, Any]) -> str:
     dosage_label = str(identity.get("dosageLabel") or "경구 액상제").strip()
     return (
         "실제 제품 원본은 별도의 식별 컷으로 제공한다. 이 장면에서는 AI가 그 제품 용기·라벨·로고를 새로 그리지 않는다. "
-        f"보호자의 손이 작은 의약품용 투약컵의 mL 눈금에 맞춰 {dosage_label}을 계량하거나, "
-        f"경구용 투약 주사기로 {dosage_label}을 정량만큼 뽑는 실제 계량 동작을 화면 중심에 크게 보여준다. "
+        f"작은 투명 의약품용 투약컵에 소량의 {dosage_label}만 담겨 있고, 성인의 손이 경구용 투약 주사기 끝을 "
+        f"그 액체에 넣어 천천히 정량만큼 뽑는 실제 계량 동작 하나를 화면 중심에 크게 보여준다. "
+        "시럽을 붓는 출처 용기, 갈색 유리병, 민무늬 약병은 화면에 두지 않는다. "
         "투약도구를 탁자 위에 정적으로 나열하기만 한 장면은 허용하지 않는다. "
         "주방용 계량컵·계량 저그·일반 유리컵·음료병·주스병·기름병·차병은 사용하지 않는다. "
         "복용량 숫자나 라벨 문구는 읽히지 않게 하며, 치료 결과는 표현하지 않는다."
@@ -11376,6 +11377,12 @@ def attach_official_drug_scene_reference(
         item["sourceAssetRequired"] = False
         item["sourceAssetMode"] = "none"
         item["productIdentityMode"] = "context_with_separate_product_asset"
+        item["visualSubjects"] = ["경구용 투약 주사기", "작은 의약품용 투약컵", "성인의 손"]
+        item["dominantSubject"] = "경구용 투약 주사기로 시럽을 뽑는 계량 동작"
+        item["requiredObjects"] = ["경구용 투약 주사기", "작은 의약품용 투약컵", "성인의 손"]
+        item["forbiddenObjects"] = [
+            "제품 용기", "갈색 유리병", "민무늬 약병", "음료병", "주방용 계량컵",
+        ]
         item["prompt"] = f"{str(item.get('prompt') or '').rstrip()}{oral_liquid_administration_clause(identity)}"
         return
     needs_reference = (
@@ -11398,6 +11405,12 @@ def attach_official_drug_scene_reference(
     item["sourceAssetMode"] = "context_only"
     item["productIdentityMode"] = "dosage_form_only"
     if purpose == "administration_context" and dosage_kind in ORAL_LIQUID_DOSAGE_KINDS:
+        item["visualSubjects"] = ["경구용 투약 주사기", "작은 의약품용 투약컵", "성인의 손"]
+        item["dominantSubject"] = "경구용 투약 주사기로 시럽을 뽑는 계량 동작"
+        item["requiredObjects"] = ["경구용 투약 주사기", "작은 의약품용 투약컵", "성인의 손"]
+        item["forbiddenObjects"] = [
+            "제품 용기", "갈색 유리병", "민무늬 약병", "음료병", "주방용 계량컵",
+        ]
         item["prompt"] = f"{str(item.get('prompt') or '').rstrip()}{oral_liquid_administration_clause(identity)}"
 
 
@@ -13095,13 +13108,11 @@ def build_official_drug_image_prompts(
                 "role": "action",
                 "purpose": "administration_context",
                 "prompt": (
-                    f"'{title}' 글의 정확한 투약량 계량 장면이다. 밝은 식탁에서 보호자의 손이 작은 의약품용 투약컵 또는 "
-                    f"경구용 투약 주사기로 {dosage_label}을 조심스럽게 계량한다. 실제 제품 원본은 별도의 식별 컷으로 제공하며, "
-                    "이 행동 장면에서는 AI가 제품 용기·포장·라벨·로고를 새로 그리지 않는다. 주방용 계량컵·계량 저그·일반 유리컵·음료병·주스병·기름병·차병은 화면에 넣지 않고, "
-                    "라벨과 mL 숫자는 읽히지 않게 한다."
+                    f"'{title}' 글의 정확한 투약량 계량 장면이다. 밝은 식탁에서 실제로 계량하는 한 가지 행동을 "
+                    "도구와 손 중심의 고품질 생활 사진으로 보여준다."
                 ),
                 "alt": f"{keyword}을 전용 투약도구로 계량하는 장면",
-                "subjects": ["의약품용 투약컵", "경구용 투약 주사기", "보호자의 손"],
+                "subjects": ["경구용 투약 주사기", "작은 의약품용 투약컵", "성인의 손"],
             }
         else:
             administration_spec = {
@@ -13123,12 +13134,13 @@ def build_official_drug_image_prompts(
             "purpose": "timing_overview",
             "prompt": (
                 f"'{title}' 글의 효과 발현과 지속시간을 과장 없이 이해시키는 사물 중심 정보 장면이다. "
-                "밝은 중성 배경에 숫자와 문자가 없는 아날로그 시계 하나와 시작·유지·감소를 뜻하는 세 개의 빈 원형 구간을 배치한다. "
-                "사람·얼굴·제품 포장·읽을 수 있는 글자는 넣지 않는다. "
-                "정확한 시간이나 효능을 단정하지 않고 개인차가 있는 시간 흐름이라는 개념만 색 농도 변화로 표현한다."
+                "창가의 실제 아날로그 시계 하나를 중심에 두고, 배경의 자연광이 왼쪽의 부드러운 아침빛에서 중앙의 맑은 낮빛, "
+                "오른쪽의 따뜻한 저녁빛으로 자연스럽게 이어지는 한 장의 고품질 생활 사진으로 표현한다. "
+                "빈 원·차트·게이지·도표·화살표·자리표시자 패널은 만들지 않고, 사람·얼굴·제품 포장·읽을 수 있는 글자도 넣지 않는다. "
+                "정확한 시간이나 효능을 단정하지 않고 시간대와 개인차를 자연광의 흐름으로만 전달한다."
             ),
             "alt": f"{keyword} 효과가 나타나고 지속되는 시간 흐름과 개인차를 설명하는 장면",
-            "subjects": ["숫자 없는 아날로그 시계", "세 단계 시간 구간", "색 농도 변화"],
+            "subjects": ["아날로그 시계", "아침에서 저녁으로 이어지는 자연광", "창가의 빛과 그림자"],
         }
         comparison_spec = {
             "terms": ("비교", "차이", "선택", "구분", "장단점"),
@@ -13385,6 +13397,7 @@ def _image_contract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "planOrder", "articleId", "manifestRevisionId", "manifestSlotId",
         "sourceAssetMode", "sourceAssetRequired", "sourceAssetVerified",
         "sourceAsset", "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
+        "productIdentityMode", "separateProductIdentitySlotId",
         "allowedReferenceText", "productReferenceAuditRequired",
     )
     return {
@@ -14254,6 +14267,7 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         "beverageContainerVisible", "pregnancyTestResultVisible",
         "cosmeticTreatmentSeen", "requiredObjectsSeen",
         "requiredObjectsMissing", "forbiddenObjectsSeen",
+        "emptyPlaceholderShapesVisible",
         "comparisonGroupsSeen", "topicFitScore", "ocrText", "visualDefects",
         "actualAuditStatus", "actualAuditedAt", "visionAuditProvider",
         "visionAuditModel", "visionAuditError", "auditReconciliations",
@@ -14419,6 +14433,8 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         "dosingActionVisible (boolean; true only when a hand is visibly pouring medicine from the medicine container into a dosing cup or withdrawing it with an oral syringe; false for a static arrangement of product and tools), "
         "beverageContainerVisible (boolean), "
         "pregnancyTestResultVisible (boolean), and cosmeticTreatmentSeen (boolean). "
+        "Return emptyPlaceholderShapesVisible=true when the composition contains conspicuous empty circles, empty chart rings, "
+        "blank infographic panels, placeholder cards, or decorative gauges with no real visual information. "
         "Also return requiredObjectsSeen (array), requiredObjectsMissing (array), forbiddenObjectsSeen (array), "
         "and comparisonGroupsSeen (integer from 0 to 4). "
         "Mark visual defects for malformed hands/limbs, fused people, severe cropping, unreadable pseudo-text, or obvious rendering artifacts."
@@ -14540,6 +14556,7 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
             "beverageContainerVisible": bool(analysis.get("beverageContainerVisible")),
             "pregnancyTestResultVisible": bool(analysis.get("pregnancyTestResultVisible")),
             "cosmeticTreatmentSeen": bool(analysis.get("cosmeticTreatmentSeen")),
+            "emptyPlaceholderShapesVisible": bool(analysis.get("emptyPlaceholderShapesVisible")),
             "requiredObjectsSeen": [
                 re.sub(r"\s+", " ", str(item)).strip()
                 for item in (analysis.get("requiredObjectsSeen") or [])
@@ -14692,6 +14709,16 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
             reasons.append("comparison_required_object_missing")
         if scene_purpose == "paired_identity" and int(asset.get("comparisonGroupsSeen") or 0) < 2:
             reasons.append("comparison_pair_missing")
+    else:
+        if asset.get("requiredObjectsMissing"):
+            reasons.append("scene_required_object_missing")
+        if asset.get("forbiddenObjectsSeen"):
+            reasons.append("scene_forbidden_object_visible")
+    if (
+        str(asset.get("role") or asset.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+        and asset.get("emptyPlaceholderShapesVisible") is True
+    ):
+        reasons.append("empty_body_template")
     topic_fit_threshold = (
         0.55
         if scene_purpose in {"dosage_form_identity", "preparation_before_use"}
@@ -14725,12 +14752,28 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
         reasons.append("oral_dosage_rendered_as_topical")
     if scene_purpose == "administration_context" and dosage_kind in ORAL_LIQUID_DOSAGE_KINDS:
         dosing_device = str(asset.get("dosingDeviceSeen") or "none").strip().lower()
-        separate_product_asset = (
-            str(asset.get("productIdentityMode") or "")
-            == "context_with_separate_product_asset"
+        product_identity_mode = str(asset.get("productIdentityMode") or "")
+        separate_product_asset = product_identity_mode == "context_with_separate_product_asset"
+        separate_slot_linked = bool(str(asset.get("separateProductIdentitySlotId") or "").strip())
+        context_only_scene = str(asset.get("sourceAssetMode") or "") == "context_only"
+        if separate_product_asset and not separate_slot_linked:
+            reasons.append("separate_product_identity_link_missing")
+        product_free_context = context_only_scene and (
+            product_identity_mode == "context_without_recreated_product"
+            or (separate_product_asset and separate_slot_linked)
         )
-        if not separate_product_asset and not bool(asset.get("medicineProductVisible")):
+        if not product_free_context and not bool(asset.get("medicineProductVisible")):
             reasons.append("administration_product_missing")
+        if product_free_context and (
+            bool(asset.get("medicineProductVisible"))
+            or re.search(
+                r"(?:brown bottle|amber bottle|unlabeled bottle|unbranded bottle|generic medicine bottle|"
+                r"갈색 유리병|갈색 약병|민무늬 약병|무라벨 약병)",
+                actual,
+                re.I,
+            )
+        ):
+            reasons.append("context_product_prop_visible")
         if dosing_device not in {"medicine dosing cup", "oral syringe", "의약품용 투약컵", "경구용 투약 주사기"}:
             reasons.append("administration_dosing_device_mismatch")
         if not bool(asset.get("dosingActionVisible")):
@@ -14802,6 +14845,8 @@ _HARD_IMAGE_REJECTION_REASONS = {
     "administration_dosing_device_mismatch",
     "administration_action_missing",
     "administration_beverage_prop",
+    "separate_product_identity_link_missing",
+    "context_product_prop_visible",
     "ambiguous_pregnancy_test_result",
     "unsupported_treatment_scene",
     "unverified_medical_procedure",
@@ -14814,6 +14859,9 @@ _HARD_IMAGE_REJECTION_REASONS = {
     "cover_thumbnail_hierarchy_mismatch",
     "cheap_cover_template",
     "broken_cover_icon",
+    "scene_required_object_missing",
+    "scene_forbidden_object_visible",
+    "empty_body_template",
 }
 
 
@@ -14844,6 +14892,10 @@ def _image_retry_payload(payload: dict[str, Any], reasons: list[str]) -> dict[st
         corrections.append("보호자의 손이 제품 약병에서 복약컵으로 붓거나 경구용 투약 주사기로 정량을 뽑는 실제 계량 동작을 화면 중심에 보여주세요")
     if "administration_beverage_prop" in reasons:
         corrections.append("일반 유리병·음료병·주스병·기름병·차병과 주방용 계량 저그를 모두 제외하세요")
+    if "separate_product_identity_link_missing" in reasons:
+        corrections.append("별도 제품 식별 컷 연결이 확인되지 않았으므로 제품 포장을 만들지 말고 manifest를 다시 계획하세요")
+    if "context_product_prop_visible" in reasons:
+        corrections.append("이 상황 컷에서는 제품 용기·갈색 유리병·민무늬 약병을 모두 제거하고 투약컵 속 액체를 경구용 투약 주사기로 뽑는 동작만 보여주세요")
     if "ambiguous_pregnancy_test_result" in reasons:
         corrections.append("임신테스트 결과와 결과창을 제외하고 성인과 의료진의 상담 장면으로 바꾸세요")
     if "unsupported_treatment_scene" in reasons:
@@ -14878,6 +14930,14 @@ def _image_retry_payload(payload: dict[str, Any], reasons: list[str]) -> dict[st
         corrections.append("넓은 빈 패널·단순 반분 카드·연한 도형 템플릿을 버리고 제품 사진·배경·타이포그래피가 연결된 고급 편집 커버로 다시 설계하세요")
     if "broken_cover_icon" in reasons:
         corrections.append("깨진 원·희미한 테두리·중복 아이콘을 없애고 필요하면 의미가 다른 선명한 선형 아이콘을 최대 3개만 사용하세요")
+    if "scene_required_object_missing" in reasons:
+        required = ", ".join(str(item) for item in (payload.get("requiredObjects") or []))
+        corrections.append(f"이 문단 장면의 필수 사물({required})을 실제 화면에서 분명하게 보여주세요")
+    if "scene_forbidden_object_visible" in reasons:
+        forbidden = ", ".join(str(item) for item in (payload.get("forbiddenObjects") or []))
+        corrections.append(f"이 문단 장면의 금지 사물({forbidden})을 화면에서 모두 제거하세요")
+    if "empty_body_template" in reasons:
+        corrections.append("빈 원·빈 차트·게이지·자리표시자 카드·정보 없는 도형을 없애고 실제 사물과 자연스러운 공간으로 장면을 구성하세요")
     correction = ". ".join(corrections)
     retry["prompt"] = f"{visual_only_prompt(str(payload.get('prompt') or ''))}. 재생성 보정: {correction}.".strip()
     retry["generationAttempt"] = int(payload.get("generationAttempt") or 1) + 1
@@ -15196,6 +15256,8 @@ def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         "negativePrompt": str(payload.get("negativePrompt") or ""),
         "sourceAssetMode": str(payload.get("sourceAssetMode") or ""),
         "sourceAsset": payload.get("sourceAssetFile") or payload.get("referenceImageUrls") or [],
+        "productIdentityMode": str(payload.get("productIdentityMode") or ""),
+        "separateProductIdentitySlotId": str(payload.get("separateProductIdentitySlotId") or ""),
     }
     request_hash = hashlib.sha256(
         json.dumps(request_projection, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -15362,6 +15424,7 @@ def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
                 "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
                 "manifestSlotId", "negativePrompt", "productType", "sourceAssetMode",
                 "sourceAssetRequired", "sourceAssetFile", "productionMode",
+                "productIdentityMode", "separateProductIdentitySlotId",
             ):
                 if result.get(key) in (None, "", [], {}) and prompt.get(key) not in (None, "", [], {}):
                     result[key] = copy.deepcopy(prompt.get(key))
@@ -17252,6 +17315,80 @@ def refreshed_body_image_prompt_for_regeneration(
     return target
 
 
+def _image_slot_resume_contract(slot: dict[str, Any]) -> str:
+    """Hash only fields that determine whether pixels remain valid for a slot."""
+    projection = {
+        key: slot.get(key)
+        for key in (
+            "layoutRole", "semanticIntent", "requestedSemanticIntent", "sectionId",
+            "productType", "sourceAssetMode", "sourceAsset", "productionMode",
+            "productIdentityMode", "separateProductIdentitySlotId", "prompt", "negativePrompt",
+        )
+    }
+    return hashlib.sha256(
+        json.dumps(projection, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def resume_incomplete_image_package(
+    prompts: list[dict[str, Any]],
+    planning_manifest: dict[str, Any],
+    previous_attempt: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Reuse only contract-identical validated slots and revise failed requests."""
+    if not previous_attempt or (
+        str(previous_attempt.get("documentRevisionId") or "")
+        != str(planning_manifest.get("documentRevisionId") or "")
+        or str(previous_attempt.get("identityRevisionId") or "")
+        != str(planning_manifest.get("identityRevisionId") or "")
+    ):
+        return [dict(item) for item in prompts], []
+    previous_slots = {
+        str(item.get("slotId") or ""): item
+        for item in (previous_attempt.get("slots") or [])
+        if isinstance(item, dict) and str(item.get("slotId") or "")
+    }
+    reusable: list[dict[str, Any]] = []
+    failed_slot_ids: set[str] = set()
+    for slot in planning_manifest.get("slots") or []:
+        if not isinstance(slot, dict):
+            continue
+        slot_id = str(slot.get("slotId") or "")
+        previous = previous_slots.get(slot_id)
+        if not previous or _image_slot_resume_contract(previous) != _image_slot_resume_contract(slot):
+            continue
+        binding = previous.get("selectedBinding") if isinstance(previous.get("selectedBinding"), dict) else {}
+        asset_id = str(binding.get("assetId") or "").strip()
+        if str(previous.get("executionState") or "") == "validated" and asset_id:
+            asset = asset_record_by_id(asset_id)
+            if (
+                str(asset.get("status") or "").lower() in {"generated", "approved", "validated"}
+                and not asset.get("requiresRegeneration")
+            ):
+                asset["manifestSlotId"] = slot_id
+                reusable.append(asset)
+                continue
+        failed_slot_ids.add(slot_id)
+    if not reusable:
+        return [dict(item) for item in prompts], []
+    revised = [dict(item) for item in prompts]
+    slot_by_position = [item for item in planning_manifest.get("slots") or [] if isinstance(item, dict)]
+    for index, item in enumerate(revised):
+        if index >= len(slot_by_position):
+            break
+        slot = slot_by_position[index]
+        slot_id = str(slot.get("slotId") or "")
+        if slot_id not in failed_slot_ids:
+            continue
+        previous = previous_slots.get(slot_id) or {}
+        previous_prompt = previous.get("legacyPrompt") if isinstance(previous.get("legacyPrompt"), dict) else {}
+        item["generationRevision"] = max(
+            int(item.get("generationRevision") or 0),
+            int(previous_prompt.get("generationRevision") or 0),
+        ) + 1
+    return revised, reusable
+
+
 def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
     """Replace selected drafts' images only after a complete relevant set succeeds."""
     draft_ids = unique([str(item).strip() for item in (payload.get("ids") or []) if str(item).strip()])
@@ -17325,6 +17462,7 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         identity = build_product_identity_set(
             str(draft.get("keyword") or ""), str(draft.get("title") or ""), hydrated_sources,
         )
+        previous_attempt = JOB_STORE.latest_incomplete_image_revision(draft_id)
         planning_manifest = build_image_manifest_revision(
             article_id=draft_id,
             document_revision_id=str(current_bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
@@ -17334,6 +17472,19 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
             required_body_count=requested_count,
             previous_manifest=active_before or None,
         )
+        prompts, reusable_assets = resume_incomplete_image_package(
+            prompts, planning_manifest, previous_attempt,
+        )
+        if reusable_assets:
+            planning_manifest = build_image_manifest_revision(
+                article_id=draft_id,
+                document_revision_id=str(current_bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
+                identity_set=identity,
+                prompts=prompts,
+                assets=reusable_assets,
+                required_body_count=requested_count,
+                previous_manifest=previous_attempt,
+            )
         JOB_STORE.persist_image_revision(draft_id, identity, planning_manifest)
         planning_readiness = image_manifest_readiness(planning_manifest)
         if planning_readiness.get("state") == "human_hold":
@@ -17344,17 +17495,70 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
             })
             continue
         generation_prompts = image_manifest_generation_prompts(planning_manifest)
-        image_result = generate_image_assets({"prompts": generation_prompts})
-        assets = [item for item in (image_result.get("assets") or []) if item.get("status") == "generated"]
+        pending_slot_ids = {
+            str(slot.get("slotId") or "")
+            for slot in (planning_manifest.get("slots") or [])
+            if not str(((slot.get("selectedBinding") or {}).get("assetId") or "")).strip()
+        }
+        pending_prompts = [
+            item for item in generation_prompts
+            if str(item.get("manifestSlotId") or "") in pending_slot_ids
+        ]
+        image_result = (
+            generate_image_assets({"prompts": pending_prompts})
+            if pending_prompts
+            else {"status": "generated", "assets": [], "failed": [], "warnings": []}
+        )
+        new_assets = [item for item in (image_result.get("assets") or []) if item.get("status") == "generated"]
+        assets_by_id = {
+            str(item.get("id") or item.get("assetId") or ""): dict(item)
+            for item in [*reusable_assets, *new_assets]
+            if str(item.get("id") or item.get("assetId") or "")
+        }
+        assets = list(assets_by_id.values())
+        prompt_order = {
+            str(item.get("manifestSlotId") or ""): index
+            for index, item in enumerate(generation_prompts)
+        }
+        for asset in assets:
+            asset["planOrder"] = prompt_order.get(str(asset.get("manifestSlotId") or ""), 999)
+        assets.sort(key=lambda item: int(item.get("planOrder") or 0))
+        failed_assets = [
+            item for item in (image_result.get("failed") or [])
+            if isinstance(item, dict)
+        ]
+        candidate_manifest = build_image_manifest_revision(
+            article_id=draft_id,
+            document_revision_id=str(current_bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
+            identity_set=identity,
+            prompts=prompts,
+            assets=[*assets, *failed_assets],
+            required_body_count=requested_count,
+            previous_manifest=planning_manifest,
+        )
+        JOB_STORE.persist_image_revision(draft_id, identity, candidate_manifest)
+        candidate_readiness = image_manifest_readiness(candidate_manifest)
         expected_asset_count = requested_count + 1
-        if len(assets) != expected_asset_count:
+        if len(assets) != expected_asset_count or not candidate_readiness.get("ready"):
+            draft["imageManifestCandidate"] = candidate_manifest
+            draft["imageManifestCandidateReadiness"] = candidate_readiness
+            draft["imageGenerationWarnings"] = list(image_result.get("warnings") or [])
+            draft["updatedAt"] = now_iso()
+            posts = [draft if str(item.get("id") or "") == draft_id else item for item in posts]
+            write_json(POSTS_FILE, posts)
             results.append({
                 "id": draft_id,
                 "title": draft.get("title"),
                 "status": "failed",
                 "error": f"대표 이미지 1장과 본문 이미지 {requested_count}장 중 {len(assets)}장만 생성되어 기존 이미지를 유지했습니다.",
+                "manifestRevisionId": candidate_manifest.get("manifestRevisionId"),
+                "manifestReadiness": candidate_readiness,
+                "reusedCount": len(reusable_assets),
+                "generatedThisAttempt": len(new_assets),
             })
             continue
+        draft.pop("imageManifestCandidate", None)
+        draft.pop("imageManifestCandidateReadiness", None)
         draft["imagePrompts"] = generation_prompts
         draft["generatedImages"] = assets
         representative = next(
@@ -17732,6 +17936,10 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
                         prompt_payload,
                         identity,
                     )
+            # An explicit one-slot regeneration is a new paid execution
+            # revision.  This keeps a previously rejected immutable request
+            # locked while allowing the operator to retry only this slot.
+            prompt_payload["generationRevision"] = str(uuid.uuid4())
             active_manifest = JOB_STORE.active_image_revision(draft_id)
             if not active_manifest:
                 draft_manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
@@ -17794,7 +18002,7 @@ def update_draft_image(payload: dict[str, Any]) -> dict[str, Any]:
             for field in (
                 "role", "assetRole", "scenePurpose", "section", "sectionId", "prompt", "alt", "scene",
                 "referenceImageUrls", "referenceMode", "referenceProvenance", "referenceAnalysisStatus",
-                "productIdentityMode", "productName", "dosageKind", "routeKind", "containerType",
+                "productIdentityMode", "separateProductIdentitySlotId", "productName", "dosageKind", "routeKind", "containerType",
             ):
                 if generated.get(field) is None and prompt_payload.get(field) is not None:
                     generated[field] = prompt_payload.get(field)
