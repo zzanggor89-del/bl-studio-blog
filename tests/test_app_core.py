@@ -3035,6 +3035,19 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertGreaterEqual(report["headingSimilarity"], 99)
         self.assertGreaterEqual(len(report["repeatedSentences"]), 3)
 
+    def test_template_pattern_ignores_intentionally_shared_canonical_claim_sentence(self) -> None:
+        canonical = "공식 허가자료에 기재된 사용 범위를 먼저 확인합니다."
+        current = f"독자 상황을 먼저 나눠 봅니다.\n\n## 적용 순서\n{canonical}"
+        other = f"확인할 조건부터 정리합니다.\n\n## 공식 범위\n{canonical}"
+        report = app.content_pattern_report(
+            current,
+            [{"title": "네이버 원고", "content": other}],
+            allowed_shared_sentences=[canonical],
+        )
+
+        self.assertEqual(report["repeatedSentences"], [])
+        self.assertNotEqual(report["status"], "차단")
+
     def test_numeric_review_notice_alone_does_not_block_auto_publish(self) -> None:
         draft = {
             "id": "review-only",
@@ -6919,6 +6932,30 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         different = "## 사용 전 기준\n먼저 필요한 항목을 목록으로 살펴봅니다."
         self.assertGreater(app.platform_body_similarity(left, same), 0.9)
         self.assertLess(app.platform_body_similarity(left, different), 0.7)
+
+    def test_legacy_tistory_copy_of_naver_headings_is_rephrased_without_touching_claims(self) -> None:
+        parent = {
+            "content": (
+                "## 아침 사용, 기초 화장품 순서 어디에 끼나\n본문\n\n"
+                "## 사용 전후 주의할 점\n본문"
+            ),
+        }
+        claim_id = "clm-safe"
+        annotated = (
+            "## 아침 사용, 기초 화장품 순서 어디에 끼나\n"
+            f"승인 문장입니다. 〔C:{claim_id}〕\n\n"
+            "## 사용 전후 주의할 점\n본문"
+        )
+        repaired = app.ensure_tistory_heading_independence(parent, {
+            "content": app.strip_claim_markers(annotated),
+            "annotatedContent": annotated,
+            "outline": ["아침 사용, 기초 화장품 순서 어디에 끼나", "사용 전후 주의할 점"],
+        })
+
+        self.assertIn(f"〔C:{claim_id}〕", repaired["annotatedContent"])
+        self.assertNotIn("## 아침 사용, 기초 화장품 순서 어디에 끼나", repaired["content"])
+        self.assertLess(app.platform_heading_similarity(parent["content"], repaired["content"]), 0.78)
+        self.assertEqual(repaired["headingIndependenceRepairV2"]["status"], "rephrased")
 
     def test_ymyl_rewrite_requires_annotated_claim_contract(self) -> None:
         draft = self._draft()

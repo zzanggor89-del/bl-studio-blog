@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.64"
+APP_VERSION = "1.8.65"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -18314,15 +18314,34 @@ def _article_headings(markdown: str) -> list[str]:
     ]
 
 
-def content_pattern_report(content: str, posts: list[dict[str, Any]]) -> dict[str, Any]:
+def content_pattern_report(
+    content: str,
+    posts: list[dict[str, Any]],
+    *,
+    allowed_shared_sentences: list[str] | None = None,
+) -> dict[str, Any]:
     """Detect template reuse separately from topical document similarity."""
     text = str(content or "")
     generic_hits = [phrase for phrase in GENERIC_CONTENT_PHRASES if phrase in text]
     current_headings = _article_headings(text)
     current_opening = _normalized_reuse_sentence(extract_intro_text(text, 420))
+    allowed_shared = {
+        normalized
+        for value in (allowed_shared_sentences or [])
+        if len(normalized := _normalized_reuse_sentence(value)) >= 16
+    }
+
+    def is_canonical_shared_sentence(normalized: str) -> bool:
+        return any(
+            normalized == allowed
+            or (min(len(normalized), len(allowed)) >= 20 and (normalized in allowed or allowed in normalized))
+            for allowed in allowed_shared
+        )
+
     current_sentences = {
         normalized for sentence in re.findall(r"[^.!?。！？\n]+[.!?。！？]?", text)
         if len(normalized := _normalized_reuse_sentence(sentence)) >= 24
+        and not is_canonical_shared_sentence(normalized)
     }
     repeated_sentences: set[str] = set()
     max_heading_similarity = 0.0
@@ -18339,6 +18358,7 @@ def content_pattern_report(content: str, posts: list[dict[str, Any]]) -> dict[st
         other_sentences = {
             normalized for sentence in re.findall(r"[^.!?。！？\n]+[.!?。！？]?", other)
             if len(normalized := _normalized_reuse_sentence(sentence)) >= 24
+            and not is_canonical_shared_sentence(normalized)
         }
         repeated_sentences.update(current_sentences & other_sentences)
         if max(heading_similarity, opening_similarity) > max(max_heading_similarity, max_opening_similarity):
@@ -19149,6 +19169,84 @@ def tistory_editorial_outline(content: str, fallback: list[str] | None = None) -
     return clean_article_outline(headings) or clean_article_outline(fallback or [])
 
 
+def platform_heading_similarity(left_content: str, right_content: str) -> float:
+    left = [re.sub(r"[^0-9A-Za-z가-힣]", "", item).lower() for item in _article_headings(left_content)]
+    right = [re.sub(r"[^0-9A-Za-z가-힣]", "", item).lower() for item in _article_headings(right_content)]
+    return round(difflib.SequenceMatcher(None, left, right).ratio(), 4) if left and right else 0.0
+
+
+def rephrase_tistory_heading(heading: str, index: int = 0) -> str:
+    """Create a fact-neutral Tistory heading without rewriting body claims."""
+    value = re.sub(r"\s+", " ", str(heading or "")).strip()
+    lowered = value.lower()
+    if "아침" in value:
+        return "아침 루틴에서 적용 순서를 정하는 기준"
+    if "저녁" in value:
+        return "저녁 루틴에서 확인할 조건과 기록 방법"
+    if "함께" in value or "조합" in value or "병용" in value:
+        return "다른 제품과 함께 사용할 때 살펴볼 항목"
+    if "주의" in value or "부작용" in value or "중단" in value:
+        return "사용 전후 반응과 상담 시점을 점검하는 순서"
+    if "피부 타입" in value or "빈도" in value or "횟수" in value:
+        return "피부 상태에 따라 사용 기록을 나누는 기준"
+    if "보관" in value or "온도" in value or "빛" in value:
+        return "보관 환경에서 먼저 확인할 조건"
+    if any(term in lowered for term in ("비교", "차이", "vs", "선택")):
+        return "선택을 나누는 조건부터 비교해 보기"
+    if "사용법" in value or "순서" in value or "방법" in value:
+        return "실제 적용 전에 확인할 순서와 범위"
+    if "효능" in value or "효과" in value:
+        return "공식 자료에서 확인되는 내용과 한계"
+    core = re.sub(
+        r"(?:어떻게|무엇을|왜|일까|인가|할까|해야 하나|좋을까|확인할 점|정리|팁)[?？]?$",
+        "",
+        value,
+    ).strip(" ,·-?:？")[:38] or "핵심 내용"
+    templates = (
+        f"{core}를 판단하기 전에 볼 기준",
+        f"{core}에서 구분해 볼 조건",
+        f"{core}를 적용할 때 확인할 순서",
+        f"{core}를 다시 점검하는 방법",
+        f"{core}에서 놓치기 쉬운 확인 항목",
+    )
+    return templates[index % len(templates)]
+
+
+def ensure_tistory_heading_independence(
+    parent: dict[str, Any],
+    target: dict[str, Any],
+) -> dict[str, Any]:
+    """Repair only editorial H2 labels when a legacy variant copied Naver."""
+    result = dict(target)
+    parent_content = str(parent.get("content") or "")
+    target_content = str(result.get("content") or "")
+    similarity_before = platform_heading_similarity(parent_content, target_content)
+    if similarity_before < 0.78:
+        return result
+    headings = tistory_editorial_outline(target_content, list(result.get("outline") or []))
+    replacements: list[dict[str, str]] = []
+    annotated = str(result.get("annotatedContent") or target_content)
+    for index, old_heading in enumerate(headings):
+        new_heading = rephrase_tistory_heading(old_heading, index)
+        if not new_heading or new_heading == old_heading:
+            continue
+        pattern = rf"(?m)^##\s+{re.escape(old_heading)}\s*$"
+        target_content = re.sub(pattern, f"## {new_heading}", target_content, count=1)
+        annotated = re.sub(pattern, f"## {new_heading}", annotated, count=1)
+        replacements.append({"before": old_heading, "after": new_heading})
+    result["content"] = normalize_draft_markdown(target_content)
+    result["annotatedContent"] = normalize_draft_markdown(annotated)
+    result["contentBlocks"] = parse_content_blocks(result["content"])
+    result["outline"] = tistory_editorial_outline(result["content"], headings)
+    result["headingIndependenceRepairV2"] = {
+        "status": "rephrased" if replacements else "unchanged",
+        "similarityBefore": round(similarity_before * 100, 2),
+        "similarityAfter": round(platform_heading_similarity(parent_content, result["content"]) * 100, 2),
+        "replacements": replacements,
+    }
+    return result
+
+
 def strip_unplanned_faq_sections(markdown: str) -> str:
     """Remove model-added FAQ sections when Canonical ArticlePlan says zero.
 
@@ -19327,6 +19425,7 @@ def finalize_tistory_variant(
             str(target.get("annotatedContent") or target.get("content") or "")
         )
         target["content"] = strip_claim_markers(target["annotatedContent"])
+    target = ensure_tistory_heading_independence(parent, target)
     target["outline"] = tistory_editorial_outline(
         str(target.get("content") or ""),
         list(target.get("outline") or []),
@@ -19435,6 +19534,12 @@ def finalize_tistory_variant(
         raise ValueError(
             f"tistory_persisted_content_too_short:{persisted_visible}/{publishable_minimum}"
         )
+    final_heading_similarity = platform_heading_similarity(
+        str(parent.get("content") or ""),
+        str(target.get("content") or ""),
+    )
+    if final_heading_similarity >= 0.78:
+        raise ValueError(f"tistory_post_finalize_headings_too_similar:{final_heading_similarity:.4f}")
     manifest = target.get("imageManifest") if isinstance(target.get("imageManifest"), dict) else {}
     readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
     target["imageManifestReadiness"] = readiness
@@ -19470,6 +19575,7 @@ def finalize_tistory_variant(
         "publishableMinimumChars": publishable_minimum,
         "canonicalClaimCount": len(required_claim_ids),
         "faqCount": actual_faq_count,
+        "headingSimilarityToNaver": round(final_heading_similarity * 100, 2),
         "bodyImagePlacementCount": len(body_asset_ids),
         "representativeAssetId": representative_id,
         "repairs": unique(repairs),
@@ -19640,7 +19746,15 @@ def run_checks(draft: dict[str, Any]) -> dict[str, Any]:
             duplicate_matches.append({"id": post.get("id"), "title": post.get("title"), "score": score})
     highest_duplicate = max((float(item.get("score") or 0) for item in duplicate_matches), default=0.0)
     duplicate_status = "차단" if highest_duplicate >= 55 else ("주의" if duplicate_matches else "통과")
-    pattern_report = content_pattern_report(content, [post for post in posts if post.get("id") != draft.get("id")])
+    pattern_report = content_pattern_report(
+        content,
+        [post for post in posts if post.get("id") != draft.get("id")],
+        allowed_shared_sentences=[
+            str(item.get("canonicalStatement") or "")
+            for item in (draft.get("claimSpecs") or [])
+            if isinstance(item, dict) and str(item.get("canonicalStatement") or "").strip()
+        ],
+    )
     settings = config_data()
     guards = settings.get("guards") or {}
     source_count = len(sources)
