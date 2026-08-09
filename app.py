@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.53"
+APP_VERSION = "1.8.54"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -14089,6 +14089,21 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
     converted into a successful inspection merely because generation worked.
     """
     result = dict(asset)
+    # Revalidation must never carry an earlier pixel verdict into a new audit.
+    # If the vision provider is unavailable, the slot becomes a clean human
+    # hold instead of displaying stale topic scores or defects as current data.
+    for field in (
+        "actualDescription", "detectedSubjects", "semanticKeywords",
+        "dosageFormSeen", "containerTypeSeen", "topicalApplicationSeen",
+        "medicineProductVisible", "dosingDeviceSeen", "dosingActionVisible",
+        "beverageContainerVisible", "pregnancyTestResultVisible",
+        "cosmeticTreatmentSeen", "requiredObjectsSeen",
+        "requiredObjectsMissing", "forbiddenObjectsSeen",
+        "comparisonGroupsSeen", "topicFitScore", "ocrText", "visualDefects",
+        "actualAuditStatus", "actualAuditedAt", "visionAuditProvider",
+        "visionAuditModel", "visionAuditError", "auditReconciliations",
+    ):
+        result.pop(field, None)
     path = _image_local_path(result)
     if not path:
         result["actualAuditStatus"] = "inspection_unavailable"

@@ -5341,6 +5341,35 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(result["requiredObjectsMissing"], [])
         self.assertEqual(result["topicFitScore"], 0.95)
 
+    def test_unavailable_revalidation_clears_stale_pixel_audit_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "context.png"
+            path.write_bytes(b"pixel-placeholder")
+            stale = {
+                "file": "/media/context.png",
+                "actualDescription": "old unrelated scene",
+                "topicFitScore": 0.1,
+                "visualDefects": ["unrelated_scene"],
+                "requiredObjectsMissing": ["medicine product"],
+                "actualAuditStatus": "inspected",
+                "visionAuditError": "old error",
+            }
+            with patch.dict(
+                os.environ,
+                {"LAOZHANG_API_KEY": "", "BLOGFLOW_LAOZHANG_API_KEY": ""},
+                clear=False,
+            ), patch.object(app, "_image_local_path", return_value=path), patch.object(
+                app, "compute_perceptual_hash", return_value="sha:test"
+            ), patch.object(app, "config_data", return_value={"image": {"visionAuditEnabled": True}}):
+                result = app._vision_analyze_generated_image(stale)
+
+        self.assertEqual(result["actualAuditStatus"], "inspection_unavailable")
+        self.assertEqual(result["visionAuditError"], "not_configured")
+        self.assertNotIn("actualDescription", result)
+        self.assertNotIn("topicFitScore", result)
+        self.assertNotIn("visualDefects", result)
+        self.assertNotIn("requiredObjectsMissing", result)
+
     def test_generated_image_pixel_failure_gets_exactly_one_retry(self) -> None:
         first = {"id": "first", "status": "generated", "textFree": True}
         second = {"id": "second", "status": "generated", "textFree": True}
