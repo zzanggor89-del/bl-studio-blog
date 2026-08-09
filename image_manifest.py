@@ -388,10 +388,35 @@ def build_image_manifest_revision(
                 )
             )
             completed_status = candidate_status in COMPLETED_ASSET_STATUSES or recorded_human_approval
+            candidate_source_mode = _clean(candidate.get("sourceAssetMode")).lower()
+            candidate_production_mode = _clean(candidate.get("productionMode")).lower()
+            source_policy_mismatch = bool(
+                (
+                    source_mode == "direct_verified_product_asset"
+                    and (
+                        candidate_source_mode != "direct_verified_product_asset"
+                        or candidate.get("sourceAssetVerified") is not True
+                    )
+                )
+                or (
+                    candidate_source_mode
+                    and candidate_source_mode != source_mode
+                )
+            )
+            production_mode_mismatch = bool(
+                production_mode in {"direct_copy", "deterministic_composite"}
+                and candidate_production_mode != production_mode
+            )
             hard_reject = bool(
                 candidate.get("requiresRegeneration")
                 or _asset_status_is_rejected(candidate_status)
-            ) and not recorded_human_approval
+                or source_policy_mismatch
+                or production_mode_mismatch
+            ) and not (
+                recorded_human_approval
+                and not source_policy_mismatch
+                and not production_mode_mismatch
+            )
             audit_status = _clean(candidate.get("actualAuditStatus")).lower()
             human_approved = candidate_status == "approved" or recorded_human_approval
             audit_exempt = (
@@ -413,6 +438,11 @@ def build_image_manifest_revision(
             validation["generation"] = "failed" if hard_reject else "complete" if completed_status else candidate_status
             validation["visual"] = "human_hold" if human_hold else "passed" if not hard_reject else "failed"
             validation["placement"] = "passed" if hero or _clean(candidate.get("sectionId")) == _clean(raw.get("sectionId")) else "failed"
+            if source_policy_mismatch:
+                validation["source"] = "failed"
+                validation["issues"].append("source_asset_policy_mismatch")
+            if production_mode_mismatch:
+                validation["issues"].append("production_mode_mismatch")
             if human_hold:
                 validation["issues"].append("image_requires_human_visual_review")
                 if audit_required and audit_status != "inspected":

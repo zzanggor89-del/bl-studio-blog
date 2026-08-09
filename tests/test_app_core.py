@@ -6402,6 +6402,39 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertEqual(slot["selectedBinding"]["assetId"], "approved-context")
         self.assertEqual(slot["validation"]["visual"], "passed")
 
+    def test_context_asset_cannot_fill_verified_product_source_slot(self) -> None:
+        identity = app.build_product_identity_set(
+            "코푸시럽에스", "코푸시럽에스 확인",
+            [{
+                "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                "itemName": "코푸시럽에스",
+                "dosageForm": "시럽",
+                "referenceImageUrl": "https://example.test/official.png",
+            }],
+        )
+        manifest = app.build_image_manifest_revision(
+            article_id="source-policy", document_revision_id="doc",
+            identity_set=identity,
+            prompts=[{
+                "role": "representative", "slotId": "hero", "prompt": "공식 제품 대표",
+                "sourceAssetMode": "direct_verified_product_asset",
+                "sourceAssetVerified": True,
+                "sourceAsset": "https://example.test/official.png",
+            }],
+            assets=[{
+                "id": "generic-cover", "slotId": "hero", "role": "representative",
+                "status": "approved", "sourceAssetMode": "context_only",
+                "productionMode": "generated_scene",
+            }],
+            required_body_count=3,
+        )
+
+        slot = manifest["slots"][0]
+        self.assertEqual(slot["executionState"], "rejected")
+        self.assertIsNone(slot["selectedBinding"])
+        self.assertEqual(slot["validation"]["source"], "failed")
+        self.assertIn("source_asset_policy_mismatch", slot["validation"]["issues"])
+
     def test_generated_asset_without_pixel_audit_keeps_manifest_on_human_hold(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [
@@ -6452,6 +6485,9 @@ class ImageManifestRevisionTests(unittest.TestCase):
             assets=[{
                 "id": "official-asset", "slotId": "identity", "role": "detail",
                 "sectionId": "a", "status": "generated",
+                "sourceAssetMode": "direct_verified_product_asset",
+                "sourceAssetVerified": True,
+                "productionMode": "direct_copy",
             }],
             required_body_count=3,
         )
