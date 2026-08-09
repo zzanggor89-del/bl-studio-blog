@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.60"
+APP_VERSION = "1.8.61"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -7029,11 +7029,13 @@ def build_article_plan(
         "공식 원문을 다시 확인할 위치를 안내하며 끝낸다",
         "본문의 판단 기준을 한 문장으로 묶으며 끝낸다",
     )
-    # A random FAQ on every few articles was one of the strongest mechanical
-    # generation patterns.  FAQ is now topic-led: it appears only when the
-    # reviewed title/outline explicitly promises questions or an FAQ format.
+    # Every publishable article carries a compact FAQ contract, while the
+    # deterministic seed varies the count between three and four. Questions
+    # still have to be generated from the topic-specific ClaimSpecs; the
+    # contract never permits a platform rewrite to invent extra FAQ items.
     faq_signal = f"{title} {' '.join(planned_outline)}".lower()
-    faq_count = 3 if any(term in faq_signal for term in ("faq", "자주 묻", "질문", "궁금증", "q&a")) else 0
+    explicitly_question_led = any(term in faq_signal for term in ("faq", "자주 묻", "질문", "궁금증", "q&a"))
+    faq_count = 3 if explicitly_question_led else 3 + ((seed // 17) % 2)
     if str(platform).lower() == "tistory":
         platform_profile = {
             "primaryUserJob": "개념과 판단 기준을 이해해 나중에도 다시 참고한다",
@@ -10002,7 +10004,7 @@ def request_ai_draft(
         "sectionOrder": "빠른 답 → 체크리스트 → 실행 순서 → 예외·주의",
         "visualProfile": "한 섹션에서 한 메시지를 즉시 이해하는 이미지",
     }, ensure_ascii=False)
-    faq_count = max(0, min(3, int(plan.get("faqCount") or 0)))
+    faq_count = max(0, min(4, int(plan.get("faqCount") or 0)))
     length_spec = length_profile or content_length_profile("long")
     faq_rule = (
         f"본문 내용에서 자연스럽게 이어지는 FAQ를 정확히 {faq_count}개만 마지막에 둡니다. ## FAQ 아래에 ### Q1. 질문 형식으로 쓰고 각 질문 바로 다음에 빈칸이 아닌 답변을 둡니다. 질문과 답변은 이 글의 구체적인 내용이어야 합니다."
@@ -15681,7 +15683,7 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
     if exclude_faq:
         article_plan["faqCount"] = 0
     elif payload.get("faqCount") is not None:
-        article_plan["faqCount"] = max(0, min(3, int(payload.get("faqCount") or 0)))
+        article_plan["faqCount"] = max(0, min(4, int(payload.get("faqCount") or 0)))
     outline = list(article_plan["outline"])
     settings = config_data()
     content_profile = dict(settings.get("contentProfile") or {})
@@ -16358,13 +16360,20 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(variant, dict):
             continue
         platform_name = "tistory" if str(variant_name).lower() == "tistory" else "naver"
-        synced_variant = sync_platform_variant_images(saved, variant)
-        synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
-        synced_variant, variant_bundle = finalize_platform_evidence_contract(
-            synced_variant,
-            platform_name,
-            article_id=str(saved["id"]),
-        )
+        if platform_name == "tistory":
+            synced_variant, variant_bundle = finalize_tistory_variant(
+                saved,
+                variant,
+                article_id=str(saved["id"]),
+            )
+        else:
+            synced_variant = sync_platform_variant_images(saved, variant)
+            synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
+            synced_variant, variant_bundle = finalize_platform_evidence_contract(
+                synced_variant,
+                platform_name,
+                article_id=str(saved["id"]),
+            )
         append_source_review_warning(
             synced_variant,
             platform_name,
@@ -16909,7 +16918,14 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
                 continue
-            variant, variant_bundle = _attach_v3_contract(variant, platform, article_id=draft_id)
+            if str(platform).lower() == "tistory":
+                variant, variant_bundle = finalize_tistory_variant(
+                    draft,
+                    variant,
+                    article_id=draft_id,
+                )
+            else:
+                variant, variant_bundle = _attach_v3_contract(variant, platform, article_id=draft_id)
             _persist_v3_revision(draft_id, variant, variant_bundle, platform, shared_ledger=False)
             refreshed_variants[platform] = variant
         draft["platformVariants"] = refreshed_variants
@@ -16976,11 +16992,18 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
                 continue
-            variant, variant_bundle = finalize_platform_evidence_contract(
-                variant,
-                platform,
-                article_id=draft_id,
-            )
+            if str(platform).lower() == "tistory":
+                variant, variant_bundle = finalize_tistory_variant(
+                    draft,
+                    variant,
+                    article_id=draft_id,
+                )
+            else:
+                variant, variant_bundle = finalize_platform_evidence_contract(
+                    variant,
+                    platform,
+                    article_id=draft_id,
+                )
             variant_bundle = _merge_platform_audit_gate(variant, variant_bundle)
             variant["checks"] = run_checks(variant)
             _persist_v3_revision(draft_id, variant, variant_bundle, platform, shared_ledger=False)
@@ -17604,9 +17627,9 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         notify("tistory", "티스토리 독립 원고 구성과 최종 근거 검증 중")
         try:
             tistory_variant = generate_platform_variant(draft, "tistory", regenerate=True)
-            tistory_variant, tistory_bundle = finalize_platform_evidence_contract(
+            tistory_variant, tistory_bundle = finalize_tistory_variant(
+                draft,
                 tistory_variant,
-                "tistory",
                 article_id=str(draft.get("id") or ""),
             )
             tistory_blockers = final_contract_blockers(tistory_bundle)
@@ -18771,6 +18794,8 @@ def request_tistory_platform_rewrite(
         for claim_id in claim_ids
     ) or "- 명시 Claim ID 없음"
     tistory_policy = platform_policy("tistory")
+    article_plan = draft.get("articlePlan") if isinstance(draft.get("articlePlan"), dict) else {}
+    faq_count = int(article_plan.get("faqCount") or 0) if "faqCount" in article_plan else len(parse_legacy_faq(parent_content))
     minimum_chars = int(tistory_policy.minimum_chars)
     publishable_minimum_chars = publishable_content_minimum(tistory_policy.length_profile())
     target_min_chars = int(tistory_policy.target_min_chars)
@@ -18798,7 +18823,8 @@ def request_tistory_platform_rewrite(
 - 공백과 Markdown을 제외한 본문은 검증 최소 {minimum_chars}자보다 여유 있게 약 {generation_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
-- FAQ와 참고자료가 원문에 있으면 같은 근거 범위에서 유지하되 질문 표현은 새로 씁니다.
+- FAQ는 Canonical ArticlePlan에 따라 정확히 {faq_count}개만 작성합니다. 0개이면 FAQ·Q&A 문단을 만들지 않습니다.
+- FAQ가 있으면 같은 근거 범위에서 질문 표현만 새로 쓰고, 참고자료 URL은 그대로 유지합니다.
 - Markdown으로 작성하며 JSON 이외의 설명은 출력하지 않습니다.
 
 {{"title":"티스토리용 제목","content":"티스토리용 Markdown 원고"}}"""
@@ -18834,6 +18860,7 @@ def request_tistory_platform_rewrite(
         output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", normalized_content))
         missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
         unknown_claim_ids = sorted(output_claim_ids.difference(claim_ids))
+        actual_faq_count = len(parse_legacy_faq(normalized_content))
         body_similarity = platform_body_similarity(str(draft.get("content") or ""), normalized_content)
         issue_codes: list[str] = []
         if not title:
@@ -18846,6 +18873,8 @@ def request_tistory_platform_rewrite(
             issue_codes.append("missing_claim_ids")
         if unknown_claim_ids:
             issue_codes.append("unknown_claim_ids")
+        if actual_faq_count != faq_count:
+            issue_codes.append("faq_count_mismatch")
         if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
             issue_codes.append("too_similar")
         return {
@@ -18866,6 +18895,8 @@ def request_tistory_platform_rewrite(
                 "introParagraphCount": len(intro_paragraphs),
                 "missingClaimIds": missing_claim_ids,
                 "unknownClaimIds": unknown_claim_ids,
+                "faqCount": actual_faq_count,
+                "expectedFaqCount": faq_count,
             },
         }
 
@@ -18956,7 +18987,7 @@ def request_tistory_platform_rewrite(
             keyword=str(draft.get("keyword") or ""),
             title=str(current.get("title") or parent_title),
             outline=candidate_outline,
-            faq_count=len(draft.get("faq") or []),
+            faq_count=faq_count,
             evidence_catalog=dict(draft.get("evidenceCatalog") or {}),
             claim_specs=list(draft.get("claimSpecs") or []),
         )
@@ -18973,8 +19004,9 @@ def request_tistory_platform_rewrite(
         return result
 
     distinct_blueprint = (
-        "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
-        "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요."
+        "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문"
+        + ("→FAQ 순으로 " if faq_count else "→마무리 순으로 ")
+        + "H2 순서를 완전히 재설계하세요. 원문 문장을 복사하지 말고 각 Claim을 새 문단에서 설명하되 Claim ID와 URL만 보존하세요."
     )
     attempts: list[dict[str, Any]] = []
     repair_reasons: list[str] = []
@@ -19057,6 +19089,10 @@ def request_tistory_platform_rewrite(
             )
         if "unknown_claim_ids" in issue_codes:
             repair_instructions.append("계약에 없는 Claim 표식은 모두 제거하고 제공된 짧은 별칭만 사용하세요.")
+        if "faq_count_mismatch" in issue_codes:
+            repair_instructions.append(
+                f"FAQ는 정확히 {faq_count}개만 남기세요. 0개이면 FAQ 제목과 모든 Q&A 문단을 제거하세요."
+            )
         if "too_similar" in issue_codes:
             repair_instructions.append(distinct_blueprint)
         extra_instruction = "\n".join(repair_instructions)
@@ -19081,6 +19117,316 @@ def request_tistory_platform_rewrite(
     rewrite["providerAttempts"] = sum(int(attempt.get("providerAttempts") or 1) for attempt in attempts)
     rewrite["repairReasons"] = unique(repair_reasons)
     return rewrite
+
+
+def tistory_editorial_outline(content: str, fallback: list[str] | None = None) -> list[str]:
+    """Return the Tistory-owned H2 outline from the actual final prose.
+
+    Evidence is shared with the parent article, but editorial headings are not.
+    Persisting the parent outline here caused the final evidence repair to rename
+    every Tistory heading back to its Naver counterpart.
+    """
+    excluded = re.compile(r"(?:faq|자주\s*묻|참고\s*자료|출처|태그|관련\s*글|함께\s*보면)", re.I)
+    headings = [
+        re.sub(r"\s+", " ", match.group(1)).strip()
+        for line in str(content or "").replace("\r\n", "\n").splitlines()
+        if (match := re.match(r"^##\s+(.+?)\s*$", line.strip()))
+        and not excluded.search(match.group(1))
+    ]
+    return clean_article_outline(headings) or clean_article_outline(fallback or [])
+
+
+def strip_unplanned_faq_sections(markdown: str) -> str:
+    """Remove model-added FAQ sections when Canonical ArticlePlan says zero.
+
+    The canonical plan, not a platform rewrite, owns whether FAQ exists.  This
+    removes the whole H2 section while leaving the following H2 section intact.
+    """
+    lines = str(markdown or "").replace("\r\n", "\n").splitlines()
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        heading = re.match(r"^##\s+(.+?)\s*$", line.strip())
+        if heading:
+            if re.search(r"(?:faq|자주\s*묻)", heading.group(1), re.I):
+                skipping = True
+                continue
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return normalize_draft_markdown("\n".join(kept))
+
+
+def request_tistory_post_finalize_expansion(
+    parent: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    missing_chars: int,
+) -> dict[str, Any] | None:
+    """Expand only weak Tistory sections after deterministic claim repair.
+
+    This is deliberately separate from the full platform rewrite.  It uses the
+    current Tistory headings and the parent's immutable ClaimSpecs, so a final
+    evidence repair cannot silently turn a previously valid 2,400+ character
+    projection into a saved short article.
+    """
+    api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
+    if not api_key:
+        return None
+    base_url = (
+        os.environ.get("DEEPSEEK_BASE_URL")
+        or os.environ.get("BLOGFLOW_DEEPSEEK_BASE_URL")
+        or "https://api.deepseek.com"
+    ).rstrip("/")
+    annotated = str(variant.get("annotatedContent") or variant.get("content") or "")
+    claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", str(parent.get("annotatedContent") or "")))
+    if not claim_ids:
+        claim_ids = unique([
+            str(item.get("claimId") or "").strip()
+            for item in (parent.get("claimSpecs") or variant.get("claimSpecs") or [])
+            if isinstance(item, dict) and str(item.get("claimId") or "").strip()
+        ])
+    aliases = {claim_id: f"C{index:02d}" for index, claim_id in enumerate(claim_ids, start=1)}
+    alias_content = annotated
+    for claim_id, alias in aliases.items():
+        alias_content = alias_content.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
+    specs = {
+        str(item.get("claimId") or ""): item
+        for item in (parent.get("claimSpecs") or variant.get("claimSpecs") or [])
+        if isinstance(item, dict) and str(item.get("claimId") or "")
+    }
+    claim_contract = "\n".join(
+        f"- [[{aliases[claim_id]}]]: {str((specs.get(claim_id) or {}).get('canonicalStatement') or '').strip() or '승인된 같은 Claim 문장'}"
+        for claim_id in claim_ids
+    ) or "- 추가 가능한 사실 Claim 없음"
+    outline = tistory_editorial_outline(alias_content, list(variant.get("outline") or []))
+    if not outline:
+        return None
+    evidence_sources = [
+        dict(item)
+        for item in sources_for_ai(parent.get("sources") or variant.get("sources") or [], limit=30)
+        if isinstance(item, dict)
+    ]
+    source_text = "\n".join(
+        f"- {item.get('title') or '자료'}\n  요약: {str(item.get('summary') or item.get('excerpt') or '')[:1800]}"
+        for item in evidence_sources
+    ) or "- 추가 가능한 사실 근거 없음"
+    expansion = request_ai_section_additions(
+        api_key=api_key,
+        base_url=base_url,
+        model=DEEPSEEK_FLASH_MODEL,
+        keyword=str(parent.get("keyword") or variant.get("keyword") or ""),
+        title=str(variant.get("title") or ""),
+        content=alias_content,
+        outline=outline,
+        source_text=source_text,
+        sources=evidence_sources,
+        claim_spec_contract=claim_contract,
+        missing_chars=max(1, int(missing_chars or 0)),
+        timeout=100,
+        claim_marker_format="alias",
+    )
+    if not expansion:
+        return None
+    expanded = str(expansion.get("content") or "")
+    for claim_id, alias in aliases.items():
+        expanded = re.sub(
+            rf"\[{{1,2}}\s*{re.escape(alias)}\s*\]{{1,2}}",
+            f"〔C:{claim_id}〕",
+            expanded,
+            flags=re.I,
+        )
+    plan = variant.get("articlePlan") if isinstance(variant.get("articlePlan"), dict) else {}
+    faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(expanded))
+    repaired, claim_repairs = repair_invalid_claims_from_specs(
+        expanded,
+        keyword=str(parent.get("keyword") or variant.get("keyword") or ""),
+        title=str(variant.get("title") or ""),
+        outline=outline,
+        faq_count=faq_count,
+        evidence_catalog=dict(parent.get("evidenceCatalog") or variant.get("evidenceCatalog") or {}),
+        claim_specs=list(parent.get("claimSpecs") or variant.get("claimSpecs") or []),
+    )
+    usage = {
+        "inputTokens": int(expansion.get("inputTokens") or 0),
+        "outputTokens": int(expansion.get("outputTokens") or 0),
+        "cacheHitTokens": 0,
+        "cacheMissTokens": int(expansion.get("inputTokens") or 0),
+        "reasoningTokens": 0,
+    }
+    return {
+        "annotatedContent": repaired,
+        "content": strip_claim_markers(repaired),
+        "usage": usage,
+        "cost": deepseek_cost_usd(DEEPSEEK_FLASH_MODEL, usage),
+        "providerAttempts": int(expansion.get("providerAttempts") or 1),
+        "sectionCount": int(expansion.get("sectionCount") or 0),
+        "claimRepairReasons": list(claim_repairs),
+    }
+
+
+def _merge_tistory_expansion_usage(target: dict[str, Any], expansion: dict[str, Any]) -> None:
+    ai = dict(target.get("ai") or {})
+    usage = expansion.get("usage") if isinstance(expansion.get("usage"), dict) else {}
+    for key in ("inputTokens", "outputTokens", "cacheHitTokens", "cacheMissTokens", "reasoningTokens"):
+        ai[key] = int(ai.get(key) or 0) + int(usage.get(key) or 0)
+    added_cost = float(expansion.get("cost") or 0)
+    ai["cost"] = round(float(ai.get("cost") or 0) + added_cost, 8)
+    ai["estimatedCostUsd"] = round(float(ai.get("estimatedCostUsd") or 0) + added_cost, 8)
+    ai["providerAttempts"] = int(ai.get("providerAttempts") or 0) + int(expansion.get("providerAttempts") or 1)
+    ai["repairReasons"] = unique([
+        *(ai.get("repairReasons") or []),
+        "post_finalize_focused_section_expansion",
+        *(expansion.get("claimRepairReasons") or []),
+    ])
+    target["ai"] = ai
+
+
+def finalize_tistory_variant(
+    parent: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    article_id: str = "",
+    allow_focused_expansion: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create the one persistable Tistory projection from Canonical IR.
+
+    Order is intentional: evidence repair -> post-transform length/claim
+    validation -> focused expansion when needed -> image remap -> final V3
+    bundle.  No caller may persist an intermediate platform projection.
+    """
+    target = dict(variant)
+    target["platform"] = "tistory"
+    target["parentId"] = target.get("parentId") or parent.get("id") or article_id
+    for key in ("sources", "evidenceCatalog", "claimSpecs", "articlePlan", "lengthProfile"):
+        if not target.get(key) and parent.get(key):
+            target[key] = copy.deepcopy(parent.get(key))
+    plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
+    faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(str(target.get("content") or "")))
+    if faq_count == 0:
+        target["annotatedContent"] = strip_unplanned_faq_sections(
+            str(target.get("annotatedContent") or target.get("content") or "")
+        )
+        target["content"] = strip_claim_markers(target["annotatedContent"])
+    target["outline"] = tistory_editorial_outline(
+        str(target.get("content") or ""),
+        list(target.get("outline") or []),
+    )
+    target, bundle = finalize_platform_evidence_contract(
+        target,
+        "tistory",
+        article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+    )
+    repairs: list[str] = []
+    length_profile = target.get("lengthProfile") if isinstance(target.get("lengthProfile"), dict) else platform_policy("tistory").length_profile()
+    publishable_minimum = publishable_content_minimum(length_profile)
+    for _ in range(2):
+        visible = markdown_visible_char_count(str(target.get("content") or ""))
+        if not publishable_minimum or visible >= publishable_minimum:
+            break
+        if not allow_focused_expansion:
+            break
+        expansion = request_tistory_post_finalize_expansion(
+            parent,
+            target,
+            missing_chars=publishable_minimum - visible,
+        )
+        if not expansion:
+            break
+        target["annotatedContent"] = str(expansion.get("annotatedContent") or "")
+        target["content"] = str(expansion.get("content") or "")
+        target["contentBlocks"] = parse_content_blocks(target["content"])
+        target["outline"] = tistory_editorial_outline(target["content"], list(target.get("outline") or []))
+        _merge_tistory_expansion_usage(target, expansion)
+        repairs.append("focused_section_expansion")
+        target, bundle = finalize_platform_evidence_contract(
+            target,
+            "tistory",
+            article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+        )
+    final_visible = markdown_visible_char_count(str(target.get("content") or ""))
+    if publishable_minimum and final_visible < publishable_minimum:
+        raise ValueError(
+            f"tistory_post_finalize_content_too_short:{final_visible}/{publishable_minimum}"
+        )
+    required_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(parent.get("annotatedContent") or "")))
+    final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
+    missing_claim_ids = sorted(required_claim_ids.difference(final_claim_ids))
+    if missing_claim_ids:
+        raise ValueError("tistory_post_finalize_missing_claim_ids:" + ",".join(missing_claim_ids))
+    actual_faq_count = len(parse_legacy_faq(str(target.get("annotatedContent") or target.get("content") or "")))
+    if actual_faq_count != faq_count:
+        raise ValueError(f"tistory_post_finalize_faq_count_mismatch:{actual_faq_count}/{faq_count}")
+    current_similarity = platform_body_similarity(
+        str(parent.get("content") or ""),
+        str(target.get("content") or ""),
+    )
+    if current_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
+        raise ValueError(f"tistory_post_finalize_too_similar:{current_similarity:.4f}")
+    target["similarityToNaver"] = round(current_similarity * 100, 2)
+    independence = dict(target.get("platformIndependenceAudit") or {})
+    independence.update({
+        "failures": [],
+        "bodySimilarity": round(current_similarity * 100, 2),
+        "limit": round(PLATFORM_BODY_SIMILARITY_LIMIT * 100, 2),
+        "mode": "independent_claim_projection",
+    })
+    target["platformIndependenceAudit"] = independence
+
+    # Reproject the immutable shared assets only after the final Tistory
+    # document has stable section IDs, then rebuild the contract once more.
+    target = sync_platform_variant_images(parent, target)
+    target["outline"] = tistory_editorial_outline(target.get("content") or "", list(target.get("outline") or []))
+    target, bundle = _attach_v3_contract(
+        target,
+        "tistory",
+        article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+    )
+    persisted_visible = markdown_visible_char_count(str(target.get("content") or ""))
+    if publishable_minimum and persisted_visible < publishable_minimum:
+        raise ValueError(
+            f"tistory_persisted_content_too_short:{persisted_visible}/{publishable_minimum}"
+        )
+    manifest = target.get("imageManifest") if isinstance(target.get("imageManifest"), dict) else {}
+    readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
+    target["imageManifestReadiness"] = readiness
+    body_asset_ids = [
+        str((slot.get("selectedBinding") or {}).get("assetId") or "").strip()
+        for slot in (manifest.get("slots") or [])
+        if isinstance(slot, dict) and str(slot.get("layoutRole") or "") != "hero"
+        and str((slot.get("selectedBinding") or {}).get("assetId") or "").strip()
+    ]
+    placement_ids = {
+        str(item.get("assetId") or "")
+        for item in (bundle.get("imagePlacements") or [])
+        if isinstance(item, dict) and str(item.get("assetId") or "")
+    }
+    missing_body_assets = [asset_id for asset_id in body_asset_ids if asset_id not in placement_ids]
+    orphan_body_assets = [
+        str(item.get("assetId") or "")
+        for item in ((bundle.get("qualityGateV2") or {}).get("manualHolds") or [])
+        if isinstance(item, dict) and str(item.get("code") or "") == "orphan_image_placement"
+    ]
+    if body_asset_ids and (len(body_asset_ids) < 3 or missing_body_assets or orphan_body_assets):
+        raise ValueError(
+            "tistory_post_finalize_image_placements_incomplete:"
+            + f"{len(placement_ids)}/{len(body_asset_ids)}"
+            + (":" + ",".join(unique([*missing_body_assets, *orphan_body_assets])) if missing_body_assets or orphan_body_assets else "")
+        )
+    representative_id = image_manifest_representative_asset_id(manifest) if manifest else ""
+    if representative_id and str(target.get("representativeAssetId") or "") != representative_id:
+        raise ValueError("tistory_post_finalize_representative_mismatch")
+    target["postFinalizeValidationV2"] = {
+        "status": "passed",
+        "visibleChars": persisted_visible,
+        "publishableMinimumChars": publishable_minimum,
+        "canonicalClaimCount": len(required_claim_ids),
+        "faqCount": actual_faq_count,
+        "bodyImagePlacementCount": len(body_asset_ids),
+        "representativeAssetId": representative_id,
+        "repairs": unique(repairs),
+    }
+    return target, bundle
 
 
 def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: bool = False) -> dict[str, Any]:
@@ -19133,7 +19479,7 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
         "generationMode": "canonical-claims-platform-rewrite",
         "sourceMode": "evidence-catalog-claim-spec",
         "canonicalDocumentId": canonical_document_id,
-        "outline": draft.get("outline") or [],
+        "outline": tistory_editorial_outline(content, list(draft.get("outline") or [])),
         "faq": draft.get("faq") or [],
         "tags": draft.get("tags") or [],
         "metaDescription": draft.get("metaDescription") or build_meta_description(
@@ -19189,10 +19535,9 @@ def save_platform_variant(draft_id: str, platform: str, regenerate: bool = False
     if not parent:
         raise ValueError("티스토리용으로 재구성할 저장 글을 찾지 못했습니다.")
     variant = generate_platform_variant(parent, platform, regenerate)
-    variant = sync_platform_variant_images(parent, variant)
-    variant, variant_bundle = finalize_platform_evidence_contract(
+    variant, variant_bundle = finalize_tistory_variant(
+        parent,
         variant,
-        platform,
         article_id=draft_id,
     )
     variant_blockers = final_contract_blockers(variant_bundle)
@@ -19278,15 +19623,70 @@ def run_checks(draft: dict[str, Any]) -> dict[str, Any]:
         if ymyl_official_status == "차단"
         else f"사용 가능한 최신 공식 근거 {quality['officialEvidenceCount']}건"
     )
-    document_claims = [
-        item for item in ((draft.get("document") or {}).get("claims") or [])
-        if isinstance(item, dict)
+    # V3 ClaimLedger is authoritative.  The legacy ``document.claims`` model
+    # remains readable only for drafts that have never been upgraded; mixing
+    # both models produced false numeric blocks after the V3 evidence contract
+    # had already passed.
+    authoritative_ledger = next(
+        (
+            draft.get(key)
+            for key in ("claimLedgerV3", "claimLedgerV2")
+            if isinstance(draft.get(key), dict) and isinstance(draft.get(key, {}).get("claims"), list)
+        ),
+        None,
+    )
+    authoritative_document = next(
+        (
+            draft.get(key)
+            for key in ("documentV3", "documentV2")
+            if isinstance(draft.get(key), dict) and isinstance(draft.get(key, {}).get("blocks"), list)
+        ),
+        None,
+    )
+    if authoritative_ledger is not None:
+        document_claims = [
+            item for item in (authoritative_ledger.get("claims") or [])
+            if isinstance(item, dict)
+        ]
+    else:
+        document_claims = [
+            item for item in ((draft.get("document") or {}).get("claims") or [])
+            if isinstance(item, dict)
+        ]
+    unlinked_claims = [
+        item for item in document_claims
+        if str(item.get("status") or "") not in {"supported", "deprecated"}
+        or not (item.get("sourceIds") or item.get("evidenceIds"))
     ]
-    unlinked_claims = [item for item in document_claims if not item.get("sourceIds")]
     claim_integrity_status = "확인 필요" if unlinked_claims else "통과"
-    document_audit = audit_document_contract(draft.get("document") if isinstance(draft.get("document"), dict) else {})
+    if authoritative_document is not None and authoritative_ledger is not None:
+        v3_document_audit = audit_article_document(authoritative_document, authoritative_ledger)
+        document_audit = {
+            "issues": unique([
+                str(item.get("code") or "document_contract_failure")
+                for item in (v3_document_audit.get("hardFailures") or [])
+                if isinstance(item, dict)
+            ]),
+            "warnings": unique([
+                str(item.get("code") or "document_contract_warning")
+                for item in (v3_document_audit.get("warnings") or [])
+                if isinstance(item, dict)
+            ]),
+            "blockCount": len(authoritative_document.get("blocks") or []),
+            "sectionCount": len(authoritative_document.get("sections") or []),
+            "source": "documentV3_claimLedgerV3",
+        }
+    else:
+        document_audit = audit_document_contract(
+            draft.get("document") if isinstance(draft.get("document"), dict) else {}
+        )
+        document_audit["source"] = "legacy_document"
     numeric_claims = [item for item in document_claims if item.get("claimType") == "numeric_fact"]
-    unsupported_numeric_claims = [item for item in numeric_claims if not item.get("sourceIds")]
+    unsupported_numeric_claims = [
+        item for item in numeric_claims
+        if str(item.get("status") or "") not in {"supported", "deprecated"}
+        or not (item.get("sourceIds") or item.get("evidenceIds"))
+    ]
     topic_is_ymyl = is_ymyl_topic(str(draft.get("keyword") or ""), str(draft.get("intent") or ""), content)
     numeric_ledger_status = "차단" if topic_is_ymyl and unsupported_numeric_claims else ("확인 필요" if unsupported_numeric_claims else "통과")
     numeric_ledger_detail = (
@@ -21157,20 +21557,27 @@ class AppHandler(BaseHTTPRequestHandler):
                     if platform == "tistory":
                         variant = (current_post.get("platformVariants") or {}).get("tistory")
                         if isinstance(variant, dict):
-                            synced_variant = sync_platform_variant_images(current_post, variant)
                             current_draft = {
-                                **synced_variant,
+                                **variant,
                                 "id": draft_id,
                                 "parentId": draft_id,
-                                "sources": synced_variant.get("sources") or current_post.get("sources") or [],
+                                "sources": variant.get("sources") or current_post.get("sources") or [],
                             }
                     current_draft = sanitize_nonpublic_citations_in_draft(current_draft)
                     current_draft = ensure_draft_internal_links(current_draft, platform)
-                    refreshed_draft, refreshed_bundle = _attach_v3_contract(
-                        current_draft,
-                        platform,
-                        article_id=draft_id,
-                    )
+                    if platform == "tistory" and isinstance((current_post.get("platformVariants") or {}).get("tistory"), dict):
+                        refreshed_draft, refreshed_bundle = finalize_tistory_variant(
+                            current_post,
+                            current_draft,
+                            article_id=draft_id,
+                            allow_focused_expansion=False,
+                        )
+                    else:
+                        refreshed_draft, refreshed_bundle = _attach_v3_contract(
+                            current_draft,
+                            platform,
+                            article_id=draft_id,
+                        )
                     _persist_v3_revision(
                         draft_id,
                         refreshed_draft,

@@ -463,7 +463,7 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertTrue(plan.get("uniqueContribution"))
         self.assertIn("고혈압", plan["uniqueContribution"])
 
-    def test_faq_is_topic_led_instead_of_randomly_added(self) -> None:
+    def test_faq_contract_requires_three_or_four_topic_specific_items(self) -> None:
         ordinary = app.build_article_plan(
             "건강",
             "정보형",
@@ -476,7 +476,7 @@ class LocalApplicationTests(unittest.TestCase):
             title="건강 기록에서 자주 묻는 질문",
             outline=["기록을 시작하는 순서", "자주 묻는 질문"],
         )
-        self.assertEqual(ordinary["faqCount"], 0)
+        self.assertIn(ordinary["faqCount"], {3, 4})
         self.assertEqual(question_led["faqCount"], 3)
 
     def test_editor_package_places_related_posts_after_faq(self) -> None:
@@ -2966,12 +2966,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("### Q3.", repaired)
         self.assertEqual(app.draft_content_quality_issues(repaired), [])
 
-    def test_article_plan_rotates_structure_and_makes_faq_optional(self) -> None:
+    def test_article_plan_rotates_structure_and_faq_count(self) -> None:
         plans = [app.build_article_plan(f"건강 정보 {index}", "정보형", title=f"확인 {index}") for index in range(20)]
         self.assertGreaterEqual(len({plan["format"] for plan in plans}), 2)
         self.assertGreaterEqual(len({tuple(plan["outline"]) for plan in plans}), 2)
-        self.assertIn(0, {plan["faqCount"] for plan in plans})
-        self.assertTrue(any(plan["faqCount"] > 0 for plan in plans))
+        self.assertEqual({plan["faqCount"] for plan in plans}, {3, 4})
 
     def test_generic_outline_is_detected_and_topic_fallback_is_specific(self) -> None:
         generic = ["많이 헷갈리는 설명", "확인 가능한 사실", "자료만으로 단정하기 어려운 부분", "정보를 다시 확인하는 방법"]
@@ -3433,7 +3432,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
     def test_draft_save_refreshes_platform_variants_after_manifest_activation(self) -> None:
         source = inspect.getsource(app.save_draft_record)
         activation = source.index("activate_ready_manifest_from_lineage")
-        variant_sync = source.index("sync_platform_variant_images(saved, variant)")
+        variant_sync = source.index("finalize_tistory_variant")
         variant_persist = source.index("shared_ledger=False")
         self.assertLess(activation, variant_sync)
         self.assertLess(variant_sync, variant_persist)
@@ -6710,6 +6709,169 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             variant["canonicalDocumentId"],
             draft["documentV3"]["documentId"],
         )
+        self.assertEqual(variant["outline"], ["먼저 살펴볼 기준"])
+        self.assertNotEqual(variant["outline"], draft["outline"])
+
+    def test_post_finalize_short_tistory_projection_uses_focused_expansion(self) -> None:
+        parent = self._draft()
+        claim_id = parent["claimSpecs"][0]["claimId"]
+        variant = {
+            "id": "canonical-parent:tistory",
+            "parentId": "canonical-parent",
+            "platform": "tistory",
+            "keyword": parent["keyword"],
+            "title": "독립 제목",
+            "content": "도입 문단입니다.\n\n## 독립 목차\n\n짧은 본문입니다.",
+            "annotatedContent": f"도입 문단입니다.\n\n## 독립 목차\n\n짧은 본문입니다. 〔C:{claim_id}〕",
+            "outline": ["독립 목차"],
+            "articlePlan": {"faqCount": 0},
+            "lengthProfile": app.platform_policy("tistory").length_profile(),
+            "platformVariantPolicy": "canonical_claims_independent_projection",
+            "ai": {"provider": "DeepSeek", "providerAttempts": 1, "cost": 0.0001},
+        }
+        expanded_content = "도입 문단입니다.\n\n## 독립 목차\n\n" + ("보완 문장입니다. " * 310) + f"〔C:{claim_id}〕"
+        expansion = {
+            "annotatedContent": expanded_content,
+            "content": expanded_content,
+            "usage": {"inputTokens": 20, "outputTokens": 30},
+            "cost": 0.0002,
+            "providerAttempts": 1,
+            "sectionCount": 1,
+            "claimRepairReasons": [],
+        }
+
+        def unchanged(target, _platform, *, article_id=""):
+            value = dict(target)
+            value["documentV3"] = {"blocks": [], "sections": []}
+            return value, {"imagePlacements": [], "qualityGateV2": {"hardFailures": []}}
+
+        with (
+            patch.object(app, "finalize_platform_evidence_contract", side_effect=unchanged),
+            patch.object(app, "request_tistory_post_finalize_expansion", return_value=expansion) as focused,
+            patch.object(app, "_attach_v3_contract", side_effect=unchanged),
+        ):
+            finalized, _bundle = app.finalize_tistory_variant(parent, variant, article_id=parent["id"])
+
+        self.assertEqual(focused.call_count, 1)
+        self.assertGreaterEqual(finalized["postFinalizeValidationV2"]["visibleChars"], 2400)
+        self.assertEqual(finalized["outline"], ["독립 목차"])
+        self.assertIn("focused_section_expansion", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertEqual(finalized["ai"]["providerAttempts"], 2)
+
+    def test_post_finalize_short_tistory_projection_is_never_saved_as_success(self) -> None:
+        parent = self._draft()
+        variant = {
+            "platform": "tistory",
+            "keyword": parent["keyword"],
+            "title": "독립 제목",
+            "content": "## 독립 목차\n\n짧은 본문",
+            "annotatedContent": "## 독립 목차\n\n짧은 본문",
+            "outline": ["독립 목차"],
+            "articlePlan": {"faqCount": 0},
+            "lengthProfile": app.platform_policy("tistory").length_profile(),
+        }
+
+        def unchanged(target, _platform, *, article_id=""):
+            return dict(target), {"imagePlacements": [], "qualityGateV2": {"hardFailures": []}}
+
+        with (
+            patch.object(app, "finalize_platform_evidence_contract", side_effect=unchanged),
+            patch.object(app, "request_tistory_post_finalize_expansion", return_value=None),
+        ):
+            with self.assertRaisesRegex(ValueError, "tistory_post_finalize_content_too_short"):
+                app.finalize_tistory_variant(parent, variant, article_id=parent["id"])
+
+    def test_post_finalize_rebuilds_all_three_tistory_body_image_placements(self) -> None:
+        parent = self._draft()
+        claim_id = parent["claimSpecs"][0]["claimId"]
+        source_section_id = parent["documentV3"]["sections"][0]["sectionId"]
+        parent["generatedImages"] = [{
+            "assetId": "cover",
+            "id": "cover",
+            "role": "representative",
+            "assetRole": "representative",
+            "approved": True,
+            "status": "approved",
+            "actualDescription": "정보형 대표 카드",
+            "topicFitScore": 0.9,
+        }] + [{
+            "assetId": f"body-{index}",
+            "id": f"body-{index}",
+            "role": "context",
+            "assetRole": "common-topic-image",
+            "sectionId": source_section_id,
+            "approved": True,
+            "status": "approved",
+            "actualDescription": f"공식 안내 확인 장면 {index}",
+            "topicFitScore": 0.9,
+        } for index in range(3)]
+        parent["representativeAssetId"] = "cover"
+        parent["imageManifest"] = {
+            "manifestRevisionId": "manifest-ready",
+            "state": "ready",
+            "slots": [{
+                "slotId": "hero",
+                "layoutRole": "hero",
+                "selectedBinding": {"assetId": "cover"},
+            }] + [{
+                "slotId": f"body-slot-{index}",
+                "layoutRole": "body",
+                "sectionId": source_section_id,
+                "selectedBinding": {"assetId": f"body-{index}"},
+            } for index in range(3)],
+        }
+        variant = {
+            "id": "canonical-parent:tistory",
+            "parentId": parent["id"],
+            "platform": "tistory",
+            "keyword": parent["keyword"],
+            "title": "공식 안내를 새 흐름으로 읽는 기준",
+            "content": "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 먼저 읽을 항목\n\n공식 안내 범위를 확인합니다.",
+            "annotatedContent": f"도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 먼저 읽을 항목\n\n공식 안내 범위를 확인합니다. 〔C:{claim_id}〕",
+            "outline": ["먼저 읽을 항목"],
+            "sources": parent["sources"],
+            "evidenceCatalog": parent["evidenceCatalog"],
+            "claimSpecs": parent["claimSpecs"],
+            "articlePlan": {"faqCount": 0},
+            "lengthProfile": app.platform_policy("tistory").length_profile(),
+        }
+        with patch.object(app, "publishable_content_minimum", return_value=0):
+            finalized, bundle = app.finalize_tistory_variant(parent, variant, article_id=parent["id"])
+
+        placements = {item["assetId"]: item for item in bundle["imagePlacements"]}
+        self.assertEqual(set(placements), {"body-0", "body-1", "body-2"})
+        self.assertTrue(all(item.get("platformRewriteRemapped") for item in placements.values()))
+        self.assertEqual(finalized["representativeAssetId"], "cover")
+        self.assertEqual(finalized["postFinalizeValidationV2"]["bodyImagePlacementCount"], 3)
+        orphan_holds = [
+            item for item in (bundle["qualityGateV2"].get("manualHolds") or [])
+            if item.get("code") == "orphan_image_placement"
+        ]
+        self.assertEqual(orphan_holds, [])
+
+    def test_run_checks_prefers_v3_claim_ledger_over_stale_legacy_numeric_claims(self) -> None:
+        draft = self._draft()
+        draft["content"] = "## 확인\n" + ("공식 안내를 확인합니다. " * 170)
+        draft["lengthProfile"] = app.platform_policy("tistory").length_profile()
+        draft["document"] = {
+            "claims": [{"claimType": "numeric_fact", "status": "unlinked", "sourceIds": []}],
+            "blocks": [],
+            "sections": [],
+        }
+        draft["claimLedgerV2"] = {
+            "claims": [{
+                "claimId": "clm-supported",
+                "claimType": "numeric_fact",
+                "status": "supported",
+                "sourceIds": ["src-official"],
+                "evidenceIds": ["ev-official"],
+            }],
+            "evidenceItems": [],
+        }
+        report = app.run_checks(draft)
+        numeric = next(item for item in report["checks"] if item.get("key") == "numeric_ledger")
+        self.assertEqual(numeric["status"], "통과")
+        self.assertNotIn("근거가 연결되지 않은 수치 주장", numeric["detail"])
 
     def test_explicit_claim_ids_are_preserved_for_platform_validation(self) -> None:
         draft = self._draft()
@@ -6785,6 +6947,7 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         first_request = json.loads(request.call_args_list[0].args[0].data.decode("utf-8"))
         first_prompt = first_request["messages"][1]["content"]
         self.assertIn("[[C01]]", first_prompt)
+        self.assertIn("정확히 0개", first_prompt)
         self.assertNotIn(claim_id, first_prompt)
         second_request = json.loads(request.call_args_list[1].args[0].data.decode("utf-8"))
         second_prompt = second_request["messages"][1]["content"]
