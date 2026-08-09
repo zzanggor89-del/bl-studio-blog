@@ -3808,6 +3808,34 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("visible_text_in_text_free_asset", allowed["manualHolds"])
         self.assertIn("visible_text_in_text_free_asset", rejected["manualHolds"])
 
+    def test_verified_mfds_direct_copy_does_not_require_a_second_vision_description(self) -> None:
+        intent = "세비타비겔 공식 제품 원본 확인"
+        decision = image_fit_score({
+            "assetId": "mfds-product",
+            "sourceAssetMode": "direct_verified_product_asset",
+            "sourceAssetVerified": True,
+            "referenceUsage": "direct",
+            "productionMode": "direct_copy",
+            "referenceProvenance": "mfds",
+            "referenceImageUrls": ["https://nedrug.mfds.go.kr/product.jpg"],
+            "actualAuditStatus": "inspection_unavailable",
+            "semanticIntent": intent,
+            "subject": intent,
+            "scenePurpose": intent,
+        }, {
+            "assetId": "mfds-product",
+            "targetSectionId": "product-section",
+            "platformLayoutScore": 1.0,
+        }, {
+            "sectionId": "product-section",
+            "heading": intent,
+            "semanticIntent": intent,
+            "requiredClaimIds": [],
+        })
+
+        self.assertNotIn("actual_image_not_inspected", decision["manualHolds"])
+        self.assertEqual(decision["decision"], "reuse")
+
     def test_comparison_audit_reconciles_confirmed_pair_structure(self) -> None:
         result = app._reconcile_comparison_required_objects({
             "visualIntent": "comparison",
