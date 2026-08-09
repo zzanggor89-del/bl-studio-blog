@@ -356,7 +356,13 @@ def build_image_manifest_revision(
             asset_id = _clean(candidate.get("assetId") or candidate.get("id"))
             candidate_status = _clean(candidate.get("status") or "generated").lower()
             completed_status = candidate_status in {"generated", "approved", "validated"}
-            hard_reject = bool(candidate.get("requiresRegeneration") or candidate_status in {"failed", "error", "rejected"})
+            hard_reject = bool(
+                candidate.get("requiresRegeneration")
+                or candidate_status in {
+                    "failed", "error", "rejected", "rejected_after_pixel_audit",
+                    "cancelled", "canceled",
+                }
+            )
             human_hold = bool(
                 candidate.get("manualImageReviewRequired")
                 or _clean(candidate.get("actualAuditStatus")) in {"inspection_unavailable", "manual_review"}

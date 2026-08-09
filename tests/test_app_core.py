@@ -981,7 +981,7 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertIn(f"〔C:{specs[0]['claimId']}〕", repaired)
         self.assertIn("claim_block_regenerated_from_spec", issues)
 
-    def test_unmarked_unknown_numeric_block_remains_blocked(self) -> None:
+    def test_unmarked_unknown_numeric_block_is_regenerated_to_safe_evidence_template(self) -> None:
         catalog = app.build_evidence_catalog([{
             "title": "공식 용량 정보",
             "url": "https://example.com/drug-dose",
@@ -1000,9 +1000,10 @@ A1. 필요한 돌봄에 따라 다릅니다.
             evidence_catalog=catalog,
             claim_specs=[spec],
         )
-        self.assertIn("1.5mg", repaired)
+        self.assertNotIn("1.5mg", repaired)
+        self.assertIn("공식 허가자료", repaired)
         self.assertNotIn(f"〔C:{spec['claimId']}〕", repaired)
-        self.assertTrue(app.deterministic_claim_contract_issues(
+        self.assertFalse(app.deterministic_claim_contract_issues(
             repaired,
             keyword="의약품",
             title="용량 설명",
@@ -1916,6 +1917,80 @@ A1. 필요한 돌봄에 따라 다릅니다.
             claim_specs=[],
         )
         self.assertIn("high_risk_block_without_claim_id", issues)
+
+    def test_claim_repair_regenerates_unsupported_numeric_block_from_safe_template(self) -> None:
+        sources = [{
+            "title": "공식 복용 안내",
+            "url": "https://example.go.kr/drug",
+            "summary": "이 약은 하루 10mg 복용합니다.",
+            "official": True,
+            "type": "official",
+        }]
+        catalog = app.build_evidence_catalog(sources)
+        specs = app.build_claim_specs(catalog)
+        repaired, issues = app.repair_invalid_claims_from_specs(
+            "## 복용법\n\n이 약은 하루 15mg 복용합니다.",
+            keyword="의약품", title="의약품 복용 안내", outline=["복용법"], faq_count=0,
+            evidence_catalog=catalog, claim_specs=specs,
+        )
+        self.assertNotIn("15mg", repaired)
+        self.assertIn("공식 허가자료", repaired)
+        self.assertIn("unsupported_numeric_block_regenerated_from_evidence_template", issues)
+
+    def test_claim_repair_checks_paragraph_attached_directly_to_heading(self) -> None:
+        content = (
+            "## 상처 부위와 상태에 따른 선택 기준\n"
+            "헤르페스 연고를 고를 때 가장 먼저 살펴볼 것은 현재 수포의 진행 단계입니다. "
+            "전구증상 단계라면 아시클로버 연고를 바로 바르는 것이 도움이 될 수 있습니다. "
+            "이 시기에는 항바이러스제의 억제 효과를 가장 잘 활용할 수 있습니다."
+        )
+
+        repaired, issues = app.repair_invalid_claims_from_specs(
+            content,
+            keyword="아시클로버 연고",
+            title="아시클로버 연고 선택 기준",
+            outline=["상처 부위와 상태에 따른 선택 기준"],
+            faq_count=0,
+            evidence_catalog=app.build_evidence_catalog([]),
+            claim_specs=[],
+        )
+
+        self.assertIn("## 상처 부위와 상태에 따른 선택 기준", repaired)
+        self.assertNotIn("바로 바르는 것이 도움이", repaired)
+        self.assertIn("공식 허가자료", repaired)
+        self.assertIn(
+            "unsupported_high_risk_block_regenerated_from_evidence_template",
+            issues,
+        )
+
+    def test_final_platform_contract_repairs_block_level_evidence_failures(self) -> None:
+        sources = [{
+            "title": "공식 복용 안내",
+            "url": "https://example.go.kr/drug",
+            "summary": "이 약은 하루 10mg 복용합니다.",
+            "official": True,
+            "type": "official",
+        }]
+        draft = {
+            "id": "final-repair",
+            "keyword": "의약품",
+            "title": "의약품 복용 안내",
+            "outline": ["복용법"],
+            "articlePlan": {"faqCount": 0},
+            "sources": sources,
+            "content": "도입 문단입니다.\n\n## 복용법\n\n이 약은 하루 15mg 복용합니다.",
+            "annotatedContent": "도입 문단입니다.\n\n## 복용법\n\n이 약은 하루 15mg 복용합니다.",
+        }
+        repaired, bundle = app.finalize_platform_evidence_contract(draft, "naver", article_id="final-repair")
+        evidence_codes = {
+            str(item.get("code") or "")
+            for item in (bundle.get("qualityGateV2") or {}).get("hardFailures", [])
+            if isinstance(item, dict)
+        } & app.EVIDENCE_CONTRACT_FAILURE_CODES
+        self.assertEqual(evidence_codes, set())
+        self.assertNotIn("15mg", repaired["content"])
+        self.assertTrue(repaired["finalEvidenceValidationV2"]["attempted"])
+        self.assertEqual(repaired["finalEvidenceValidationV2"]["status"], "passed")
 
     def test_generate_draft_does_not_reprocess_validated_ai_candidate(self) -> None:
         headings = [
@@ -3325,7 +3400,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(prompt["intendedText"][0], "피나스테리드 vs 두타스테리드")
         self.assertEqual(prompt["intendedText"][1], "차이 · 효과 · 선택 기준")
-        self.assertIn("약병 하나만 놓인 미니멀 정물 카드로 만들지 않는다", prompt["prompt"])
+        self.assertIn("오른쪽 42%에는 핵심 피사체를 크게 배치", prompt["prompt"])
         self.assertIn("한국 성인의 현실적인 장면", prompt["prompt"])
         self.assertEqual(prompt["thumbnailSafeArea"]["canvasAspectRatio"], "1:1")
         self.assertEqual(prompt["thumbnailSafeArea"]["safeWidthPct"], 88)
@@ -3336,15 +3411,119 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("원본 자체가 1:1 정사각형", prompt["prompt"])
         self.assertIn("풀블리드", prompt["prompt"])
         self.assertIn("넓은 빈 여백을 만들지 않는다", prompt["prompt"])
-        self.assertIn("The Jamsil ExtraBold", prompt["prompt"])
-        self.assertIn("좁고 묵직하며 글줄이 반듯한 초굵은 한글 고딕체", prompt["prompt"])
-        self.assertIn("화면의 45~55%", prompt["prompt"])
-        self.assertIn("작은 카드 격자로 나열하지 않는다", prompt["prompt"])
-        self.assertIn("검증된 동일 계열 벡터 아이콘 세트가 없으면 하단 아이콘은 생략", prompt["prompt"])
+        self.assertEqual(prompt["renderer"], "deterministic_editorial_v3")
+        self.assertTrue(prompt["textFree"])
+        self.assertFalse(prompt["allowText"])
+        self.assertEqual(prompt["coverText"]["fontFamily"], "Noto Sans KR")
+        self.assertIn("결정론적 편집 렌더러", prompt["prompt"])
+        self.assertIn("한글·영문·숫자", prompt["prompt"])
         self.assertEqual(prompt["visibleTextBudget"]["maxTextGroups"], 2)
         self.assertFalse(prompt["visibleTextBudget"]["iconLabelsAllowed"])
         self.assertFalse(prompt["visibleTextBudget"]["smallCaptionsAllowed"])
         self.assertFalse(prompt["visibleTextBudget"]["unverifiedIconsAllowed"])
+
+    def test_representative_cover_composes_exact_korean_text_with_bundled_font(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir) / "media"
+            media_dir.mkdir()
+            raw_path = media_dir / "raw.png"
+            Image.new("RGB", (1024, 1024), (190, 225, 250)).save(raw_path)
+            payload = app.build_representative_image_prompt(
+                "세비타비겔",
+                "세비타비겔 사용법, 아침 저녁 중 언제 바르는 게 좋을까?",
+                [],
+            )
+            asset = {
+                "id": "cover-test",
+                "status": "generated",
+                "role": app.REPRESENTATIVE_IMAGE_ROLE,
+                "file": "/media/raw.png",
+            }
+            with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
+                app, "ASSETS_FILE", Path(temp_dir) / "assets.json",
+            ):
+                composed = app.compose_representative_cover(asset, payload)
+
+            output = Path(composed["localPath"])
+            self.assertTrue(output.is_file())
+            with Image.open(output) as rendered:
+                self.assertEqual(rendered.size, (1024, 1024))
+            self.assertTrue(composed["deterministicTextOverlay"])
+            self.assertEqual(composed["intendedText"][0], "세비타비겔")
+            self.assertEqual(composed["typographyRenderer"]["fontFamily"], "Noto Sans KR")
+            self.assertEqual(composed["backgroundAssetFile"], "/media/raw.png")
+            self.assertFalse(composed["textFree"])
+
+    def test_image_contract_rejects_representative_prompt_that_asks_provider_to_draw_text(self) -> None:
+        cover = app.build_representative_image_prompt("제로이드 선크림", "제로이드 선크림 사용법", [])
+        body = [
+            {"role": role, "prompt": f"{role} 장면을 구체적으로 보여준다."}
+            for role in ("context", "action", "decision")
+        ]
+        valid = app._image_prompt_contract_issues([cover, *body])
+        invalid_cover = {**cover, "textFree": False, "allowText": True}
+        invalid = app._image_prompt_contract_issues([invalid_cover, *body])
+
+        self.assertEqual(valid, [])
+        self.assertIn("대표 이미지 API 입력은 글자 없는 배경이어야 합니다.", invalid)
+
+    def test_verified_product_cover_is_composited_without_paid_image_provider(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir) / "media"
+            media_dir.mkdir()
+            product_path = media_dir / "verified-product.png"
+            Image.new("RGB", (720, 360), (245, 250, 255)).save(product_path)
+            payload = {
+                **app.build_representative_image_prompt("공식 제품", "공식 제품 사용법", []),
+                "sourceAssetRequired": True,
+                "sourceAssetMode": "direct_verified_product_asset",
+                "sourceAsset": "/media/verified-product.png",
+                "sourceAssetFile": "/media/verified-product.png",
+                "sourceAssetVerified": True,
+                "productionMode": "deterministic_composite",
+                "referenceProvenance": "operator_uploaded_product_asset",
+            }
+
+            def inspected(asset):
+                return {
+                    **asset,
+                    "actualAuditStatus": "inspected",
+                    "topicFitScore": 0.95,
+                    "visualDefects": [],
+                    "actualDescription": "verified product on an editorial cover",
+                    "visibleText": asset.get("visibleText", ""),
+                }
+
+            with patch.object(app, "MEDIA_DIR", media_dir), patch.object(
+                app, "ASSETS_FILE", Path(temp_dir) / "assets.json",
+            ), patch.object(
+                app, "_vision_analyze_generated_image", side_effect=inspected,
+            ), patch.object(app, "configured_image_provider") as provider:
+                result = app._generate_image_asset_impl(payload)
+
+            provider.assert_not_called()
+            self.assertEqual(result["status"], "generated")
+            self.assertEqual(result["provider"], "Verified product source")
+            self.assertTrue(result["deterministicTextOverlay"])
+            self.assertTrue(result["approved"])
+            self.assertTrue(Path(result["localPath"]).is_file())
+
+    def test_asset_registry_upsert_is_atomic_across_parallel_image_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            app, "ASSETS_FILE", Path(temp_dir) / "assets.json",
+        ):
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                list(executor.map(
+                    lambda index: app.upsert_asset_record({"id": f"asset-{index}", "status": "generated"}),
+                    range(24),
+                ))
+            assets = app.read_json(app.ASSETS_FILE, [])
+        self.assertEqual(len(assets), 24)
+        self.assertEqual(len({item["id"] for item in assets}), 24)
 
     def test_mfds_product_records_with_shared_catalogue_url_are_not_deduplicated(self) -> None:
         sources = [
@@ -3731,15 +3910,17 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             )
 
         prompt = result["prompt"]
-        self.assertEqual(result["referenceImageUrls"], [])
-        self.assertEqual(result["referenceMode"], "context_without_product")
-        self.assertEqual(result["sourceAssetMode"], "context_only")
+        self.assertEqual(result["referenceImageUrls"], ["https://example.test/soolantra.png"])
+        self.assertEqual(result["referenceMode"], "direct_source_asset")
+        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertTrue(result["sourceAssetVerified"])
+        self.assertEqual(result["productionMode"], "deterministic_composite")
         self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
         self.assertNotIn("제품 외형의 절대 기준", prompt)
         self.assertNotIn("캡이 달린 쪽과 봉합된 쪽", prompt)
         self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", prompt)
         self.assertIn("1:1 정사각형 대표 썸네일", prompt)
-        self.assertIn("정사각형 캔버스의 왼쪽 절반", prompt)
+        self.assertIn("왼쪽 58%는 후처리용 제목 패널", prompt)
         self.assertIn("정사각형 캔버스의 오른쪽 절반", prompt)
 
     def test_official_source_cover_is_still_generated_editorial_cover(self) -> None:
@@ -3756,10 +3937,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
                 sources,
             )
 
-        self.assertEqual(result["referenceMode"], "context_without_product")
-        self.assertFalse(result["sourceAssetRequired"])
-        self.assertEqual(result["sourceAssetMode"], "context_only")
-        self.assertEqual(result["referenceImageUrls"], [])
+        self.assertEqual(result["referenceMode"], "direct_source_asset")
+        self.assertTrue(result["sourceAssetRequired"])
+        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(result["productionMode"], "deterministic_composite")
+        self.assertEqual(result["referenceImageUrls"], ["https://example.test/bactroban.png"])
 
     def test_official_drug_cover_without_reference_does_not_invent_packaging(self) -> None:
         result = app.build_representative_image_prompt(
@@ -3899,7 +4081,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("oral_liquid_dosing_device_missing", issues)
         self.assertIn("oral_liquid_product_reference_missing", issues)
 
-    def test_failed_official_reference_inspection_keeps_hero_product_free(self) -> None:
+    def test_official_product_source_is_directly_composited_without_ai_redrawing(self) -> None:
         sources = [{
             "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
             "itemName": "이소티논연질캡슐10밀리그램",
@@ -3921,9 +4103,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(result["dosageKind"], "soft_capsule")
         self.assertEqual(result["routeKind"], "oral")
         self.assertEqual(result["productIdentityMode"], "dosage_form_only")
-        self.assertEqual(result["referenceAnalysisStatus"], "not_required")
-        self.assertEqual(result["referenceImageUrls"], [])
-        self.assertEqual(result["referenceMode"], "context_without_product")
+        self.assertEqual(result["referenceAnalysisStatus"], "verified")
+        self.assertEqual(result["referenceImageUrls"], ["https://example.test/isotretinoin.png"])
+        self.assertEqual(result["referenceMode"], "direct_source_asset")
+        self.assertEqual(result["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(result["productionMode"], "deterministic_composite")
         self.assertEqual(result["scenePurpose"], "dosage_form_guide_cover")
         self.assertIn("브랜드 포장과 라벨을 상상해 만들지 않는다", result["prompt"])
         self.assertNotIn("제품 외형의 절대 기준", result["prompt"])
@@ -4006,6 +4190,81 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertTrue(all(not app._official_drug_scene_archetype(item) for item in prompts))
         self.assertIn("숫자와 문자가 없는 아날로그 시계", prompts[2]["prompt"])
         self.assertEqual(app.official_drug_prompt_contract_issues(prompts, app.official_drug_visual_identity(sources)), [])
+
+    def test_topical_timing_article_uses_morning_evening_scene_instead_of_generic_warning_props(self) -> None:
+        sources = [{
+            "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+            "itemName": "세비타비겔(니코틴산아미드)",
+            "dosageForm": "겔",
+            "appearance": "무색 투명한 겔",
+        }]
+        prompts = app.build_official_drug_image_prompts(
+            "세비타비겔",
+            "세비타비겔 사용법, 아침 저녁 중 언제 바르는 게 좋을까?",
+            "## 제형\n무색 투명한 겔입니다.\n## 사용 전 준비\n손을 씻습니다.\n## 사용 시점\n설명서와 생활 루틴을 확인합니다.",
+            3,
+            sources,
+        )
+
+        self.assertEqual([item["scenePurpose"] for item in prompts], [
+            "dosage_form_identity", "preparation_before_use", "timing_overview",
+        ])
+        self.assertIn("아침 햇빛", prompts[2]["prompt"])
+        self.assertIn("저녁 조명", prompts[2]["prompt"])
+        self.assertNotIn("보호 안경", prompts[2]["prompt"])
+        self.assertNotIn("공식 자료에서 확인한 제품 단서", prompts[2]["prompt"])
+        self.assertEqual(prompts[2]["requiredObjects"][0], "아침 창가 빛")
+
+    def test_image_manifest_matrix_covers_every_supported_product_form_with_four_slots(self) -> None:
+        drug_cases = [
+            ("정제 제품", "정제", "흰색 원형 정제", "tablet"),
+            ("캡슐 제품", "경질캡슐", "청색 경질캡슐", "hard_capsule"),
+            ("크림 제품", "크림", "흰색 크림", "cream"),
+            ("연고 제품", "연고", "백색 연고", "ointment"),
+            ("액상 제품", "시럽", "무색 시럽", "syrup"),
+        ]
+        for keyword, dosage_form, appearance, expected_type in drug_cases:
+            with self.subTest(product_type=expected_type):
+                sources = [{
+                    "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+                    "itemName": keyword,
+                    "dosageForm": dosage_form,
+                    "appearance": appearance,
+                }]
+                prompts = app.build_deterministic_image_prompt_contract(
+                    keyword,
+                    ["제형", "사용법", "주의사항"],
+                    f"{keyword} 사용 전 확인",
+                    "## 제형\n공식 제형을 확인합니다.\n## 사용법\n설명서를 확인합니다.\n## 주의사항\n전문가에게 확인합니다.",
+                    3,
+                    sources,
+                )
+                manifest = app.build_image_manifest_revision(
+                    article_id=f"matrix-{expected_type}",
+                    document_revision_id="doc",
+                    identity_set=app.build_product_identity_set(keyword, f"{keyword} 사용 전 확인", sources),
+                    prompts=prompts,
+                    assets=[],
+                    required_body_count=3,
+                )
+                self.assertEqual(len(prompts), 4)
+                self.assertEqual(prompts[0]["role"], app.REPRESENTATIVE_IMAGE_ROLE)
+                self.assertTrue(all(item.get("textFree") is True for item in prompts))
+                self.assertTrue(all(item.get("dosageKind") == expected_type for item in prompts[1:]))
+                self.assertEqual(len(manifest["slots"]), 4)
+                self.assertEqual(manifest["coveragePolicy"]["requiredBodyCount"], 3)
+
+        cosmetic_prompts = app.build_deterministic_image_prompt_contract(
+            "제로이드 선크림",
+            ["제품 특징", "사용법", "세정"],
+            "제로이드 선크림 세정과 사용법",
+            "## 제품 특징\n선크림 유형을 확인합니다.\n## 사용법\n사용 순서를 확인합니다.\n## 세정\n세정 방법을 확인합니다.",
+            3,
+            [],
+        )
+        self.assertEqual(len(cosmetic_prompts), 4)
+        self.assertEqual(cosmetic_prompts[0]["scenePurpose"], "personal_care_product_illustration_cover")
+        self.assertTrue(all(item.get("textFree") is True for item in cosmetic_prompts))
 
     def test_official_drug_plan_rejects_generic_people_pattern(self) -> None:
         identity = {"dosageKind": "tablet", "routeKind": "oral"}
@@ -4375,7 +4634,11 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertEqual(result["post"]["representativeAssetId"], "new-cover")
         self.assertEqual(result["post"]["generatedImages"][0]["id"], "new-cover")
-        self.assertIn("피나스테리드 vs 두타스테리드", result["post"]["imagePrompts"][0]["prompt"])
+        self.assertEqual(
+            result["post"]["imagePrompts"][0]["coverText"]["headline"],
+            "피나스테리드 vs 두타스테리드",
+        )
+        self.assertNotIn("피나스테리드 vs 두타스테리드", result["post"]["imagePrompts"][0]["prompt"])
 
     def test_body_image_regeneration_keeps_prompt_payload_after_reference_attachment(self) -> None:
         draft = {
@@ -4881,7 +5144,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("topic_mismatch", result["regeneratedFor"])
         superseded.assert_called_once()
 
-    def test_generated_image_is_preserved_for_review_when_only_soft_visual_checks_remain(self) -> None:
+    def test_generated_image_is_rejected_when_semantic_mismatch_remains_after_retry(self) -> None:
         first = {"id": "first", "status": "generated", "textFree": True}
         second = {"id": "second", "status": "generated", "textFree": True}
         audited_first = {
@@ -4907,9 +5170,9 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         ):
             result = app.generate_image_asset({"prompt": "문단 장면", "section": "검사 준비"})
 
-        self.assertEqual(result["status"], "generated")
-        self.assertTrue(result["manualImageReviewRequired"])
-        self.assertIn("topic_mismatch", result["imageReviewReasons"])
+        self.assertEqual(result["status"], "rejected_after_pixel_audit")
+        self.assertNotIn("manualImageReviewRequired", result)
+        self.assertIn("topic_mismatch", result["rejectionReasons"])
 
     def test_generated_image_is_rejected_when_hard_visual_error_remains(self) -> None:
         first = {"id": "first", "status": "generated", "textFree": True}
@@ -5207,6 +5470,36 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         }
 
         self.assertNotIn("topic_mismatch", app._generated_image_retry_reasons(asset))
+
+    def test_second_pixel_topic_mismatch_rejects_slot_instead_of_marking_generation_success(self) -> None:
+        generated = {"id": "first", "status": "generated", "role": "decision"}
+        regenerated = {"id": "second", "status": "generated", "role": "decision"}
+
+        def inspect(asset):
+            return {
+                **asset,
+                "actualAuditStatus": "inspected",
+                "topicFitScore": 0.2,
+                "visualDefects": ["unrelated_scene"],
+                "actualDescription": "an unrelated decorative desk",
+            }
+
+        with patch.object(app, "configured_image_provider", return_value="laozhang"), patch.object(
+            app, "_generate_image_with_provider_retries", side_effect=[generated, regenerated],
+        ), patch.object(
+            app, "_vision_analyze_generated_image", side_effect=inspect,
+        ), patch.object(
+            app, "config_data", return_value={"image": {"imageAutoRegenerateAttempts": 1}},
+        ), patch.object(app, "upsert_asset_record"):
+            result = app._generate_image_asset_impl({
+                "prompt": "문단에 맞는 안전 확인 장면",
+                "role": "decision",
+                "scenePurpose": "warning_checklist",
+            })
+
+        self.assertEqual(result["status"], "rejected_after_pixel_audit")
+        self.assertIn("topic_mismatch", result["rejectionReasons"])
+        self.assertNotIn("manualImageReviewRequired", result)
 
     def test_transient_image_http_500_is_retried_by_one_policy(self) -> None:
         failed = {

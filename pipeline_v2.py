@@ -1553,7 +1553,7 @@ def audit_images(assets: list[dict[str, Any]], placements: list[dict[str, Any]],
                 or representative.get("sourceAssetRequired") is True
             ):
                 hard.append({"code": "representative_image_must_be_generated_cover", "assetId": representative_asset_id})
-            if representative.get("status") != "approved":
+            if representative.get("status") != "approved" and representative.get("approved") is not True:
                 holds.append({"code": "representative_image_requires_approval", "assetId": representative_asset_id})
             if representative.get("actualAuditStatus") != "inspected":
                 holds.append({"code": "representative_image_not_inspected", "assetId": representative_asset_id})
@@ -1573,7 +1573,10 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
             continue
         status = str(raw.get("status") or "").strip().lower()
         # Failed generations must never become durable placeholder assets.
-        if status in {"failed", "error", "cancelled", "canceled"}:
+        if status in {
+            "failed", "error", "rejected", "rejected_after_pixel_audit",
+            "cancelled", "canceled",
+        }:
             continue
         asset_id = str(raw.get("assetId") or raw.get("id") or stable_id("img", draft.get("id"), index, raw.get("url"), raw.get("file")))
         is_representative = str(raw.get("role") or raw.get("assetRole") or "") == "representative" or raw.get("isRepresentative") is True
