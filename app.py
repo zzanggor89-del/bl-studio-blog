@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.62"
+APP_VERSION = "1.8.63"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -9758,6 +9758,7 @@ def request_ai_section_additions(
     claim_marker_format: str = "canonical",
     target_buffer_ratio: float = 1.0,
     target_each_max: int = 560,
+    minimum_section_count: int = 1,
 ) -> dict[str, Any] | None:
     """Restore missing H2 blocks and expand weak sections one at a time.
 
@@ -9774,7 +9775,10 @@ def request_ai_section_additions(
         section_rows.append((markdown_visible_char_count(match.group(1), exclude_whitespace=False) if match else 0, heading))
     missing_headings = [heading for length, heading in section_rows if length == 0]
     requested_count = 1 if missing_chars <= 450 else 2 if missing_chars <= 900 else 3
-    requested_count = min(len(section_rows), max(requested_count, len(missing_headings)))
+    requested_count = min(
+        len(section_rows),
+        max(requested_count, len(missing_headings), max(1, int(minimum_section_count or 1))),
+    )
     target_headings = unique(
         missing_headings
         + [heading for _length, heading in sorted(section_rows) if heading not in missing_headings]
@@ -19236,6 +19240,7 @@ def request_tistory_post_finalize_expansion(
         claim_marker_format="alias",
         target_buffer_ratio=1.6,
         target_each_max=820,
+        minimum_section_count=2,
     )
     if not expansion:
         return None

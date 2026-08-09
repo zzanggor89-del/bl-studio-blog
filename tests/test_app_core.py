@@ -1593,7 +1593,7 @@ A1. 필요한 돌봄에 따라 다릅니다.
             [],
         ))
 
-    def test_section_additions_recovers_each_heading_when_bulk_response_is_partial(self) -> None:
+    def test_section_additions_can_spread_small_final_gap_across_two_headings(self) -> None:
         first_body = (
             "첫 번째 항목은 공식 자료에서 확인한 범위만 비교하고, "
             "복용 중 느낀 변화는 날짜와 함께 기록해 의료진에게 전달합니다. "
@@ -1630,8 +1630,9 @@ A1. 필요한 돌봄에 따라 다릅니다.
                 source_text="공식 근거 자료",
                 sources=[],
                 claim_spec_contract="허용된 ClaimSpec 없음",
-                missing_chars=700,
+                missing_chars=100,
                 timeout=5,
+                minimum_section_count=2,
             )
 
         self.assertIsNotNone(result)
