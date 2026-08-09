@@ -6377,6 +6377,31 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIsNone(running_slot["selectedBinding"])
         self.assertEqual(running_slot["executionState"], "running")
 
+    def test_recorded_human_approval_normalizes_legacy_rejection_flags(self) -> None:
+        identity = app.build_product_identity_set("생활정보", "상담 장면", [])
+        manifest = app.build_image_manifest_revision(
+            article_id="legacy-approval", document_revision_id="doc",
+            identity_set=identity,
+            prompts=[{
+                "role": "context", "slotId": "consultation",
+                "sectionId": "section", "prompt": "상담 장면",
+            }],
+            assets=[{
+                "id": "approved-context", "slotId": "consultation",
+                "role": "context", "sectionId": "section",
+                "status": "rejected_unverified_source_asset",
+                "requiresRegeneration": True,
+                "decision": "approved_by_human_review",
+                "manualImageReviewRequired": False,
+            }],
+            required_body_count=3,
+        )
+
+        slot = manifest["slots"][0]
+        self.assertEqual(slot["executionState"], "validated")
+        self.assertEqual(slot["selectedBinding"]["assetId"], "approved-context")
+        self.assertEqual(slot["validation"]["visual"], "passed")
+
     def test_generated_asset_without_pixel_audit_keeps_manifest_on_human_hold(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [
@@ -6507,6 +6532,10 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertLess(inject, segment.index("finalize_tistory_variant("))
         self.assertLess(inject, segment.index("finalize_naver_draft("))
         self.assertIn("SQLite's active pointer is authoritative", segment)
+        revalidate = segment.index("build_final_document_image_manifest(")
+        self.assertLess(revalidate, segment.index("canonical_bundle = {", revalidate))
+        self.assertIn('JOB_STORE.article_bundle(draft_id, platform="naver")', segment)
+        self.assertIn('"code": "active_image_manifest_revalidation_failed"', segment)
 
     def test_provider_prompt_applies_manifest_negative_constraints(self) -> None:
         source = inspect.getsource(app.laozhang_image_asset)

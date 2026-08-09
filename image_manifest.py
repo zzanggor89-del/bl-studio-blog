@@ -380,19 +380,26 @@ def build_image_manifest_revision(
         if candidate:
             asset_id = _clean(candidate.get("assetId") or candidate.get("id"))
             candidate_status = _clean(candidate.get("status") or "generated").lower()
-            completed_status = candidate_status in COMPLETED_ASSET_STATUSES
+            recorded_human_approval = bool(
+                candidate.get("approved") is True
+                or (
+                    _clean(candidate.get("decision")).lower() == "approved_by_human_review"
+                    and candidate.get("manualImageReviewRequired") is False
+                )
+            )
+            completed_status = candidate_status in COMPLETED_ASSET_STATUSES or recorded_human_approval
             hard_reject = bool(
                 candidate.get("requiresRegeneration")
                 or _asset_status_is_rejected(candidate_status)
-            )
+            ) and not recorded_human_approval
             audit_status = _clean(candidate.get("actualAuditStatus")).lower()
-            human_approved = candidate_status == "approved" or candidate.get("approved") is True
+            human_approved = candidate_status == "approved" or recorded_human_approval
             audit_exempt = (
                 source_mode == "direct_verified_product_asset"
                 and production_mode == "direct_copy"
             )
             audit_required = completed_status and not human_approved and not audit_exempt
-            human_hold = bool(
+            human_hold = not hard_reject and bool(
                 candidate.get("manualImageReviewRequired")
                 or audit_status in {"inspection_unavailable", "manual_review"}
                 or (audit_required and audit_status != "inspected")

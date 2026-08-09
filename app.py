@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.72"
+APP_VERSION = "1.8.73"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -22220,6 +22220,36 @@ class AppHandler(BaseHTTPRequestHandler):
                         platform,
                         shared_ledger=platform == "naver",
                     )
+                    manifest_draft = refreshed_draft if platform == "naver" else current_post
+                    manifest_bundle = (
+                        refreshed_bundle
+                        if platform == "naver"
+                        else JOB_STORE.article_bundle(draft_id, platform="naver")
+                    )
+                    identity_set, revalidated_manifest, revalidated_readiness = build_final_document_image_manifest(
+                        manifest_draft,
+                        manifest_bundle,
+                        article_id=draft_id,
+                        previous_manifest=active_manifest,
+                    )
+                    JOB_STORE.persist_image_revision(draft_id, identity_set, revalidated_manifest)
+                    if not revalidated_readiness.get("ready"):
+                        return json_response(self, {
+                            "error": "활성 이미지 manifest의 현재 자산 상태가 READY 검증을 통과하지 못했습니다.",
+                            "code": "active_image_manifest_revalidation_failed",
+                            "manifestRevisionId": revalidated_manifest.get("manifestRevisionId"),
+                            "manifestReadiness": revalidated_readiness,
+                        }, 409)
+                    active_manifest = activate_ready_manifest_from_lineage(
+                        draft_id,
+                        revalidated_manifest,
+                        platforms=("naver", "tistory"),
+                    )
+                    JOB_STORE.update_image_projection(draft_id, identity_set, active_manifest)
+                    current_post["imageManifest"] = active_manifest
+                    current_post["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
+                    refreshed_draft["imageManifest"] = active_manifest
+                    refreshed_draft["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
                     canonical_bundle = {
                         "document": refreshed_bundle.get("document") or {},
                         "revisionHash": refreshed_bundle.get("revisionHash") or "",
