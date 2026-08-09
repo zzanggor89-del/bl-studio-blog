@@ -109,7 +109,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.84"
+APP_VERSION = "1.8.85"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -7773,7 +7773,14 @@ def draft_content_quality_issues(markdown: str) -> list[str]:
         if len(intro_blocks) < 2:
             issues.append(f"도입 문단 부족: {len(intro_blocks)}/2")
     for position, (index, level, heading) in enumerate(heading_rows):
-        if heading.lower() in {"태그", "faq", "자주 묻는 질문(faq)"}:
+        normalized_heading = re.sub(r"\s+", " ", heading).strip().lower()
+        if (
+            normalized_heading in {"태그", "faq", "자주 묻는 질문(faq)"}
+            or re.search(r"(?:함께\s*보면\s*좋은\s*글|관련\s*글|참고\s*자료)", normalized_heading)
+        ):
+            # Navigation/reference footers are renderer-owned auxiliary
+            # blocks. Their compact link cards must not be measured as if they
+            # were evidence-bearing article sections.
             continue
         # A parent H2 legitimately contains H3 sections.  Its body therefore
         # ends at the next heading of the same or a higher rank, not at the

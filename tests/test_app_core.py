@@ -249,6 +249,20 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertIn("## 함께 보면 좋은 글", refreshed["content"])
         self.assertIn("https://blog.naver.com/fredby/123", refreshed["annotatedContent"])
 
+    def test_related_post_footer_is_not_a_thin_content_failure(self) -> None:
+        content = (
+            "첫 번째 도입 문단은 글의 상황과 확인 범위를 충분히 설명합니다.\n\n"
+            "두 번째 도입 문단은 독자가 살펴볼 기준과 주의점을 구체적으로 안내합니다.\n\n"
+            "## 핵심 확인\n\n"
+            + ("검증된 본문 내용을 충분한 길이로 설명합니다. " * 12)
+            + "\n\n## 함께 보면 좋은 글\n\n"
+            "- [관련 글 제목](https://example.test/related)"
+        )
+
+        issues = app.draft_content_quality_issues(content)
+
+        self.assertFalse(any("함께 보면 좋은 글" in issue for issue in issues), issues)
+
     def test_editor_package_preserves_related_links_as_cards(self) -> None:
         document = {
             "title": "탈모약 비교",
