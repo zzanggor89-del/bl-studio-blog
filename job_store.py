@@ -308,7 +308,7 @@ class JobStore:
                     semantic_intent TEXT NOT NULL,
                     target_section_id TEXT NOT NULL DEFAULT '',
                     source_policy TEXT NOT NULL CHECK(source_policy IN ('direct_verified_product_asset','reference_asset','context_only')),
-                    production_mode TEXT NOT NULL CHECK(production_mode IN ('direct_copy','deterministic_composite','generated_scene')),
+                    production_mode TEXT NOT NULL CHECK(production_mode IN ('direct_copy','deterministic_composite','generated_scene','reference_guided_scene')),
                     binding_state TEXT NOT NULL CHECK(binding_state IN ('unbound','validated','rejected','human_hold')),
                     selected_asset_id TEXT NOT NULL DEFAULT '',
                     payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
@@ -435,6 +435,78 @@ class JobStore:
                     ON publish_attempts(publish_job_id, created_at DESC);
                 """
             )
+            self._migrate_manifest_slot_production_modes(connection)
+
+    @staticmethod
+    def _migrate_manifest_slot_production_modes(connection: sqlite3.Connection) -> None:
+        """Expand the immutable slot contract without discarding old revisions."""
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='manifest_slot_bindings'"
+        ).fetchone()
+        table_sql = str((row[0] if row else "") or "")
+        if not table_sql or "reference_guided_scene" in table_sql:
+            return
+
+        # SQLite cannot alter a CHECK expression in place. Rebuild the exact
+        # table atomically with foreign keys paused, then verify the complete
+        # graph before normal writes resume.
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.executescript(
+                """
+                BEGIN IMMEDIATE;
+                DROP TABLE IF EXISTS manifest_slot_bindings_new;
+                CREATE TABLE manifest_slot_bindings_new (
+                    article_id TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    slot_id TEXT NOT NULL,
+                    slot_order INTEGER NOT NULL CHECK(slot_order >= 0),
+                    layout_role TEXT NOT NULL CHECK(layout_role IN ('hero','body')),
+                    semantic_intent TEXT NOT NULL,
+                    target_section_id TEXT NOT NULL DEFAULT '',
+                    source_policy TEXT NOT NULL CHECK(source_policy IN ('direct_verified_product_asset','reference_asset','context_only')),
+                    production_mode TEXT NOT NULL CHECK(production_mode IN ('direct_copy','deterministic_composite','generated_scene','reference_guided_scene')),
+                    binding_state TEXT NOT NULL CHECK(binding_state IN ('unbound','validated','rejected','human_hold')),
+                    selected_asset_id TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    PRIMARY KEY(article_id, manifest_revision_hash, slot_id),
+                    FOREIGN KEY(article_id, manifest_revision_hash)
+                        REFERENCES image_manifest_revisions(article_id, manifest_revision_hash) ON DELETE CASCADE
+                );
+                INSERT INTO manifest_slot_bindings_new(
+                    article_id, manifest_revision_hash, slot_id, slot_order,
+                    layout_role, semantic_intent, target_section_id, source_policy,
+                    production_mode, binding_state, selected_asset_id, payload_json
+                )
+                SELECT
+                    article_id, manifest_revision_hash, slot_id, slot_order,
+                    layout_role, semantic_intent, target_section_id, source_policy,
+                    production_mode, binding_state, selected_asset_id, payload_json
+                FROM manifest_slot_bindings;
+                DROP TABLE manifest_slot_bindings;
+                ALTER TABLE manifest_slot_bindings_new RENAME TO manifest_slot_bindings;
+                CREATE UNIQUE INDEX uq_manifest_one_hero
+                    ON manifest_slot_bindings(article_id, manifest_revision_hash)
+                    WHERE layout_role='hero';
+                COMMIT;
+                """
+            )
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+        violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise sqlite3.IntegrityError(
+                f"foreign key violations after manifest slot migration: {len(violations)}"
+            )
+        connection.execute(
+            "INSERT OR REPLACE INTO migrations(name, applied_at) VALUES (?, ?)",
+            ("manifest-slot-reference-guided-scene-v1", _now_iso()),
+        )
 
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any]:

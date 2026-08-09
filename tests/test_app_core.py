@@ -7037,6 +7037,72 @@ class ImageRevisionStoreTests(unittest.TestCase):
             "readiness": {"state": "ready", "ready": True}, "slots": slots,
         }
 
+    def test_store_accepts_reference_guided_cover_production_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            manifest = self._manifest("manifest-reference-cover")
+            hero = manifest["slots"][0]
+            hero.update({
+                "sourcePolicy": "reference_asset",
+                "sourceAssetMode": "reference_asset",
+                "productionMode": "reference_guided_scene",
+            })
+
+            stored = store.persist_image_revision("article", self._identity(), manifest)
+            with store._session() as connection:
+                mode = connection.execute(
+                    "SELECT production_mode FROM manifest_slot_bindings "
+                    "WHERE article_id=? AND manifest_revision_hash=? AND slot_id=?",
+                    ("article", "manifest-reference-cover", "hero"),
+                ).fetchone()[0]
+
+            self.assertEqual(stored, "manifest-reference-cover")
+            self.assertEqual(mode, "reference_guided_scene")
+
+    def test_store_migrates_legacy_manifest_slot_production_mode_check(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            db_path = Path(temporary) / "legacy-store.db"
+            store = self._store(db_path)
+            with store._session() as connection:
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.executescript(
+                    """
+                    DROP INDEX IF EXISTS uq_manifest_one_hero;
+                    DROP TABLE manifest_slot_bindings;
+                    CREATE TABLE manifest_slot_bindings (
+                        article_id TEXT NOT NULL,
+                        manifest_revision_hash TEXT NOT NULL,
+                        slot_id TEXT NOT NULL,
+                        slot_order INTEGER NOT NULL CHECK(slot_order >= 0),
+                        layout_role TEXT NOT NULL CHECK(layout_role IN ('hero','body')),
+                        semantic_intent TEXT NOT NULL,
+                        target_section_id TEXT NOT NULL DEFAULT '',
+                        source_policy TEXT NOT NULL CHECK(source_policy IN ('direct_verified_product_asset','reference_asset','context_only')),
+                        production_mode TEXT NOT NULL CHECK(production_mode IN ('direct_copy','deterministic_composite','generated_scene')),
+                        binding_state TEXT NOT NULL CHECK(binding_state IN ('unbound','validated','rejected','human_hold')),
+                        selected_asset_id TEXT NOT NULL DEFAULT '',
+                        payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                        PRIMARY KEY(article_id, manifest_revision_hash, slot_id)
+                    );
+                    CREATE UNIQUE INDEX uq_manifest_one_hero
+                        ON manifest_slot_bindings(article_id, manifest_revision_hash)
+                        WHERE layout_role='hero';
+                    """
+                )
+                connection.execute("PRAGMA foreign_keys = ON")
+
+            migrated = JobStore(db_path)
+            with migrated._session() as connection:
+                table_sql = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='manifest_slot_bindings'"
+                ).fetchone()[0]
+                migration = connection.execute(
+                    "SELECT 1 FROM migrations WHERE name='manifest-slot-reference-guided-scene-v1'"
+                ).fetchone()
+
+            self.assertIn("reference_guided_scene", table_sql)
+            self.assertIsNotNone(migration)
+
     def test_ready_activation_is_atomic_and_enqueues_same_revision_for_both_platforms(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             store = self._store(Path(temporary) / "store.db")
