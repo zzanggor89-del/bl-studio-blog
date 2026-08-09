@@ -336,6 +336,20 @@ class GImageTests(unittest.TestCase):
         self.assertIn("1일", tokens)
         self.assertIn("3회", tokens)
         self.assertIn("4회", tokens)
+        ledger = compile_claim_ledger(
+            "성인 1회 20 mL, 소아 1회 13mL로 1일 3~4회 복용합니다. 〔C:clm_dose〕",
+            {"evidenceItems": []},
+            [{
+                "claimId": "clm_dose",
+                "canonicalStatement": "성인 1회 20 mL, 소아 1회 13mL로 1일 3~4회 복용합니다.",
+                "allowedNumbers": ["1일"],
+                "evidenceIds": [],
+                "sourceIds": [],
+                "status": "supported",
+            }],
+            keyword="시럽",
+        )
+        self.assertEqual(ledger["claims"][0]["status"], "supported")
 
     def test_43_section_reorder_keeps_section_id_mapping(self):
         sections = build_outline_plan([{"sectionId": "a", "heading": "첫째"}, {"sectionId": "b", "heading": "둘째"}])["sections"]

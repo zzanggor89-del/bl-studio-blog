@@ -477,6 +477,21 @@ def compile_claim_ledger(
     keyword: str = "",
 ) -> dict[str, Any]:
     """Compile generated claims by explicit IDs, with deterministic value checks."""
+    # Saved drafts may carry an allowedNumbers projection created before new
+    # unit/range support was added. The canonical statement is the durable
+    # truth, so every compile self-heals that projection before validating a
+    # rendered table or paragraph.
+    claim_specs = [
+        {
+            **item,
+            "allowedNumbers": sorted({
+                *[str(number) for number in (item.get("allowedNumbers") or [])],
+                *numeric_tokens(item.get("canonicalStatement") or ""),
+            }),
+        }
+        for item in claim_specs
+        if isinstance(item, dict)
+    ]
     marker_pattern = r"(?:〔C:clm_[a-z0-9]+〕\s*)+"
     annotated_text = re.sub(
         rf"([.!?。！？])\s*({marker_pattern})",
