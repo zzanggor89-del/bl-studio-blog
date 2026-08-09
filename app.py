@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.59"
+APP_VERSION = "1.8.60"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -9753,6 +9753,7 @@ def request_ai_section_additions(
     claim_spec_contract: str,
     missing_chars: int,
     timeout: int,
+    claim_marker_format: str = "canonical",
 ) -> dict[str, Any] | None:
     """Restore missing H2 blocks and expand weak sections one at a time.
 
@@ -9780,7 +9781,13 @@ def request_ai_section_additions(
     additions: dict[str, str] = {}
     input_tokens = 0
     output_tokens = 0
+    provider_requests = 0
     repair_model = DEEPSEEK_FLASH_MODEL
+    claim_marker_rule = (
+        "사실 문장은 허용된 ClaimSpec 하나만 사용하고 문장 끝에 계약에 적힌 `[[C01]]` 형식의 짧은 별칭을 붙입니다."
+        if claim_marker_format == "alias"
+        else "사실 문장은 허용된 ClaimSpec 하나만 사용하고 문장 끝에 해당 `〔C:clm_xxx〕`를 붙입니다."
+    )
     for missing_heading in target_headings:
         focused_prompt = f"""아래 기존 글에서 지정한 H2 본문 하나만 보완하세요.
 H2 제목이나 구분자 없이 본문 문단만 출력하세요. 기존 원고를 다시 쓰지 마세요.
@@ -9801,7 +9808,7 @@ H2 제목이나 구분자 없이 본문 문단만 출력하세요. 기존 원고
 
 규칙:
 - 새로운 효능·원인·질환·검사·수치·진단을 만들지 않습니다.
-- 사실 문장은 허용된 ClaimSpec 하나만 사용하고 문장 끝에 해당 `〔C:clm_xxx〕`를 붙입니다.
+- {claim_marker_rule}
 - 근거가 없는 문장은 결과를 약속하지 않는 관찰·비교·기록 행동으로만 씁니다.
 - H2 제목, FAQ, 결론, 태그, 참고자료를 출력하지 않습니다.
 """
@@ -9826,6 +9833,7 @@ H2 제목이나 구분자 없이 본문 문단만 출력하세요. 기존 원고
                 method="POST",
             )
             try:
+                provider_requests += 1
                 focused_result = _json_request_with_transient_retries(
                     focused_request,
                     timeout=timeout,
@@ -9889,6 +9897,7 @@ H2 제목이나 구분자 없이 본문 문단만 출력하세요. 기존 원고
         "inputTokens": input_tokens,
         "outputTokens": output_tokens,
         "sectionCount": len(accepted),
+        "providerAttempts": provider_requests,
     }
 
 
@@ -18793,6 +18802,73 @@ def request_tistory_platform_rewrite(
 - Markdown으로 작성하며 JSON 이외의 설명은 출력하지 않습니다.
 
 {{"title":"티스토리용 제목","content":"티스토리용 Markdown 원고"}}"""
+
+    def canonicalize_claim_aliases(content: str) -> str:
+        value = str(content or "")
+        for claim_id, alias in claim_alias_by_id.items():
+            value = re.sub(
+                rf"\[{{1,2}}\s*{re.escape(alias)}\s*\]{{1,2}}",
+                f"〔C:{claim_id}〕",
+                value,
+                flags=re.IGNORECASE,
+            )
+        return value
+
+    def projection_result(
+        title: str,
+        content: str,
+        usage: dict[str, Any],
+        result_model: str,
+        cost: float,
+        *,
+        provider_attempts: int = 1,
+    ) -> dict[str, Any]:
+        normalized_content = canonicalize_claim_aliases(content)
+        visible_chars = markdown_visible_char_count(normalized_content)
+        first_h2 = re.search(r"(?m)^##\s+", normalized_content)
+        intro_paragraphs = [
+            block.strip()
+            for block in re.split(r"\n\s*\n", normalized_content[:first_h2.start()] if first_h2 else "")
+            if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
+        ]
+        output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", normalized_content))
+        missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
+        unknown_claim_ids = sorted(output_claim_ids.difference(claim_ids))
+        body_similarity = platform_body_similarity(str(draft.get("content") or ""), normalized_content)
+        issue_codes: list[str] = []
+        if not title:
+            issue_codes.append("missing_title")
+        if visible_chars < publishable_minimum_chars:
+            issue_codes.append("content_too_short")
+        if len(intro_paragraphs) < 2:
+            issue_codes.append("intro_paragraphs_missing")
+        if missing_claim_ids:
+            issue_codes.append("missing_claim_ids")
+        if unknown_claim_ids:
+            issue_codes.append("unknown_claim_ids")
+        if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
+            issue_codes.append("too_similar")
+        return {
+            "title": title,
+            "content": normalized_content,
+            "annotatedContent": normalized_content,
+            "similarity": body_similarity,
+            "model": result_model,
+            "usage": usage,
+            "cost": cost,
+            "providerAttempts": max(1, int(provider_attempts or 1)),
+            "validation": {
+                "passed": not issue_codes,
+                "issueCodes": issue_codes,
+                "visibleChars": visible_chars,
+                "minimumChars": minimum_chars,
+                "publishableMinimumChars": publishable_minimum_chars,
+                "introParagraphCount": len(intro_paragraphs),
+                "missingClaimIds": missing_claim_ids,
+                "unknownClaimIds": unknown_claim_ids,
+            },
+        }
+
     def request_projection(extra_instruction: str = "", temperature: float = 0.55) -> dict[str, Any]:
         user_prompt = prompt if not extra_instruction else f"{prompt}\n\n재작성 보정:\n{extra_instruction}"
         request_body = {
@@ -18826,49 +18902,75 @@ def request_tistory_platform_rewrite(
             r"^```(?:markdown|md|text)?\s*|\s*```$", "", str(parsed.get("content") or "").strip(),
             flags=re.IGNORECASE,
         ).strip()
-        for claim_id, alias in claim_alias_by_id.items():
-            content = re.sub(
-                rf"\[{{1,2}}\s*{re.escape(alias)}\s*\]{{1,2}}",
-                f"〔C:{claim_id}〕",
-                content,
-                flags=re.IGNORECASE,
-            )
-        visible_chars = markdown_visible_char_count(content)
-        first_h2 = re.search(r"(?m)^##\s+", content)
-        intro_paragraphs = [
-            block.strip()
-            for block in re.split(r"\n\s*\n", content[:first_h2.start()] if first_h2 else "")
-            if block.strip() and not re.match(r"^(?:#{1,6}|[-*_]{3,})\s*", block.strip())
-        ]
-        output_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", content))
-        missing_claim_ids = [claim_id for claim_id in claim_ids if claim_id not in output_claim_ids]
-        body_similarity = platform_body_similarity(str(draft.get("content") or ""), content)
         usage = deepseek_usage_details(response.get("usage") or {})
-        issue_codes: list[str] = []
-        if not title:
-            issue_codes.append("missing_title")
-        if visible_chars < publishable_minimum_chars:
-            issue_codes.append("content_too_short")
-        if len(intro_paragraphs) < 2:
-            issue_codes.append("intro_paragraphs_missing")
-        if missing_claim_ids:
-            issue_codes.append("missing_claim_ids")
-        if body_similarity >= PLATFORM_BODY_SIMILARITY_LIMIT:
-            issue_codes.append("too_similar")
-        return {
-            "title": title, "content": content, "annotatedContent": content,
-            "similarity": body_similarity, "model": model, "usage": usage,
-            "cost": deepseek_cost_usd(model, usage),
-            "validation": {
-                "passed": not issue_codes,
-                "issueCodes": issue_codes,
-                "visibleChars": visible_chars,
-                "minimumChars": minimum_chars,
-                "publishableMinimumChars": publishable_minimum_chars,
-                "introParagraphCount": len(intro_paragraphs),
-                "missingClaimIds": missing_claim_ids,
-            },
+        return projection_result(title, content, usage, model, deepseek_cost_usd(model, usage))
+
+    def request_focused_length_expansion(current: dict[str, Any]) -> dict[str, Any] | None:
+        validation = current.get("validation") if isinstance(current.get("validation"), dict) else {}
+        visible_chars = int(validation.get("visibleChars") or 0)
+        missing_chars = max(0, publishable_minimum_chars - visible_chars)
+        if not missing_chars:
+            return current
+        alias_content = str(current.get("content") or "")
+        for claim_id, alias in claim_alias_by_id.items():
+            alias_content = alias_content.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
+        candidate_outline = clean_article_outline(re.findall(r"(?m)^##\s+(.+?)\s*$", alias_content))
+        if not candidate_outline:
+            return None
+        evidence_sources = [
+            dict(item)
+            for item in sources_for_ai(draft.get("sources") or [], limit=30)
+            if isinstance(item, dict)
+        ]
+        source_text = "\n".join(
+            f"- {item.get('title') or '자료'}\n  요약: {str(item.get('summary') or item.get('excerpt') or '')[:1800]}"
+            for item in evidence_sources
+        ) or "- 추가 가능한 사실 근거 없음"
+        expansion = request_ai_section_additions(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            keyword=str(draft.get("keyword") or ""),
+            title=str(current.get("title") or parent_title),
+            content=alias_content,
+            outline=candidate_outline,
+            source_text=source_text,
+            sources=evidence_sources,
+            claim_spec_contract=claim_contract,
+            missing_chars=missing_chars,
+            timeout=100,
+            claim_marker_format="alias",
+        )
+        if not expansion:
+            return None
+        expansion_usage = {
+            "inputTokens": int(expansion.get("inputTokens") or 0),
+            "outputTokens": int(expansion.get("outputTokens") or 0),
+            "cacheHitTokens": 0,
+            "cacheMissTokens": int(expansion.get("inputTokens") or 0),
+            "reasoningTokens": 0,
         }
+        expanded_canonical = canonicalize_claim_aliases(str(expansion.get("content") or ""))
+        expanded_canonical, claim_repairs = repair_invalid_claims_from_specs(
+            expanded_canonical,
+            keyword=str(draft.get("keyword") or ""),
+            title=str(current.get("title") or parent_title),
+            outline=candidate_outline,
+            faq_count=len(draft.get("faq") or []),
+            evidence_catalog=dict(draft.get("evidenceCatalog") or {}),
+            claim_specs=list(draft.get("claimSpecs") or []),
+        )
+        result = projection_result(
+            str(current.get("title") or ""),
+            expanded_canonical,
+            expansion_usage,
+            DEEPSEEK_FLASH_MODEL,
+            deepseek_cost_usd(DEEPSEEK_FLASH_MODEL, expansion_usage),
+            provider_attempts=int(expansion.get("providerAttempts") or 1),
+        )
+        result["repairStage"] = "focused_section_expansion"
+        result["claimRepairReasons"] = list(claim_repairs)
+        return result
 
     distinct_blueprint = (
         "첫 결과가 네이버 원문과 지나치게 비슷했습니다. 선택 결론을 먼저 제시하고, 비교 기준→사용 전 확인→상담 질문→FAQ 순으로 "
@@ -18880,6 +18982,8 @@ def request_tistory_platform_rewrite(
     temperature = 0.55
     rewrite: dict[str, Any] = {}
     for attempt_index in range(3):
+        if len(attempts) >= 3:
+            break
         rewrite = request_projection(extra_instruction, temperature=temperature)
         attempts.append(rewrite)
         validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
@@ -18895,7 +18999,25 @@ def request_tistory_platform_rewrite(
         if not issue_codes:
             break
         repair_reasons.extend(issue_codes)
-        if attempt_index >= 2:
+        if issue_codes == ["content_too_short"] and len(attempts) < 3:
+            expanded = request_focused_length_expansion(rewrite)
+            if expanded:
+                rewrite = expanded
+                attempts.append(expanded)
+                validation = expanded.get("validation") if isinstance(expanded.get("validation"), dict) else {}
+                issue_codes = [str(item) for item in (validation.get("issueCodes") or []) if str(item)]
+                repair_reasons.append("focused_section_expansion")
+                repair_reasons.extend(issue_codes)
+                print(
+                    "Tistory focused expansion: "
+                    f"visible={int(validation.get('visibleChars') or 0)} "
+                    f"missing_claims={len(validation.get('missingClaimIds') or [])} "
+                    f"similarity={float(expanded.get('similarity') or 0):.4f} "
+                    f"issues={','.join(issue_codes) or 'none'}"
+                )
+                if not issue_codes:
+                    break
+        if len(attempts) >= 3:
             break
 
         previous_projection = json.dumps(
@@ -18933,6 +19055,8 @@ def request_tistory_platform_rewrite(
                 "아래 누락 Claim ID를 해당 근거 문장 끝에 정확히 넣고 하나도 생략하지 마세요:\n"
                 f"{missing_checklist}"
             )
+        if "unknown_claim_ids" in issue_codes:
+            repair_instructions.append("계약에 없는 Claim 표식은 모두 제거하고 제공된 짧은 별칭만 사용하세요.")
         if "too_similar" in issue_codes:
             repair_instructions.append(distinct_blueprint)
         extra_instruction = "\n".join(repair_instructions)
@@ -18954,7 +19078,7 @@ def request_tistory_platform_rewrite(
         for key in usage_keys
     }
     rewrite["cost"] = round(sum(float(attempt.get("cost") or 0) for attempt in attempts), 8)
-    rewrite["providerAttempts"] = len(attempts)
+    rewrite["providerAttempts"] = sum(int(attempt.get("providerAttempts") or 1) for attempt in attempts)
     rewrite["repairReasons"] = unique(repair_reasons)
     return rewrite
 

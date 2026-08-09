@@ -6312,7 +6312,8 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn("for attempt_index in range(3)", source)
         self.assertIn("intro_paragraphs_missing", source)
         self.assertIn("missing_checklist", source)
-        self.assertIn('rewrite["providerAttempts"] = len(attempts)', source)
+        self.assertIn('sum(int(attempt.get("providerAttempts") or 1) for attempt in attempts)', source)
+        self.assertIn("request_focused_length_expansion", source)
 
     def test_frontend_prefers_manifest_bindings_and_disables_first_image_fallback(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -6840,6 +6841,49 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         length_check = next(item for item in report["checks"] if item.get("key") == "content_length")
         self.assertEqual(length_check["status"], "주의")
         self.assertIn("발행 하한 2400자", length_check["detail"])
+
+    def test_tistory_short_projection_uses_focused_section_expansion_not_full_rewrite(self) -> None:
+        draft = self._draft()
+        claim_id = draft["claimSpecs"][0]["claimId"]
+        short_content = (
+            "먼저 확인할 항목을 정리합니다.\n\n"
+            "공식 안내를 읽을 순서를 이어서 살펴봅니다.\n\n"
+            "## 확인 기준\n"
+            + ("나" * 2050)
+            + "[[C01]]"
+        )
+        expanded_content = short_content + ("다" * 420)
+        response = {
+            "choices": [{"message": {"content": json.dumps({
+                "title": "공식 안내를 살펴보는 독립적인 순서",
+                "content": short_content,
+            }, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+        expansion = {
+            "content": expanded_content,
+            "inputTokens": 20,
+            "outputTokens": 15,
+            "sectionCount": 1,
+            "providerAttempts": 1,
+        }
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False),
+            patch.object(app, "_json_request_with_transient_retries", return_value=response) as request,
+            patch.object(app, "request_ai_section_additions", return_value=expansion) as focused,
+        ):
+            rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(focused.call_count, 1)
+        self.assertEqual(focused.call_args.kwargs["claim_marker_format"], "alias")
+        self.assertEqual(rewrite["providerAttempts"], 2)
+        self.assertIn("focused_section_expansion", rewrite["repairReasons"])
+        self.assertEqual(rewrite["usage"]["inputTokens"], 30)
+        self.assertEqual(rewrite["usage"]["outputTokens"], 25)
+        self.assertGreaterEqual(rewrite["validation"]["visibleChars"], 2400)
+        self.assertIn(f"〔C:{claim_id}〕", rewrite["content"])
+        self.assertNotIn("[[C01]]", rewrite["content"])
 
 
 if __name__ == "__main__":
