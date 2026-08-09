@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.80"
+APP_VERSION = "1.8.81"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -766,6 +766,22 @@ def upsert_asset_record(asset: dict[str, Any]) -> None:
             and str(item.get("id") or item.get("assetId") or "") != asset_id
         ]
         write_json(ASSETS_FILE, [dict(asset), *current][:300])
+
+
+def asset_record_by_id(asset_id: str) -> dict[str, Any]:
+    """Return the immutable registry payload for an already completed asset."""
+    normalized = str(asset_id or "").strip()
+    if not normalized:
+        return {}
+    return next(
+        (
+            dict(item)
+            for item in read_json(ASSETS_FILE, [])
+            if isinstance(item, dict)
+            and str(item.get("id") or item.get("assetId") or "").strip() == normalized
+        ),
+        {},
+    )
 
 
 JOB_STORE = JobStore(JOB_DB_FILE)
@@ -15191,10 +15207,19 @@ def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
         idempotency_key=idempotency_key, request_hash=request_hash,
     )
     if not execution.get("created"):
+        execution_state = str(execution.get("state") or "ambiguous_outcome")
+        completed_asset_id = str(execution.get("asset_id") or execution.get("assetId") or "").strip()
+        if execution_state == "validated" and completed_asset_id:
+            completed_asset = asset_record_by_id(completed_asset_id)
+            if str(completed_asset.get("status") or "").lower() in {"generated", "approved", "validated"}:
+                completed_asset["imageExecutionState"] = "validated"
+                completed_asset["idempotencyKey"] = idempotency_key
+                completed_asset["idempotentReplay"] = True
+                return completed_asset
         return {
             "status": "failed",
             "message": "같은 이미지 요청이 이미 실행되었거나 결과 확인이 필요합니다.",
-            "executionState": str(execution.get("state") or "ambiguous_outcome"),
+            "executionState": execution_state,
             "idempotencyKey": idempotency_key,
         }
     try:

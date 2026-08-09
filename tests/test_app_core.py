@@ -5750,6 +5750,39 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("topic_mismatch", result["regeneratedFor"])
         superseded.assert_called_once()
 
+    def test_validated_image_execution_replays_registered_asset_without_provider_call(self) -> None:
+        payload = {
+            "articleId": "article-retry",
+            "manifestRevisionId": "manifest-retry",
+            "manifestSlotId": "product-identity",
+            "role": "detail",
+            "prompt": "검증된 공식 제품 원본을 그대로 사용한다.",
+            "sourceAssetMode": "direct_verified_product_asset",
+        }
+        registered = {
+            "id": "asset-complete",
+            "status": "generated",
+            "role": "detail",
+            "sourceAssetMode": "direct_verified_product_asset",
+            "sourceAssetVerified": True,
+            "productionMode": "direct_copy",
+        }
+        with patch.object(
+            app.JOB_STORE,
+            "begin_image_execution",
+            return_value={"created": False, "state": "validated", "asset_id": "asset-complete"},
+        ), patch.object(
+            app,
+            "asset_record_by_id",
+            return_value=registered,
+        ), patch.object(app, "_generate_image_asset_impl") as provider:
+            result = app.generate_image_asset(payload)
+
+        provider.assert_not_called()
+        self.assertEqual(result["id"], "asset-complete")
+        self.assertEqual(result["imageExecutionState"], "validated")
+        self.assertTrue(result["idempotentReplay"])
+
     def test_generated_image_is_rejected_when_semantic_mismatch_remains_after_retry(self) -> None:
         first = {"id": "first", "status": "generated", "textFree": True}
         second = {"id": "second", "status": "generated", "textFree": True}
