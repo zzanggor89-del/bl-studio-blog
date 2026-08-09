@@ -6871,7 +6871,11 @@ class ImageManifestRevisionTests(unittest.TestCase):
             "role": app.REPRESENTATIVE_IMAGE_ROLE,
             "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
             "fullAiEditorialCover": True,
+            "scenePurpose": "verified_product_editorial_cover",
+            "productIdentityMode": "verified_reference_scene",
+            "actualDescription": "a red medicine pouch and matching retail package",
             "actualAuditStatus": "inspected",
+            "topicFitScore": 0.95,
             "topicFitScore": 0.95,
             "visualDefects": [],
             "coverTextAuditStatus": "inspected",
@@ -6911,6 +6915,7 @@ class ImageManifestRevisionTests(unittest.TestCase):
         }
 
         self.assertTrue(app._representative_cover_passed_pixel_contract(asset))
+        self.assertNotIn("scene_role_violation", app._generated_image_retry_reasons(asset))
         self.assertEqual(
             app._missing_cover_text(
                 ["코푸 시럽", "효능 · 사용법 · 주의사항"],

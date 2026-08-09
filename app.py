@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.76"
+APP_VERSION = "1.8.77"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -14712,9 +14712,9 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
         and scene_purpose
         and scene_purpose not in {
             "dosage_form_identity", "verified_product_cover", "official_product_cover",
-            "dosage_form_guide_cover", "administration_context", "paired_identity",
+            "dosage_form_guide_cover", "verified_product_editorial_cover", "editorial_cover",
+            "personal_care_product_illustration_cover", "administration_context", "paired_identity",
             "primary_difference", "decision_support", "secondary_difference",
-            "personal_care_product_illustration_cover",
         }
         and re.search(
             r"(?:medication|medicine|drug|bottle|tube|package|약병|의약품|약\s*용기|튜브|포장)",
