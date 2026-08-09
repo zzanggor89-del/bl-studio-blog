@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.58"
+APP_VERSION = "1.8.59"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -18763,6 +18763,7 @@ def request_tistory_platform_rewrite(
     ) or "- 명시 Claim ID 없음"
     tistory_policy = platform_policy("tistory")
     minimum_chars = int(tistory_policy.minimum_chars)
+    publishable_minimum_chars = publishable_content_minimum(tistory_policy.length_profile())
     target_min_chars = int(tistory_policy.target_min_chars)
     target_max_chars = int(tistory_policy.target_max_chars)
     generation_min_chars = min(target_max_chars, max(target_min_chars + 300, minimum_chars + 500))
@@ -18846,7 +18847,7 @@ def request_tistory_platform_rewrite(
         issue_codes: list[str] = []
         if not title:
             issue_codes.append("missing_title")
-        if visible_chars < minimum_chars:
+        if visible_chars < publishable_minimum_chars:
             issue_codes.append("content_too_short")
         if len(intro_paragraphs) < 2:
             issue_codes.append("intro_paragraphs_missing")
@@ -18863,6 +18864,7 @@ def request_tistory_platform_rewrite(
                 "issueCodes": issue_codes,
                 "visibleChars": visible_chars,
                 "minimumChars": minimum_chars,
+                "publishableMinimumChars": publishable_minimum_chars,
                 "introParagraphCount": len(intro_paragraphs),
                 "missingClaimIds": missing_claim_ids,
             },
@@ -18915,7 +18917,8 @@ def request_tistory_platform_rewrite(
         if "content_too_short" in issue_codes:
             visible_chars = int(validation.get("visibleChars") or 0)
             repair_instructions.append(
-                f"직전 본문은 {visible_chars}자였습니다. 문자 수 오차를 감안해 약 {generation_min_chars}자 이상, "
+                f"직전 본문은 {visible_chars}자였고 발행 하한은 {publishable_minimum_chars}자입니다. "
+                f"문자 수 오차를 감안해 약 {generation_min_chars}자 이상, "
                 f"최대 {target_max_chars}자 안에서 각 Claim의 의미를 근거 범위 내에서 충분히 설명하세요."
             )
         if "intro_paragraphs_missing" in issue_codes:
@@ -19171,10 +19174,11 @@ def run_checks(draft: dict[str, Any]) -> dict[str, Any]:
     length_spec = draft.get("lengthProfile") if isinstance(draft.get("lengthProfile"), dict) else {}
     visible_chars = markdown_visible_char_count(content)
     minimum_chars = int(length_spec.get("minimum") or 0)
+    publishable_minimum_chars = publishable_content_minimum(length_spec)
     target_chars = int(length_spec.get("targetMin") or minimum_chars)
-    if minimum_chars and visible_chars < minimum_chars:
+    if publishable_minimum_chars and visible_chars < publishable_minimum_chars:
         length_status = "차단"
-    elif target_chars and visible_chars < target_chars:
+    elif (minimum_chars and visible_chars < minimum_chars) or (target_chars and visible_chars < target_chars):
         length_status = "주의"
     else:
         length_status = "통과"
@@ -19264,7 +19268,7 @@ def run_checks(draft: dict[str, Any]) -> dict[str, Any]:
         {"key": "freshness", "label": "자료 최신성", "status": freshness_status, "detail": freshness_detail},
         {"key": "evidence_links", "label": "핵심 주장 근거 연결", "status": "주의" if time_sensitive and not evidence_links else "통과", "detail": f"본문 인라인 근거 링크 {len(evidence_links)}개 · 링크 없는 수치 문장 {len(numeric_without_link)}개"},
         {"key": "claims", "label": "검증 필요 주장", "status": "확인 필요" if risky_claims else "통과", "detail": f"수치·단정 표현 {len(risky_claims)}건" if risky_claims else "눈에 띄는 수치·단정 표현이 없습니다."},
-        {"key": "content_length", "label": "실본문 분량", "status": length_status, "detail": f"공백·Markdown 제외 {visible_chars}자" + (f" · 최소 {minimum_chars}자" if minimum_chars else " · 기존 글은 참고값")},
+        {"key": "content_length", "label": "실본문 분량", "status": length_status, "detail": f"공백·Markdown 제외 {visible_chars}자" + (f" · 발행 하한 {publishable_minimum_chars}자 · 권장 최소 {minimum_chars}자" if minimum_chars else " · 기존 글은 참고값")},
         {"key": "readability", "label": "모바일 가독성", "status": "주의" if readability["denseCount"] else "통과", "detail": f"긴 문단 {readability['denseCount']}개 · 가장 긴 문단 {readability['maxChars']}자 · 전체 문단 {readability['paragraphCount']}개"},
         {"key": "structure", "label": "글 구조", "status": structure_status, "detail": f"누락·오류: {', '.join(content_quality_issues[:5])}" if content_quality_issues else (f"누락: {', '.join(missing_sections)}" if missing_sections else f"주제별 소제목 {h2_count}개 · FAQ와 태그 본문은 선택 사항입니다.")},
         {"key": "original_contribution", "label": "독창적 기여", "status": originality["status"], "detail": originality["detail"] + (f" · 확인된 산출물: {', '.join(originality['artifacts'])}" if originality.get("artifacts") else "")},

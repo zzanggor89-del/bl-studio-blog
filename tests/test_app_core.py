@@ -6799,6 +6799,48 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertIn(f"〔C:{claim_id}〕", rewrite["content"])
         self.assertNotIn("[[C01]]", rewrite["content"])
 
+    def test_tistory_rewrite_uses_shared_publishable_floor_and_keeps_target_as_warning(self) -> None:
+        draft = self._draft()
+        claim_id = draft["claimSpecs"][0]["claimId"]
+        content = (
+            "확인할 내용을 먼저 정리합니다.\n\n"
+            "공식 안내와 비교할 순서를 이어서 살펴봅니다.\n\n"
+            "## 확인 기준\n"
+            + ("가" * 2420)
+            + "[[C01]]"
+        )
+        response = {
+            "choices": [{"message": {"content": json.dumps({
+                "title": "공식 안내를 기준으로 살펴볼 순서",
+                "content": content,
+            }, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False),
+            patch.object(app, "_json_request_with_transient_retries", return_value=response) as request,
+        ):
+            rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(rewrite["providerAttempts"], 1)
+        self.assertEqual(rewrite["repairReasons"], [])
+        self.assertGreaterEqual(
+            rewrite["validation"]["visibleChars"],
+            rewrite["validation"]["publishableMinimumChars"],
+        )
+        self.assertLess(rewrite["validation"]["visibleChars"], rewrite["validation"]["minimumChars"])
+        self.assertIn(f"〔C:{claim_id}〕", rewrite["content"])
+
+    def test_run_checks_warns_inside_shared_length_tolerance_instead_of_blocking(self) -> None:
+        draft = self._draft()
+        draft["content"] = "## 확인\n" + ("가" * 2450)
+        draft["lengthProfile"] = app.platform_policy("tistory").length_profile()
+        report = app.run_checks(draft)
+        length_check = next(item for item in report["checks"] if item.get("key") == "content_length")
+        self.assertEqual(length_check["status"], "주의")
+        self.assertIn("발행 하한 2400자", length_check["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
