@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.61"
+APP_VERSION = "1.8.62"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -9756,6 +9756,8 @@ def request_ai_section_additions(
     missing_chars: int,
     timeout: int,
     claim_marker_format: str = "canonical",
+    target_buffer_ratio: float = 1.0,
+    target_each_max: int = 560,
 ) -> dict[str, Any] | None:
     """Restore missing H2 blocks and expand weak sections one at a time.
 
@@ -9779,7 +9781,8 @@ def request_ai_section_additions(
     )[:requested_count]
     if not target_headings:
         return None
-    target_each = max(220, min(560, (max(0, missing_chars) + 180) // len(target_headings)))
+    buffered_total = int((max(0, missing_chars) + 180) * max(1.0, float(target_buffer_ratio or 1.0)))
+    target_each = max(220, min(max(220, int(target_each_max or 560)), buffered_total // len(target_headings)))
     additions: dict[str, str] = {}
     input_tokens = 0
     output_tokens = 0
@@ -9900,6 +9903,12 @@ H2 제목이나 구분자 없이 본문 문단만 출력하세요. 기존 원고
         "outputTokens": output_tokens,
         "sectionCount": len(accepted),
         "providerAttempts": provider_requests,
+        "requestedHeadings": target_headings,
+        "acceptedHeadings": list(accepted),
+        "acceptedVisibleChars": sum(
+            markdown_visible_char_count(value, exclude_whitespace=False)
+            for value in accepted.values()
+        ),
     }
 
 
@@ -19225,6 +19234,8 @@ def request_tistory_post_finalize_expansion(
         missing_chars=max(1, int(missing_chars or 0)),
         timeout=100,
         claim_marker_format="alias",
+        target_buffer_ratio=1.6,
+        target_each_max=820,
     )
     if not expansion:
         return None
@@ -19261,6 +19272,9 @@ def request_tistory_post_finalize_expansion(
         "cost": deepseek_cost_usd(DEEPSEEK_FLASH_MODEL, usage),
         "providerAttempts": int(expansion.get("providerAttempts") or 1),
         "sectionCount": int(expansion.get("sectionCount") or 0),
+        "requestedHeadings": list(expansion.get("requestedHeadings") or []),
+        "acceptedHeadings": list(expansion.get("acceptedHeadings") or []),
+        "acceptedVisibleChars": int(expansion.get("acceptedVisibleChars") or 0),
         "claimRepairReasons": list(claim_repairs),
     }
 
@@ -19318,9 +19332,10 @@ def finalize_tistory_variant(
         article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
     )
     repairs: list[str] = []
+    expansion_history: list[dict[str, Any]] = []
     length_profile = target.get("lengthProfile") if isinstance(target.get("lengthProfile"), dict) else platform_policy("tistory").length_profile()
     publishable_minimum = publishable_content_minimum(length_profile)
-    for _ in range(2):
+    for expansion_index in range(3):
         visible = markdown_visible_char_count(str(target.get("content") or ""))
         if not publishable_minimum or visible >= publishable_minimum:
             break
@@ -19332,6 +19347,15 @@ def finalize_tistory_variant(
             missing_chars=publishable_minimum - visible,
         )
         if not expansion:
+            expansion_history.append({
+                "attempt": expansion_index + 1,
+                "visibleBefore": visible,
+                "status": "no_accepted_sections",
+            })
+            print(
+                f"Tistory post-final expansion {expansion_index + 1}: "
+                f"visible={visible} status=no_accepted_sections"
+            )
             break
         target["annotatedContent"] = str(expansion.get("annotatedContent") or "")
         target["content"] = str(expansion.get("content") or "")
@@ -19344,10 +19368,29 @@ def finalize_tistory_variant(
             "tistory",
             article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
         )
+        expanded_visible = markdown_visible_char_count(str(target.get("content") or ""))
+        expansion_history.append({
+            "attempt": expansion_index + 1,
+            "visibleBefore": visible,
+            "visibleAfter": expanded_visible,
+            "acceptedVisibleChars": int(expansion.get("acceptedVisibleChars") or 0),
+            "acceptedHeadings": list(expansion.get("acceptedHeadings") or []),
+            "providerAttempts": int(expansion.get("providerAttempts") or 1),
+            "estimatedCostUsd": round(float(expansion.get("cost") or 0), 8),
+            "status": "expanded" if expanded_visible > visible else "no_net_growth",
+        })
+        print(
+            f"Tistory post-final expansion {expansion_index + 1}: "
+            f"visible={visible}->{expanded_visible} "
+            f"accepted={int(expansion.get('sectionCount') or 0)}"
+        )
+        if expanded_visible <= visible + 60:
+            break
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
-            f"tistory_post_finalize_content_too_short:{final_visible}/{publishable_minimum}"
+            f"tistory_post_finalize_content_too_short:{final_visible}/{publishable_minimum}:"
+            + json.dumps(expansion_history, ensure_ascii=False, separators=(",", ":"))[:900]
         )
     required_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(parent.get("annotatedContent") or "")))
     final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
@@ -19425,6 +19468,7 @@ def finalize_tistory_variant(
         "bodyImagePlacementCount": len(body_asset_ids),
         "representativeAssetId": representative_id,
         "repairs": unique(repairs),
+        "expansionHistory": expansion_history,
     }
     return target, bundle
 
