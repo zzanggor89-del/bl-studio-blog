@@ -16966,8 +16966,13 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
             variants[platform] = variant
         draft["platformVariants"] = variants
         draft = enrich_draft(draft)
-        draft, bundle = _attach_v3_contract(draft, "naver", article_id=draft_id)
+        draft, bundle = finalize_platform_evidence_contract(
+            draft,
+            "naver",
+            article_id=draft_id,
+        )
         bundle = _merge_platform_audit_gate(draft, bundle)
+        audit = dict(draft.get("finalEvidenceValidationV2") or {})
         draft["checks"] = run_checks(draft)
         _persist_v3_revision(draft_id, draft, bundle, "naver", shared_ledger=True)
         platform_records: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
@@ -16977,7 +16982,11 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
                 continue
-            variant, variant_bundle = _attach_v3_contract(variant, platform, article_id=draft_id)
+            variant, variant_bundle = finalize_platform_evidence_contract(
+                variant,
+                platform,
+                article_id=draft_id,
+            )
             variant_bundle = _merge_platform_audit_gate(variant, variant_bundle)
             variant["checks"] = run_checks(variant)
             _persist_v3_revision(draft_id, variant, variant_bundle, platform, shared_ledger=False)

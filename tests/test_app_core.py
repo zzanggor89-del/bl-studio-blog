@@ -1992,6 +1992,53 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertTrue(repaired["finalEvidenceValidationV2"]["attempted"])
         self.assertEqual(repaired["finalEvidenceValidationV2"]["status"], "passed")
 
+    def test_saved_draft_evidence_repair_uses_final_contract_and_returns_audit(self) -> None:
+        sources = [{
+            "title": "공식 복용 안내",
+            "url": "https://example.go.kr/drug",
+            "summary": "이 약은 하루 10mg 복용합니다.",
+            "official": True,
+            "type": "official",
+        }]
+        catalog = app.build_evidence_catalog(sources)
+        specs = app.build_claim_specs(catalog)
+        draft = {
+            "id": "saved-final-repair",
+            "keyword": "의약품",
+            "title": "의약품 복용 안내",
+            "outline": ["복용법"],
+            "articlePlan": {"faqCount": 0},
+            "sources": sources,
+            "evidenceCatalog": catalog,
+            "claimSpecs": specs,
+            "content": "도입 문단입니다.\n\n## 복용법\n이 약은 하루 15mg 복용합니다.",
+            "annotatedContent": "도입 문단입니다.\n\n## 복용법\n이 약은 하루 15mg 복용합니다.",
+            "platformVariants": {},
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_file = Path(temp_dir) / "posts.json"
+            queue_file = Path(temp_dir) / "queue.json"
+            app.write_json(posts_file, [draft])
+            app.write_json(queue_file, [])
+            with (
+                patch.object(app, "POSTS_FILE", posts_file),
+                patch.object(app, "QUEUE_FILE", queue_file),
+                patch.object(app, "enrich_draft", side_effect=lambda item: dict(item)),
+                patch.object(app, "run_checks", return_value={"ok": True}),
+                patch.object(app, "_persist_v3_revision"),
+                patch.object(app.JOB_STORE, "latest_human_review", return_value={}),
+                patch.object(app.JOB_STORE, "list_jobs", return_value=[]),
+            ):
+                result = app.repair_saved_draft_evidence({"ids": [draft["id"]]})
+
+            stored = app.read_json(posts_file, [])[0]
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["results"][0]["status"], "passed")
+        self.assertNotIn("15mg", stored["content"])
+        self.assertEqual(stored["finalEvidenceValidationV2"]["status"], "passed")
+
     def test_generate_draft_does_not_reprocess_validated_ai_candidate(self) -> None:
         headings = [
             "식사 전후에 달라지는 장면 기록",
