@@ -3776,9 +3776,19 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         metadata = app._image_contract_metadata({
             "visualIntent": "comparison",
             "allowedVisibleText": ["EVE", "PRO"],
+            "articleId": "article-1",
+            "manifestRevisionId": "manifest-1",
+            "manifestSlotId": "slot-1",
+            "sourceAssetMode": "context_only",
+            "productionMode": "generated_scene",
         })
 
         self.assertEqual(metadata["allowedVisibleText"], ["EVE", "PRO"])
+        self.assertEqual(metadata["articleId"], "article-1")
+        self.assertEqual(metadata["manifestRevisionId"], "manifest-1")
+        self.assertEqual(metadata["manifestSlotId"], "slot-1")
+        self.assertEqual(metadata["sourceAssetMode"], "context_only")
+        self.assertEqual(metadata["productionMode"], "generated_scene")
 
     def test_pipeline_image_audit_allows_only_contract_product_imprints(self) -> None:
         asset = inspect_image_asset({
@@ -4328,6 +4338,32 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("보호 안경", prompts[2]["prompt"])
         self.assertNotIn("공식 자료에서 확인한 제품 단서", prompts[2]["prompt"])
         self.assertEqual(prompts[2]["requiredObjects"][0], "아침 창가 빛")
+
+    def test_topical_image_intents_bind_to_matching_unique_headings_before_positional_fallback(self) -> None:
+        sources = [{
+            "collectionProvider": "MFDS DrugPrdtPrmsnInfoService07",
+            "itemName": "세비타비겔(니코틴산아미드)",
+            "dosageForm": "겔",
+            "appearance": "무색 투명한 겔",
+        }]
+        prompts = app.build_official_drug_image_prompts(
+            "세비타비겔",
+            "세비타비겔 사용법, 아침 저녁 중 언제 바르는 게 좋을까?",
+            (
+                "## 아침 사용, 기초 화장품 순서 어디에 끼나\n아침 순서를 확인합니다.\n"
+                "## 저녁 사용, 회복을 돕는 방법\n저녁 세안 후 준비합니다.\n"
+                "## 세비타비겔과 함께 쓰면 좋은 제품 조합\n제품 조합 전 허가 제형을 확인합니다.\n"
+                "## 사용 전후 주의할 점\n점막 접촉을 피합니다."
+            ),
+            3,
+            sources,
+        )
+
+        by_purpose = {item["scenePurpose"]: item["section"] for item in prompts}
+        self.assertEqual(by_purpose["timing_overview"], "아침 사용, 기초 화장품 순서 어디에 끼나")
+        self.assertEqual(by_purpose["preparation_before_use"], "저녁 사용, 회복을 돕는 방법")
+        self.assertEqual(by_purpose["dosage_form_identity"], "세비타비겔과 함께 쓰면 좋은 제품 조합")
+        self.assertEqual(len(set(by_purpose.values())), 3)
 
     def test_image_manifest_matrix_covers_every_supported_product_form_with_four_slots(self) -> None:
         drug_cases = [
@@ -5238,6 +5274,72 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             result = app.verify_remote_public_post("https://blog.naver.com/fredby", "검증할 글")
         self.assertFalse(result["confirmed"])
         self.assertEqual(result["reason"], "missing_remote_identity")
+
+    def test_context_only_vision_contract_does_not_require_a_product_or_dosing_device(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self):
+                analysis = {
+                    "description": "Split morning and evening bathroom counter with towels, cotton swabs, and an empty tray.",
+                    "subjects": ["towels", "cotton swabs", "empty tray"],
+                    "visibleText": "",
+                    "visualDefects": [],
+                    "semanticKeywords": ["towels", "cotton swabs", "tray"],
+                    "anatomyProblem": False,
+                    "topicFitScore": 0.95,
+                    "unrelatedToIntendedScene": False,
+                    "dosageFormSeen": "none",
+                    "containerTypeSeen": "none",
+                    "topicalApplicationSeen": False,
+                    "medicineProductVisible": False,
+                    "dosingDeviceSeen": "none",
+                    "dosingActionVisible": False,
+                    "beverageContainerVisible": False,
+                    "pregnancyTestResultVisible": False,
+                    "cosmeticTreatmentSeen": False,
+                    "requiredObjectsSeen": ["아침 창가 빛", "저녁 조명", "깨끗한 면봉과 빈 트레이"],
+                    "requiredObjectsMissing": [],
+                    "forbiddenObjectsSeen": [],
+                    "comparisonGroupsSeen": 0,
+                }
+                return json.dumps({"choices": [{"message": {"content": json.dumps(analysis, ensure_ascii=False)}}]}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=90):
+            captured["request"] = json.loads(request.data.decode("utf-8"))
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "context.png"
+            path.write_bytes(b"pixel-placeholder")
+            asset = {
+                "file": "/media/context.png",
+                "scene": "아침과 저녁 사용 시점을 보여주는 세면대 장면",
+                "alt": "아침과 저녁 생활 환경을 구분한 장면",
+                "section": "제품 조합",
+                "sectionEvidence": "다른 제품과 조합을 확인합니다.",
+                "scenePurpose": "timing_overview",
+                "sourceAssetMode": "context_only",
+                "productIdentityMode": "context_without_recreated_product",
+                "productName": "세비타비겔",
+                "dosageKind": "gel",
+                "requiredObjects": ["아침 창가 빛", "저녁 조명", "깨끗한 면봉과 빈 트레이"],
+            }
+            with patch.dict(os.environ, {"LAOZHANG_API_KEY": "unit-key"}, clear=False), patch.object(
+                app, "_image_local_path", return_value=path
+            ), patch.object(app, "compute_perceptual_hash", return_value="sha:test"), patch.object(
+                app, "config_data", return_value={"image": {"visionAuditEnabled": True}}
+            ), patch.object(app, "urlopen", side_effect=fake_urlopen):
+                result = app._vision_analyze_generated_image(asset)
+
+        instruction = captured["request"]["messages"][0]["content"][0]["text"]
+        self.assertIn("intentional context-only editorial scene", instruction)
+        self.assertIn("아침 창가 빛", instruction)
+        self.assertIn("Expected medicine route and dosage form for mismatch checking only: not supplied", instruction)
+        self.assertEqual(result["requiredObjectsMissing"], [])
+        self.assertEqual(result["topicFitScore"], 0.95)
 
     def test_generated_image_pixel_failure_gets_exactly_one_retry(self) -> None:
         first = {"id": "first", "status": "generated", "textFree": True}

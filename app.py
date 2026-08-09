@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.52"
+APP_VERSION = "1.8.53"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -12679,12 +12679,29 @@ def build_official_drug_image_prompts(
             "브랜드 라벨·로고·글자는 만들지 않는다."
         )
 
-    def find_section(*terms: str) -> dict[str, Any]:
-        for section in sections:
-            haystack = f"{section.get('heading', '')} {section.get('body', '')}"
-            if any(term in haystack for term in terms):
+    def find_section(*terms: str, used: set[str] | None = None) -> dict[str, Any]:
+        """Bind an image intent to one unused section, preferring its heading.
+
+        The legacy matcher searched the complete article body and repeatedly
+        selected the first section because common words such as ``사용`` also
+        appeared in later paragraphs. ``bind_image_plan`` then moved duplicate
+        slots to the next unused heading without checking meaning, which could
+        attach an AM/PM scene to a product-combination section.
+        """
+        used = used or set()
+        candidates = [
+            section for section in sections
+            if str(section.get("id") or section.get("sectionId") or "") not in used
+        ]
+        for section in candidates:
+            heading = str(section.get("heading") or "")
+            if any(term and term in heading for term in terms):
                 return section
-        return sections[0] if sections else {"heading": "본문", "body": content}
+        for section in candidates:
+            body = str(section.get("body") or "")
+            if any(term and term in body for term in terms):
+                return section
+        return candidates[0] if candidates else ({"heading": "본문", "body": content} if not sections else sections[0])
 
     dosage_kind = str(identity.get("dosageKind") or "other")
     dosage_label = str(identity.get("dosageLabel") or "의약품 제형")
@@ -12739,7 +12756,7 @@ def build_official_drug_image_prompts(
             "subjects": dosage_subjects,
         },
         {
-            "terms": ("사용법", "사용 전", "깨끗", "외용"),
+            "terms": ("사용법", "사용 전", "깨끗", "외용", "세안", "저녁 사용"),
             "role": "action",
             "purpose": "preparation_before_use",
             "prompt": (
@@ -12967,8 +12984,12 @@ def build_official_drug_image_prompts(
                 oral_specs.append(candidate)
         specifications = oral_specs
     results: list[dict[str, Any]] = []
+    used_section_ids: set[str] = set()
     for index, spec in enumerate(specifications[:image_count]):
-        section = find_section(*spec["terms"])
+        section = find_section(*spec["terms"], used=used_section_ids)
+        section_identity = str(section.get("id") or section.get("sectionId") or "")
+        if section_identity:
+            used_section_ids.add(section_identity)
         body = re.sub(r"\s+", " ", str(section.get("body") or "")).strip()
         evidence = re.split(r"(?<=[.!?다요])\s+", body or str(section.get("heading") or "본문"))[0][:180]
         results.append({
@@ -13105,7 +13126,9 @@ def _image_contract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "visualIntent", "slotId", "claimId", "evidenceBinding", "renderer",
         "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
         "allowedVisibleText", "coverText", "visibleTextBudget", "thumbnailSafeArea",
-        "planOrder",
+        "planOrder", "articleId", "manifestRevisionId", "manifestSlotId",
+        "sourceAssetMode", "sourceAssetRequired", "sourceAssetVerified",
+        "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
     )
     return {
         key: copy.deepcopy(payload.get(key))
@@ -14090,16 +14113,26 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         detail = "low"
     mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(path.suffix.lower(), "image/png")
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    scene_purpose = str(result.get("scenePurpose") or "").strip()
+    source_asset_mode = str(result.get("sourceAssetMode") or "").strip()
+    context_only = (
+        source_asset_mode == "context_only"
+        or str(result.get("productIdentityMode") or "") == "context_without_recreated_product"
+    )
+    intended_values = (
+        result.get("scene"), result.get("alt"),
+        result.get("dominantSubjectEn"), result.get("dominantSubject"),
+        # A section can discuss broader prose than this one illustration. Pixel
+        # QA validates the manifest scene; placement semantics are audited by
+        # the manifest/renderer layer instead of being mixed into vision QA.
+        None if context_only else result.get("section"),
+        None if context_only else result.get("sectionEvidence"),
+    )
     intended_scene = re.sub(
-        r"\s+", " ",
-        " ".join(str(value or "") for value in (
-            result.get("section"), result.get("sectionEvidence"), result.get("scene"),
-            result.get("dominantSubjectEn"), result.get("dominantSubject"), result.get("alt"),
-        )),
+        r"\s+", " ", " ".join(str(value or "") for value in intended_values)
     ).strip()[:1200]
-    expected_dosage = re.sub(
-        r"\s+",
-        " ",
+    expected_dosage = "" if context_only else re.sub(
+        r"\s+", " ",
         f"{result.get('productName') or ''} {result.get('routeKind') or ''} {result.get('dosageKind') or ''} {result.get('dosageLabel') or ''}",
     ).strip()
     required_objects = [
@@ -14112,12 +14145,23 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         for item in (result.get("forbiddenObjects") or [])
         if str(item).strip()
     ][:20]
+    visual_contract = (
+        f"\nManifest scene purpose: {scene_purpose or 'unknown'}. "
+        f"Source asset mode: {source_asset_mode or ('context_only' if context_only else 'unknown')}. "
+        f"Required visible objects: {json.dumps(required_objects, ensure_ascii=False)}. "
+        f"Forbidden visible objects: {json.dumps(forbidden_objects, ensure_ascii=False)}. "
+        "Judge requiredObjectsSeen/Missing and forbiddenObjectsSeen only against these explicit arrays. "
+    )
+    if context_only:
+        visual_contract += (
+            "This is an intentional context-only editorial scene. A medicine product, package, label, "
+            "tube, bottle, dosage form, or dosing device is NOT required unless it is explicitly listed "
+            "in Required visible objects. Do not mark their absence as a defect or topic mismatch. "
+        )
     comparison_contract = ""
     if str(result.get("visualIntent") or "") == "comparison":
         comparison_contract = (
             f"\nComparison slot: {result.get('slotId') or result.get('scenePurpose') or 'unknown'}. "
-            f"Required visible objects: {json.dumps(required_objects, ensure_ascii=False)}. "
-            f"Forbidden visible objects: {json.dumps(forbidden_objects, ensure_ascii=False)}. "
             "Inspect the pixels and report which required objects are actually missing and which forbidden objects are actually visible. "
             "For a paired_identity slot, comparisonGroupsSeen is the number of clearly separate medicine-product groups visible."
         )
@@ -14146,7 +14190,7 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         "Classify a large kitchen measuring cup or glass jug as kitchen measuring jug, not medicine dosing cup. "
         "Set dosingActionVisible to false when the medicine bottle, dosing cup, and syringe are merely placed beside each other without an actual measuring action. "
         "Judge topicFitScore from the visible pixels versus that intended scene; never claim that an object is visible merely because it appears in the intended description."
-        f"{comparison_contract}"
+        f"{visual_contract}{comparison_contract}"
     )
     request_body = {
         "model": model,
