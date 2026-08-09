@@ -6645,6 +6645,27 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertTrue(store.finish_outbox_event(first["event_id"], success=False, error="invalid section", retryable=False))
             self.assertEqual(store.claim_outbox_event_by_key(event_key, "worker-3")["state"], "dead_letter")
 
+    def test_explicit_retry_requeues_dead_letter_without_erasing_attempt_history(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            store.persist_image_revision("article", self._identity(), self._manifest("manifest-a"))
+            store.activate_image_revision("article", "manifest-a", expected_pointer_version=0)
+            event_key = "render:article:manifest-a:naver"
+            first = store.claim_outbox_event_by_key(event_key, "worker-1")
+            self.assertTrue(store.finish_outbox_event(
+                first["event_id"], success=False, error="old renderer rejected asset", retryable=False,
+            ))
+
+            self.assertTrue(store.requeue_dead_letter_event(
+                event_key, reason="manual_editor_transfer:naver",
+            ))
+            retried = store.claim_outbox_event_by_key(event_key, "worker-2")
+            self.assertEqual(retried["state"], "processing")
+            self.assertEqual(retried["attempts"], 2)
+            self.assertIn("manual_editor_transfer:naver", retried["last_error"])
+            self.assertIn("old renderer rejected asset", retried["last_error"])
+            self.assertFalse(store.requeue_dead_letter_event(event_key))
+
     def test_mfds_product_asset_stays_direct_product_identity(self) -> None:
         identity = app.build_product_identity_set(
             "베아로반연고", "베아로반연고 식별",

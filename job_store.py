@@ -1502,6 +1502,33 @@ class JobStore:
             )
             return result.rowcount == 1
 
+    def requeue_dead_letter_event(self, event_key: str, *, reason: str = "manual_retry") -> bool:
+        """Requeue one terminal outbox event without erasing its audit history.
+
+        This is intentionally limited to ``dead_letter`` rows.  It gives an
+        explicit operator retry a safe path after code or configuration has
+        changed, while concurrent/automatic workers remain unable to revive a
+        terminal event implicitly.
+        """
+        now = _now_iso()
+        retry_note = f"retry requested: {str(reason or 'manual_retry')[:240]}"
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                "SELECT last_error FROM outbox_events WHERE event_key=? AND state='dead_letter'",
+                (str(event_key),),
+            ).fetchone()
+            if not row:
+                return False
+            previous_error = str(row["last_error"] or "").strip()
+            audit_error = retry_note if not previous_error else f"{retry_note} | previous: {previous_error}"
+            result = connection.execute(
+                """UPDATE outbox_events SET state='pending', available_at=?,
+                locked_by='', locked_at='', last_error=?, updated_at=?
+                WHERE event_key=? AND state='dead_letter'""",
+                (now, audit_error[:1000], now, str(event_key)),
+            )
+            return result.rowcount == 1
+
     def backfill_image_revisions(self) -> dict[str, int]:
         """Idempotently import compatibility metadata; evidence tables are untouched."""
         imported = active = skipped = 0

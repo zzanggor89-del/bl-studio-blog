@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.66"
+APP_VERSION = "1.8.67"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -21801,9 +21801,29 @@ class AppHandler(BaseHTTPRequestHandler):
                 if canonical_bundle.get("document"):
                     if active_manifest_hash:
                         render_worker_id = f"editor-transfer:{uuid.uuid4()}"
+                        render_event_key = f"render:{draft_id}:{active_manifest_hash}:{platform}"
                         render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
-                            f"render:{draft_id}:{active_manifest_hash}:{platform}", render_worker_id,
+                            render_event_key, render_worker_id,
                         )
+                        # A manual editor hand-off is also an explicit operator
+                        # retry.  Let it re-run a formerly terminal validation
+                        # after the renderer/configuration has been repaired,
+                        # but never let an automatic publish silently revive it.
+                        if (
+                            render_outbox_event.get("state") == "dead_letter"
+                            and mode == "session"
+                            and not bool(payload.get("autoPublish"))
+                            and JOB_STORE.requeue_dead_letter_event(
+                                render_event_key,
+                                reason=f"manual_editor_transfer:{platform}",
+                            )
+                        ):
+                            JOB_STORE.transition_platform_render(
+                                draft_id, active_manifest_hash, platform, "queued",
+                            )
+                            render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
+                                render_event_key, render_worker_id,
+                            )
                         if render_outbox_event.get("state") == "processing" and str(render_outbox_event.get("locked_by") or "") != render_worker_id:
                             return json_response(self, {"error": "같은 manifest의 플랫폼 렌더가 이미 진행 중입니다."}, 409)
                         if render_outbox_event.get("state") == "dead_letter":
