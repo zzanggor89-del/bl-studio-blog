@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.77"
+APP_VERSION = "1.8.78"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -13242,6 +13242,7 @@ def build_official_drug_image_prompts(
             ),
             "alt": spec["alt"],
             "section": str(section.get("heading") or "본문"),
+            "sectionId": section_identity,
             "scene": spec["alt"],
             "role": spec["role"],
             "visualSubjects": list(spec["subjects"]),
@@ -14171,6 +14172,55 @@ def _reconcile_comparison_required_objects(result: dict[str, Any]) -> dict[str, 
     return reconciled
 
 
+def _reconcile_editorial_cover_required_objects(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove only generic missing-text claims disproved by exact cover OCR."""
+    reconciled = dict(result)
+    if (
+        str(reconciled.get("role") or reconciled.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+        or str(reconciled.get("renderer") or "") != REFERENCE_EDITORIAL_COVER_RENDERER
+        or reconciled.get("coverTextMatch") is not True
+    ):
+        return reconciled
+    missing = [
+        str(item).strip()
+        for item in (reconciled.get("requiredObjectsMissing") or [])
+        if str(item).strip()
+    ]
+    if not missing:
+        return reconciled
+    intended = [
+        _normalized_cover_text(item)
+        for item in (reconciled.get("intendedText") or [])
+        if _normalized_cover_text(item)
+    ]
+    if not intended:
+        cover_text = reconciled.get("coverText") if isinstance(reconciled.get("coverText"), dict) else {}
+        intended = [
+            _normalized_cover_text(cover_text.get(key))
+            for key in ("headline", "sublabel")
+            if _normalized_cover_text(cover_text.get(key))
+        ]
+    resolved = []
+    for item in missing:
+        normalized = _normalized_cover_text(item)
+        if any(text in normalized for text in intended) and re.search(
+            r"제목|문구|헤드라인|라벨|headline|title|label|copy", item, flags=re.IGNORECASE,
+        ):
+            resolved.append(item)
+    if resolved:
+        resolved_set = set(resolved)
+        reconciled["requiredObjectsMissing"] = [item for item in missing if item not in resolved_set]
+        reconciled["requiredObjectsSeen"] = unique([
+            *(reconciled.get("requiredObjectsSeen") or []),
+            *resolved,
+        ])
+        reconciled["auditReconciliations"] = unique([
+            *(reconciled.get("auditReconciliations") or []),
+            *(f"exact_cover_ocr_confirmed:{item}" for item in resolved),
+        ])
+    return reconciled
+
+
 def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
     """Inspect actual pixels with a vision model; never infer from the prompt.
 
@@ -14521,6 +14571,7 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
             "visionAuditError": "",
         })
         result = _reconcile_comparison_required_objects(result)
+        result = _reconcile_editorial_cover_required_objects(result)
     except Exception as exc:
         result["actualAuditStatus"] = "inspection_unavailable"
         result["visionAuditError"] = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", str(exc))[:300]
@@ -15404,6 +15455,7 @@ def _content_image_sections(keyword: str, title: str, outline: list[str], conten
     sections: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     preface: list[str] = []
+    heading_occurrences: dict[str, int] = {}
     for raw_line in str(content or "").replace("\r\n", "\n").split("\n"):
         line = re.sub(r"\s+", " ", re.sub(r"[*_>`|]", "", raw_line)).strip(" -")
         heading_match = re.match(r"^#{2,6}\s+(.+)$", line)
@@ -15411,7 +15463,15 @@ def _content_image_sections(keyword: str, title: str, outline: list[str], conten
             if current and current.get("heading"):
                 current["body"] = " ".join(current.get("body", "").split())[:1200]
                 sections.append(current)
-            current = {"heading": heading_match.group(1).strip(), "body": ""}
+            heading = heading_match.group(1).strip()
+            normalized_heading = re.sub(r"\s+", " ", heading).strip().lower()
+            occurrence = heading_occurrences.get(normalized_heading, 0)
+            heading_occurrences[normalized_heading] = occurrence + 1
+            current = {
+                "heading": heading,
+                "body": "",
+                "sectionId": stable_id("sec", keyword, heading, occurrence),
+            }
             continue
         if not line:
             continue
@@ -15428,9 +15488,20 @@ def _content_image_sections(keyword: str, title: str, outline: list[str], conten
     for heading in outline:
         clean_heading = re.sub(r"\s+", " ", str(heading or "")).strip()
         if clean_heading and clean_heading not in known_headings and not any(term in clean_heading.lower() for term in excluded):
-            sections.append({"heading": clean_heading, "body": ""})
+            normalized_heading = clean_heading.lower()
+            occurrence = heading_occurrences.get(normalized_heading, 0)
+            heading_occurrences[normalized_heading] = occurrence + 1
+            sections.append({
+                "heading": clean_heading,
+                "body": "",
+                "sectionId": stable_id("sec", keyword, clean_heading, occurrence),
+            })
     if not sections:
-        sections = [{"heading": "핵심 내용", "body": " ".join(preface)[:1200]}]
+        sections = [{
+            "heading": "핵심 내용",
+            "body": " ".join(preface)[:1200],
+            "sectionId": stable_id("sec", keyword, "핵심 내용", 0),
+        }]
     return sections
 
 
@@ -15771,6 +15842,7 @@ def build_content_image_prompts(
             ),
             "alt": f"{heading} 내용을 보여주는 이미지",
             "section": heading,
+            "sectionId": str(section.get("sectionId") or ""),
             "scene": scene_source[:300],
             "role": spec["role"],
             "assetRole": spec["role"],

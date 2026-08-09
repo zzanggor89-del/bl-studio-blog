@@ -5269,6 +5269,56 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(mapped[0]["sectionId"], pinned_id)
         self.assertEqual(mapped[0]["mappingSource"], "sectionId")
 
+    def test_image_plans_carry_keyword_scoped_section_ids_before_generation(self) -> None:
+        keyword = "코푸시럽"
+        content = (
+            "## 성분과 제형 확인\n공식 허가자료에서 시럽 제형을 확인합니다.\n\n"
+            "## 복용 전 용량 확인\n전용 투약도구로 용량을 확인합니다.\n\n"
+            "## 복용 시 주의사항\n다른 약과 함께 쓸 때 약사에게 확인합니다."
+        )
+        expected_ids = {
+            app.stable_id("sec", keyword, heading, 0)
+            for heading in ("성분과 제형 확인", "복용 전 용량 확인", "복용 시 주의사항")
+        }
+        general = app.build_content_image_prompts(
+            keyword,
+            ["성분과 제형 확인", "복용 전 용량 확인", "복용 시 주의사항"],
+            "코푸시럽 확인 방법",
+            content,
+            3,
+            sources=[],
+        )
+        official = app.build_official_drug_image_prompts(
+            keyword,
+            "코푸시럽 효능과 복용법",
+            content,
+            3,
+            sources=[{
+                "collectionProvider": "MFDS 의약품안전나라",
+                "official": True,
+                "itemName": "코푸시럽에스",
+                "dosageForm": "시럽",
+                "itemSeq": "196900058",
+            }],
+        )
+
+        self.assertTrue(all(item.get("sectionId") in expected_ids for item in general))
+        self.assertTrue(all(item.get("sectionId") in expected_ids for item in official))
+        self.assertEqual(len({item["sectionId"] for item in official}), 3)
+
+    def test_exact_cover_ocr_reconciles_generic_missing_headline_only(self) -> None:
+        result = app._reconcile_editorial_cover_required_objects({
+            "role": app.REPRESENTATIVE_IMAGE_ROLE,
+            "renderer": app.REFERENCE_EDITORIAL_COVER_RENDERER,
+            "coverTextMatch": True,
+            "intendedText": ["코푸 시럽", "효능 · 사용법 · 주의사항"],
+            "requiredObjectsSeen": ["빨간 제품 포장"],
+            "requiredObjectsMissing": ["큰 코푸 시럽 제목", "검증된 빨간 제품 포장"],
+        })
+
+        self.assertEqual(result["requiredObjectsMissing"], ["검증된 빨간 제품 포장"])
+        self.assertIn("큰 코푸 시럽 제목", result["requiredObjectsSeen"])
+
     def test_legacy_document_and_canonical_ir_share_keyword_scoped_section_ids(self) -> None:
         content = "## 첫 문단\n첫 문단의 충분한 설명입니다. 같은 이미지가 정확한 문단에 유지되는지 확인합니다.\n\n## 둘째 문단\n둘째 문단의 충분한 설명입니다. 플랫폼 렌더링에서도 같은 계약을 사용합니다."
         draft = app.enrich_draft({
