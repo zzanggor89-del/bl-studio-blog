@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.57"
+APP_VERSION = "1.8.58"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -18753,14 +18753,19 @@ def request_tistory_platform_rewrite(
             normalized_id = str(claim_id or "").strip()
             if normalized_id and block_text and normalized_id not in claim_text_by_id:
                 claim_text_by_id[normalized_id] = block_text
+    claim_alias_by_id = {claim_id: f"C{index:02d}" for index, claim_id in enumerate(claim_ids, start=1)}
+    parent_content_for_prompt = parent_content
+    for claim_id, alias in claim_alias_by_id.items():
+        parent_content_for_prompt = parent_content_for_prompt.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
     claim_contract = "\n".join(
-        f"- {claim_id}: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 ID 문장'}"
+        f"- [[{claim_alias_by_id[claim_id]}]]: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 표식 문장'}"
         for claim_id in claim_ids
     ) or "- 명시 Claim ID 없음"
     tistory_policy = platform_policy("tistory")
     minimum_chars = int(tistory_policy.minimum_chars)
     target_min_chars = int(tistory_policy.target_min_chars)
     target_max_chars = int(tistory_policy.target_max_chars)
+    generation_min_chars = min(target_max_chars, max(target_min_chars + 300, minimum_chars + 500))
     policy = resolve_deepseek_policy("platform_rewrite", profile, draft.get("keyword"), parent_title)
     model = str(policy["model"])
     prompt = f"""다음 네이버 승인 원고를 같은 근거 범위 안에서 티스토리용 독립 원고로 다시 작성하세요.
@@ -18771,16 +18776,16 @@ def request_tistory_platform_rewrite(
 {claim_contract}
 
 네이버 승인 원고:
-{parent_content}
+{parent_content_for_prompt}
 
 필수 규칙:
 - 새 사실, 수치, 효능, 사용법, 주의사항을 추가하지 않습니다.
-- 원문의 모든 Claim ID 표식 `〔C:...〕`을 정확히 한 번 이상 보존합니다.
+- 원문의 모든 짧은 Claim 별칭 `[[C01]]` 형식을 정확히 보존합니다. 긴 내부 ID를 직접 만들지 않습니다.
 - 근거 링크 URL은 바꾸거나 새로 만들지 않습니다.
 - 제목은 검색 의도는 유지하되 네이버 제목과 문장 구조가 달라야 합니다.
 - 첫 H2 전에 제목 없는 도입 문단을 2개 이상 작성합니다.
 - 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
-- 공백과 Markdown을 제외한 본문은 최소 {minimum_chars}자, 권장 {target_min_chars}~{target_max_chars}자로 작성합니다.
+- 공백과 Markdown을 제외한 본문은 검증 최소 {minimum_chars}자보다 여유 있게 약 {generation_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
 - FAQ와 참고자료가 원문에 있으면 같은 근거 범위에서 유지하되 질문 표현은 새로 씁니다.
@@ -18820,6 +18825,13 @@ def request_tistory_platform_rewrite(
             r"^```(?:markdown|md|text)?\s*|\s*```$", "", str(parsed.get("content") or "").strip(),
             flags=re.IGNORECASE,
         ).strip()
+        for claim_id, alias in claim_alias_by_id.items():
+            content = re.sub(
+                rf"\[{{1,2}}\s*{re.escape(alias)}\s*\]{{1,2}}",
+                f"〔C:{claim_id}〕",
+                content,
+                flags=re.IGNORECASE,
+            )
         visible_chars = markdown_visible_char_count(content)
         first_h2 = re.search(r"(?m)^##\s+", content)
         intro_paragraphs = [
@@ -18885,9 +18897,14 @@ def request_tistory_platform_rewrite(
             break
 
         previous_projection = json.dumps(
-            {"title": str(rewrite.get("title") or ""), "content": str(rewrite.get("content") or "")},
+            {
+                "title": str(rewrite.get("title") or ""),
+                "content": str(rewrite.get("content") or ""),
+            },
             ensure_ascii=False,
         )
+        for claim_id, alias in claim_alias_by_id.items():
+            previous_projection = previous_projection.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
         repair_instructions = [
             "아래 직전 생성 결과를 기준으로 지적된 문제만 고쳐 완전한 JSON 원고를 다시 출력하세요. "
             "통과한 문단과 Claim은 유지하고 새 사실은 추가하지 마세요.",
@@ -18898,15 +18915,15 @@ def request_tistory_platform_rewrite(
         if "content_too_short" in issue_codes:
             visible_chars = int(validation.get("visibleChars") or 0)
             repair_instructions.append(
-                f"직전 본문은 {visible_chars}자였습니다. 공백·Markdown 제외 최소 {minimum_chars}자를 충족하고 "
-                f"권장 {target_min_chars}~{target_max_chars}자 안에서 각 Claim의 의미를 근거 범위 내에서 충분히 설명하세요."
+                f"직전 본문은 {visible_chars}자였습니다. 문자 수 오차를 감안해 약 {generation_min_chars}자 이상, "
+                f"최대 {target_max_chars}자 안에서 각 Claim의 의미를 근거 범위 내에서 충분히 설명하세요."
             )
         if "intro_paragraphs_missing" in issue_codes:
             repair_instructions.append("첫 H2 앞에 제목이나 목록이 아닌 서로 다른 도입 문단을 반드시 2개 이상 두세요.")
         if "missing_claim_ids" in issue_codes:
             missing_ids = [str(item) for item in (validation.get("missingClaimIds") or []) if str(item)]
             missing_checklist = "\n".join(
-                f"- {claim_id}: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 ID 문장'}"
+                f"- [[{claim_alias_by_id[claim_id]}]]: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 표식 문장'}"
                 for claim_id in missing_ids
             ) or claim_contract
             repair_instructions.append(

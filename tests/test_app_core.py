@@ -6744,7 +6744,7 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             "## 사용 전에 볼 기준\n"
             + ("공식 안내에 적힌 확인 항목을 차례대로 살펴봅니다. " * 180)
         )
-        valid_content = content_without_claim_marker + f"〔C:{claim_id}〕"
+        valid_content = content_without_claim_marker + "[[C01]]"
         responses = [
             {
                 "choices": [{"message": {"content": json.dumps({
@@ -6781,6 +6781,10 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertIn("missing_claim_ids", rewrite["repairReasons"])
         self.assertEqual(rewrite["usage"]["inputTokens"], 60)
         self.assertEqual(rewrite["usage"]["outputTokens"], 45)
+        first_request = json.loads(request.call_args_list[0].args[0].data.decode("utf-8"))
+        first_prompt = first_request["messages"][1]["content"]
+        self.assertIn("[[C01]]", first_prompt)
+        self.assertNotIn(claim_id, first_prompt)
         second_request = json.loads(request.call_args_list[1].args[0].data.decode("utf-8"))
         second_prompt = second_request["messages"][1]["content"]
         self.assertIn("직전 본문은", second_prompt)
@@ -6788,9 +6792,12 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertIn("짧은 결과", second_prompt)
         third_request = json.loads(request.call_args_list[2].args[0].data.decode("utf-8"))
         third_prompt = third_request["messages"][1]["content"]
-        self.assertIn(claim_id, third_prompt)
         self.assertIn("사용 전 제품의 공식 안내를 확인합니다.", third_prompt)
         self.assertIn("공식 안내를 읽는 순서와 확인 기준", third_prompt)
+        self.assertIn("[[C01]]", third_prompt)
+        self.assertNotIn(f"〔C:{claim_id}〕", third_prompt)
+        self.assertIn(f"〔C:{claim_id}〕", rewrite["content"])
+        self.assertNotIn("[[C01]]", rewrite["content"])
 
 
 if __name__ == "__main__":
