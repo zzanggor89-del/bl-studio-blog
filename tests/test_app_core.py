@@ -6875,6 +6875,8 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         })
         expanded = (
             "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 확인\n\n"
+            "첫째, 공식 안내의 첫 조건을 확인합니다.\n\n"
+            "셋째, 확인한 범위를 벗어나 단정하지 않습니다.\n\n"
             + ("공식 안내 범위 안에서 적용 조건을 차례로 확인합니다. " * 120)
             + f"〔C:{claim_id}〕"
         )
@@ -6904,6 +6906,9 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertEqual(finalized["lengthProfile"]["platform"], "naver")
         self.assertGreaterEqual(finalized["postFinalizeValidationV2"]["visibleChars"], 1620)
         self.assertIn("focused_section_expansion", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertIn("deterministic_structure_repair", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertIn("먼저, 공식 안내의 첫 조건", finalized["content"])
+        self.assertNotIn("셋째, 확인한 범위", finalized["content"])
 
     def test_post_finalize_short_tistory_projection_uses_focused_expansion(self) -> None:
         parent = self._draft()
@@ -6922,7 +6927,13 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             "platformVariantPolicy": "canonical_claims_independent_projection",
             "ai": {"provider": "DeepSeek", "providerAttempts": 1, "cost": 0.0001},
         }
-        expanded_content = "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 독립 목차\n\n" + ("보완 문장입니다. " * 310) + f"〔C:{claim_id}〕"
+        expanded_content = (
+            "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 독립 목차\n\n"
+            "첫째, 공식 안내의 첫 조건을 살핍니다.\n\n"
+            "셋째, 확인되지 않은 범위는 단정하지 않습니다.\n\n"
+            + ("보완 문장입니다. " * 310)
+            + f"〔C:{claim_id}〕"
+        )
         expansion = {
             "annotatedContent": expanded_content,
             "content": app.strip_claim_markers(expanded_content),
@@ -6949,6 +6960,9 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertGreaterEqual(finalized["postFinalizeValidationV2"]["visibleChars"], 2400)
         self.assertEqual(finalized["outline"], ["독립 목차"])
         self.assertIn("focused_section_expansion", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertIn("deterministic_structure_repair", finalized["postFinalizeValidationV2"]["repairs"])
+        self.assertIn("먼저, 공식 안내의 첫 조건", finalized["content"])
+        self.assertNotIn("셋째, 확인되지 않은 범위", finalized["content"])
         self.assertEqual(finalized["ai"]["providerAttempts"], 2)
 
     def test_post_finalize_short_tistory_projection_is_never_saved_as_success(self) -> None:

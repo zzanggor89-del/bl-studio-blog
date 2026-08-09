@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.70"
+APP_VERSION = "1.8.71"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -19513,6 +19513,28 @@ def _merge_platform_expansion_usage(target: dict[str, Any], expansion: dict[str,
     target["ai"] = ai
 
 
+def apply_final_platform_structure_repairs(
+    draft: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Apply deterministic structure repairs after the last AI text transform.
+
+    Initial generation already repairs mechanical FAQ/ordinal defects, but a
+    later focused expansion can introduce the same defects again.  Keep this
+    final pass platform-neutral and claim-preserving so both renderers validate
+    the exact text that will be persisted.
+    """
+    target = dict(draft)
+    annotated_before = str(target.get("annotatedContent") or target.get("content") or "")
+    annotated_after = repair_draft_structure_locally(
+        annotated_before,
+        str(target.get("keyword") or ""),
+    )
+    target["annotatedContent"] = annotated_after
+    target["content"] = strip_claim_markers(annotated_after)
+    target["contentBlocks"] = parse_content_blocks(target["content"])
+    return target, annotated_after != annotated_before
+
+
 def finalize_naver_draft(
     draft: dict[str, Any],
     *,
@@ -19588,6 +19610,9 @@ def finalize_naver_draft(
         })
         if expanded_visible <= visible + 60:
             break
+    target, structure_repaired = apply_final_platform_structure_repairs(target)
+    if structure_repaired:
+        repairs.append("deterministic_structure_repair")
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
@@ -19755,6 +19780,9 @@ def finalize_tistory_variant(
         )
         if expanded_visible <= visible + 60:
             break
+    target, structure_repaired = apply_final_platform_structure_repairs(target)
+    if structure_repaired:
+        repairs.append("deterministic_structure_repair")
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
