@@ -5005,6 +5005,66 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             app.research_generation_blockers("타이레놀정", "정보형", []),
         )
 
+    def test_ymyl_draft_without_claim_contract_stops_before_image_generation(self) -> None:
+        draft = {
+            "keyword": "타이레놀",
+            "intent": "정보형",
+            "title": "타이레놀 복용량 확인",
+            "content": "## 복용량\n복용량과 주의사항을 확인합니다.",
+            "annotatedContent": "## 복용량\n복용량과 주의사항을 확인합니다.",
+            "claimSpecs": [],
+            "sources": [{
+                "type": "official", "official": True,
+                "collectionProvider": "MFDS DrbEasyDrugInfoService",
+                "title": "식약처 e약은요", "url": "https://example.test/tylenol",
+                "summary": "복용법과 주의사항", "excerpt": "복용법과 주의사항",
+            }],
+        }
+
+        blockers = app.draft_evidence_generation_blockers(draft)
+
+        self.assertIn("고위험 원고의 ClaimSpec 근거 계약이 생성되지 않았습니다", blockers)
+
+    def test_ymyl_claim_contract_guard_allows_linked_specs(self) -> None:
+        draft = {
+            "keyword": "타이레놀",
+            "intent": "정보형",
+            "content": "복용법을 공식 자료에서 확인합니다.",
+            "annotatedContent": "복용법을 공식 자료에서 확인합니다. 〔C:clm_tylenol〕",
+            "claimSpecs": [{"claimId": "clm_tylenol"}],
+            "sources": [{
+                "type": "official", "official": True,
+                "collectionProvider": "MFDS DrbEasyDrugInfoService",
+                "summary": "공식 복용법", "excerpt": "공식 복용법",
+            }],
+        }
+
+        self.assertEqual(app.ymyl_claim_contract_blockers(draft), [])
+
+    def test_image_regeneration_preflights_claim_contract_before_paid_call(self) -> None:
+        source = inspect.getsource(app.regenerate_draft_images)
+
+        self.assertLess(
+            source.index("ymyl_claim_contract_blockers(draft)"),
+            source.index("generate_image_assets"),
+        )
+
+    def test_content_image_sections_ignore_faq_child_questions(self) -> None:
+        content = (
+            "## 제형과 함량\n정제 제형을 확인합니다.\n\n"
+            "## 복용 전 확인\n복용 간격을 확인합니다.\n\n"
+            "## 과량 복용 대처\n즉시 전문가에게 확인합니다.\n\n"
+            "## FAQ\n### Q1. 언제 먹나요?\n공식 사용법을 확인합니다.\n"
+            "### Q2. 통증이 계속되면요?\n진료가 필요할 수 있습니다."
+        )
+
+        sections = app._content_image_sections("타이레놀", "복용량 확인", [], content)
+
+        self.assertEqual(
+            [item["heading"] for item in sections],
+            ["제형과 함량", "복용 전 확인", "과량 복용 대처"],
+        )
+
     def test_zeroid_sunscreen_does_not_require_medicine_evidence(self) -> None:
         keyword = "제로이드 선크림"
         title = "제로이드 선크림 이지워시, 클렌징 없이 지워도 될까?"
@@ -5061,6 +5121,16 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             source.index("finalize_naver_draft("),
             source.index("generate_image_assets"),
         )
+        self.assertLess(
+            source.index("tistory_preparation_error and ("),
+            source.index("generate_image_assets"),
+        )
+
+    def test_manifest_placement_failure_is_not_a_complete_platform_package(self) -> None:
+        source = inspect.getsource(app.run_keyword_pipeline)
+
+        self.assertIn('readiness_state in {"ready", "human_hold"}', source)
+        self.assertIn('manifest_readiness.get("placementFailureSlotIds")', source)
 
     def test_claim_contract_failures_are_review_holds_not_persistence_failures(self) -> None:
         bundle = {

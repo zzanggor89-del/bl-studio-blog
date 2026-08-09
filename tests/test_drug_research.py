@@ -364,6 +364,25 @@ class DrugResearchTests(unittest.TestCase):
             [drug_research.EZN6_EVE_PRODUCT, drug_research.EZN6_PRO_PRODUCT],
         )
 
+    def test_tylenol_alias_uses_exact_mfds_product_queries(self) -> None:
+        self.assertTrue(drug_research.looks_like_drug_topic("타이레놀"))
+        self.assertEqual(
+            drug_research._query_candidates("타이레놀 복용량")[:1],
+            [drug_research.TYLENOL_TABLET_PRODUCT],
+        )
+        self.assertEqual(
+            drug_research._query_candidates("어린이 타이레놀 160mg 복용량")[:1],
+            [drug_research.TYLENOL_CHILD_SUSPENSION_PRODUCT],
+        )
+        self.assertEqual(
+            drug_research._query_candidates("타이레놀 제형별 함량 500mg, 160mg")[:3],
+            [
+                drug_research.TYLENOL_TABLET_PRODUCT,
+                drug_research.TYLENOL_CHILD_SUSPENSION_PRODUCT,
+                drug_research.TYLENOL_ER_PRODUCT,
+            ],
+        )
+
     def test_ezn6_comparison_collects_both_alias_queries(self) -> None:
         queried: list[str] = []
 
@@ -390,6 +409,11 @@ class DrugResearchTests(unittest.TestCase):
         candidates = drug_research._query_candidates("아세트아미노펜 복용 전 확인사항")
         self.assertEqual(candidates[0], "아세트아미노펜")
         self.assertNotIn("아세트아미노펜복용전확인사항", candidates)
+
+    def test_drug_query_removes_compound_dosage_context(self) -> None:
+        candidates = drug_research._query_candidates("아세트아미노펜 복용량 확인")
+        self.assertEqual(candidates[0], "아세트아미노펜")
+        self.assertNotIn("아세트아미노펜복용량확인", candidates)
 
     def test_mfds_records_become_two_preverified_official_sources(self) -> None:
         easy = {

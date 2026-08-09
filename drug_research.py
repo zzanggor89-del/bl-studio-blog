@@ -48,20 +48,41 @@ COMMON_NON_DRUG_JEONG_WORDS = (
 
 EZN6_EVE_PRODUCT = "이지엔6이브연질캡슐"
 EZN6_PRO_PRODUCT = "이지엔6프로연질캡슐"
+TYLENOL_TABLET_PRODUCT = "타이레놀정500"
+TYLENOL_ER_PRODUCT = "타이레놀8시간이알서방정"
+TYLENOL_CHILD_SUSPENSION_PRODUCT = "어린이타이레놀현탁액"
+TYLENOL_COLD_PRODUCT = "타이레놀콜드-에스정"
+TYLENOL_WOMEN_PRODUCT = "우먼스타이레놀정"
 
 
 def _known_product_alias_queries(keyword: str) -> list[str]:
     """Expand reader-facing brand aliases into exact MFDS product queries."""
     compact = re.sub(r"[^0-9a-z가-힣]", "", str(keyword or "").casefold())
     compact = compact.replace("이지엔식스", "이지엔6")
-    if "이지엔6" not in compact:
+    if "이지엔6" in compact:
+        queries: list[str] = []
+        if "이브" in compact:
+            queries.append(EZN6_EVE_PRODUCT)
+        if "프로" in compact:
+            queries.append(EZN6_PRO_PRODUCT)
+        return queries or [EZN6_EVE_PRODUCT, EZN6_PRO_PRODUCT]
+    if "타이레놀" not in compact:
         return []
-    queries: list[str] = []
-    if "이브" in compact:
-        queries.append(EZN6_EVE_PRODUCT)
-    if "프로" in compact:
-        queries.append(EZN6_PRO_PRODUCT)
-    return queries or [EZN6_EVE_PRODUCT, EZN6_PRO_PRODUCT]
+    if any(term in compact for term in ("제형", "함량", "종류", "제품군")):
+        return [
+            TYLENOL_TABLET_PRODUCT,
+            TYLENOL_CHILD_SUSPENSION_PRODUCT,
+            TYLENOL_ER_PRODUCT,
+        ]
+    if any(term in compact for term in ("어린이", "소아", "현탁", "시럽", "160")):
+        return [TYLENOL_CHILD_SUSPENSION_PRODUCT]
+    if any(term in compact for term in ("8시간", "이알", "서방")):
+        return [TYLENOL_ER_PRODUCT]
+    if "콜드" in compact:
+        return [TYLENOL_COLD_PRODUCT]
+    if any(term in compact for term in ("우먼", "여성", "생리")):
+        return [TYLENOL_WOMEN_PRODUCT]
+    return [TYLENOL_TABLET_PRODUCT]
 
 
 def is_known_drug_alias(keyword: str) -> bool:
@@ -228,7 +249,7 @@ def _query_candidates(keyword: str) -> list[str]:
             candidates.append(match.group(1).strip())
             break
     context_match = re.search(
-        r"\s+(?:복용(?:\s*(?:전|후|법))?|투약|용법|용량|효능|효과|부작용|"
+        r"\s+(?:복용량|복용(?:\s*(?:전|후|법))?|투약|용법|용량|효능|효과|부작용|"
         r"사용법|바르는\s*법|가격|후기|주의사항|성분|허가사항)(?:\s|$)",
         text,
     )
@@ -238,7 +259,7 @@ def _query_candidates(keyword: str) -> list[str]:
     else:
         trimmed = re.split(r"[,?:|/]", text, maxsplit=1)[0].strip()
         trimmed = re.sub(
-            r"\s+(효능|효과|부작용|사용법|복용(?:\s*(?:전|후|법))?|바르는\s*법|"
+            r"\s+(효능|효과|부작용|사용법|복용량|복용(?:\s*(?:전|후|법))?|바르는\s*법|"
             r"가격|후기|주의사항|성분|허가사항)(?:\s|$).*$",
             "",
             trimmed,

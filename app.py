@@ -110,7 +110,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.86"
+APP_VERSION = "1.8.87"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -16035,14 +16035,17 @@ def image_package_contract(
 
 
 def _content_image_sections(keyword: str, title: str, outline: list[str], content: str) -> list[dict[str, str]]:
-    """Extract article sections so fallback visuals follow the actual draft."""
+    """Extract main H2 sections so visuals never bind to FAQ child headings."""
     sections: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     preface: list[str] = []
     heading_occurrences: dict[str, int] = {}
     for raw_line in str(content or "").replace("\r\n", "\n").split("\n"):
         line = re.sub(r"\s+", " ", re.sub(r"[*_>`|]", "", raw_line)).strip(" -")
-        heading_match = re.match(r"^#{2,6}\s+(.+)$", line)
+        # Image slots belong to the article's main H2 contract. Treating FAQ
+        # H3 questions as peer sections previously selected Q4 as the final
+        # body-image target and produced a duplicate symptom photo.
+        heading_match = re.match(r"^##(?!#)\s+(.+)$", line)
         if heading_match:
             if current and current.get("heading"):
                 current["body"] = " ".join(current.get("body", "").split())[:1200]
@@ -16998,6 +17001,35 @@ def draft_generation_blockers(draft: dict[str, Any]) -> list[str]:
     return unique(issues)
 
 
+def ymyl_claim_contract_blockers(draft: dict[str, Any]) -> list[str]:
+    """Return only a missing/broken high-risk ClaimSpec contract.
+
+    Individual disputed claims remain reviewable. This guard is narrower: a
+    medical/financial/safety draft with no usable ClaimSpec linkage at all is
+    not a valid input for a platform rewrite or a paid image execution.
+    """
+    keyword = str(draft.get("keyword") or "")
+    intent = str(draft.get("intent") or "")
+    content = str(draft.get("content") or "")
+    sources = [item for item in (draft.get("sources") or []) if isinstance(item, dict)]
+    if not should_repair_draft_evidence(keyword, intent, content, sources):
+        return []
+    annotated = str(draft.get("annotatedContent") or "")
+    claim_specs = [
+        item for item in (draft.get("claimSpecs") or [])
+        if isinstance(item, dict) and str(item.get("claimId") or "").strip()
+    ]
+    marker_ids = set(re.findall(r"〔C:([^〕]+)〕", annotated))
+    spec_ids = {str(item.get("claimId") or "").strip() for item in claim_specs}
+    if not claim_specs:
+        return ["고위험 원고의 ClaimSpec 근거 계약이 생성되지 않았습니다"]
+    if not marker_ids:
+        return ["고위험 원고의 사실 문장에 ClaimSpec 표식이 연결되지 않았습니다"]
+    if not marker_ids.intersection(spec_ids):
+        return ["고위험 원고의 ClaimSpec 표식이 Evidence Catalog와 일치하지 않습니다"]
+    return []
+
+
 def draft_evidence_generation_blockers(draft: dict[str, Any]) -> list[str]:
     """Return evidence defects that must be resolved before image generation."""
     keyword = str(draft.get("keyword") or "")
@@ -17010,6 +17042,7 @@ def draft_evidence_generation_blockers(draft: dict[str, Any]) -> list[str]:
     if not should_repair_draft_evidence(keyword, intent, content, sources):
         return []
     issues = research_generation_blockers(keyword, intent, sources)
+    issues.extend(ymyl_claim_contract_blockers(draft))
     bundle = build_pipeline_bundle(draft, platform="naver")
     high_risk = _canonical_claim_hard_failures(bundle)
     if high_risk:
@@ -17931,6 +17964,9 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 preflight_variants[variant_name] = preflight_variant
             draft["platformVariants"] = preflight_variants
+            missing_claim_contract = ymyl_claim_contract_blockers(draft)
+            if missing_claim_contract:
+                raise ValueError(", ".join(missing_claim_contract))
         except ValueError as exc:
             results.append({
                 "id": draft_id,
@@ -18154,6 +18190,11 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
             results.append({"id": draft_id, "status": "failed", "error": "작성글을 찾지 못했습니다."})
             continue
         active_manifest_before_repair = JOB_STORE.active_image_revision(draft_id)
+        draft["sources"] = ensure_official_drug_sources(
+            str(draft.get("keyword") or ""),
+            str(draft.get("title") or ""),
+            draft.get("sources") if isinstance(draft.get("sources"), list) else [],
+        )
         draft["evidenceRepairV2"] = {
             "status": "claim_spec_contract_rebuilt",
             "mode": "canonical_ir",
@@ -18783,6 +18824,16 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         focused_live = focused_live or query_live
     sources = merge_focused_sources(keyword, selected_title, focused_outline, sources, focused_sources)
     sources, focused_tool_research = research_sources_with_tools(focused_query, sources)
+    # Resolve reader-facing medicine brands before checking the requested
+    # title/outline contract. Without this preflight, a bare brand such as
+    # "타이레놀" reached drafting with news sources only and produced zero
+    # ClaimSpecs, while the official lookup happened too late to constrain the
+    # selected outline.
+    sources = ensure_official_drug_sources(
+        keyword,
+        f"{selected_title} {' '.join(focused_outline)}".strip(),
+        sources,
+    )
     contract_gaps = drug_contract_evidence_gaps(selected_title, focused_outline, keyword, sources)
     evidence_gap_queries: list[str] = []
     if contract_gaps:
@@ -18906,6 +18957,14 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
                 },
             )
             notify("tistory", "티스토리 원고는 근거 검토 보류 · 네이버 원고와 이미지는 계속 준비합니다")
+    if tistory_preparation_error and (
+        "tistory_independent_rewrite_claim_contract_" in tistory_preparation_error
+        or "티스토리 최종 원고 검증 실패" in tistory_preparation_error
+    ):
+        raise ValueError(
+            "티스토리 근거 계약을 준비하지 못해 유료 이미지 생성 전에 중단했습니다: "
+            + tistory_preparation_error
+        )
     checkpoint(
         "final_evidence",
         {
@@ -18973,11 +19032,23 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
             "state": "incomplete", "ready": False, "coverageComplete": False,
         }
         draft["imageManifestReadiness"] = manifest_readiness
-        # Coverage and review readiness are separate facts.  A complete set that
-        # needs a visual decision must never be reported as missing images.
-        image_package["complete"] = bool(manifest_readiness.get("coverageComplete"))
+        # Coverage alone is not platform readiness. A slot whose section
+        # placement failed used to be counted as complete and queued anyway.
+        # Human-hold assets remain a complete set awaiting a decision; failed
+        # or partial manifests block both renderers.
+        readiness_state = str(manifest_readiness.get("state") or "incomplete")
+        image_package["coverageComplete"] = bool(manifest_readiness.get("coverageComplete"))
+        image_package["complete"] = bool(
+            image_package["coverageComplete"]
+            and readiness_state in {"ready", "human_hold"}
+        )
+        image_package["readyForPlatform"] = readiness_state == "ready"
         image_package["reviewRequired"] = manifest_readiness.get("state") == "human_hold"
         image_package["reviewSlotIds"] = list(manifest_readiness.get("humanHoldSlotIds") or [])
+        image_package["failureSlotIds"] = unique([
+            *(manifest_readiness.get("rejectedSlotIds") or []),
+            *(manifest_readiness.get("placementFailureSlotIds") or []),
+        ])
         image_package["manifestReadiness"] = manifest_readiness
         if not image_package.get("complete"):
             draft["imagePreparationBlocked"] = True
