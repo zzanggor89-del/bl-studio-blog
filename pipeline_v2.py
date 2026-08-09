@@ -1610,7 +1610,24 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
     assets: list[dict[str, Any]] = []
     placements: list[dict[str, Any]] = []
     generated_images = [item for item in (draft.get("generatedImages") or []) if isinstance(item, dict)]
-    section_ids = {str(section.get("sectionId") or "") for section in sections}
+    section_rows = [
+        section for section in sections
+        if isinstance(section, dict) and str(section.get("sectionId") or "").strip()
+    ]
+    ordered_section_ids = [str(section.get("sectionId") or "") for section in section_rows]
+    section_ids = set(ordered_section_ids)
+    used_target_ids: set[str] = set()
+    body_total = sum(
+        1 for item in generated_images
+        if str(item.get("status") or "").strip().lower() not in {
+            "failed", "error", "rejected", "rejected_after_pixel_audit", "cancelled", "canceled",
+        }
+        and not (
+            str(item.get("role") or item.get("assetRole") or "") == "representative"
+            or item.get("isRepresentative") is True
+        )
+    )
+    body_index = 0
     for index, raw in enumerate(generated_images):
         if not isinstance(raw, dict):
             continue
@@ -1630,6 +1647,41 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
         target_id = "" if is_representative else str(raw.get("sectionId") or "")
         source_section_id = "" if is_representative else str(raw.get("sourceSectionId") or target_id)
         platform_rewrite_remapped = bool(raw.get("platformRewriteRemapped"))
+        if not is_representative and ordered_section_ids:
+            needs_remap = target_id not in section_ids or (
+                target_id in used_target_ids and len(used_target_ids) < len(ordered_section_ids)
+            )
+            if needs_remap:
+                candidates = [section for section in section_rows if str(section.get("sectionId") or "") not in used_target_ids]
+                candidates = candidates or section_rows
+                asset_tokens = _tokens(semantic_intent)
+                scored = []
+                for section_index, section in enumerate(candidates):
+                    section_text = " ".join(
+                        str(section.get(key) or "")
+                        for key in ("heading", "semanticIntent", "purpose", "summary")
+                    )
+                    section_tokens = _tokens(section_text)
+                    overlap = len(asset_tokens & section_tokens)
+                    union = len(asset_tokens | section_tokens) or 1
+                    scored.append((overlap / union, -section_index, str(section.get("sectionId") or "")))
+                best_score, _position, best_id = max(scored, default=(0.0, 0, ""))
+                if best_score <= 0 and candidates:
+                    preferred_index = (
+                        round(body_index * (len(ordered_section_ids) - 1) / max(1, body_total - 1))
+                        if body_total > 1 else 0
+                    )
+                    preferred_id = ordered_section_ids[preferred_index]
+                    best_id = (
+                        preferred_id
+                        if any(str(section.get("sectionId") or "") == preferred_id for section in candidates)
+                        else str(candidates[0].get("sectionId") or "")
+                    )
+                target_id = best_id
+                platform_rewrite_remapped = True
+            if target_id:
+                used_target_ids.add(target_id)
+            body_index += 1
         normalized = inspect_image_asset({
             **raw,
             "assetId": asset_id,
@@ -1640,6 +1692,9 @@ def build_image_contract(draft: dict[str, Any], sections: list[dict[str, Any]], 
             "subject": raw.get("subject") or raw.get("visualSubjects") or raw.get("alt") or "",
             "scenePurpose": raw.get("scenePurpose") or raw.get("role") or "section_explanation",
             "status": raw.get("status") or ("approved" if raw.get("approved") else "generated"),
+            "sectionId": target_id,
+            "sourceSectionId": source_section_id,
+            "platformRewriteRemapped": platform_rewrite_remapped,
         })
         assets.append(normalized)
         if not is_representative:

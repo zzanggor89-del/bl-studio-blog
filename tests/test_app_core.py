@@ -1348,6 +1348,12 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertIn("검사를 받아야 합니다. 이미 증상이", repaired)
         self.assertNotIn("문장 종결부 누락", app.draft_content_quality_issues(repaired))
 
+    def test_missing_sentence_boundary_before_number_is_repaired(self) -> None:
+        content = "복용을 즉시 중지해야 합니다 5~6회 복용해도 좋아지지 않으면 상담합니다."
+        repaired = app.normalize_generated_prose_artifacts(content)
+        self.assertIn("중지해야 합니다. 5~6회", repaired)
+        self.assertNotIn("문장 종결부 누락", app.draft_content_quality_issues(repaired))
+
     def test_empty_official_link_parentheses_are_removed(self) -> None:
         content = (
             "의약품 통합 정보 시스템()에서 제품명을 검색하거나 "
@@ -2028,6 +2034,7 @@ A1. 필요한 돌봄에 따라 다릅니다.
                 patch.object(app, "enrich_draft", side_effect=lambda item: dict(item)),
                 patch.object(app, "run_checks", return_value={"ok": True}),
                 patch.object(app, "_persist_v3_revision"),
+                patch.object(app, "publishable_content_minimum", return_value=0),
                 patch.object(app.JOB_STORE, "latest_human_review", return_value={}),
                 patch.object(app.JOB_STORE, "list_jobs", return_value=[]),
             ):
@@ -4660,7 +4667,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             source.index("generate_image_assets"),
         )
         self.assertLess(
-            source.index('finalize_platform_evidence_contract(\n        draft,\n        "naver"'),
+            source.index("finalize_naver_draft("),
             source.index("generate_image_assets"),
         )
 
@@ -5148,6 +5155,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(dual_platform_profile["targetMax"], 3800)
         self.assertEqual(app.markdown_visible_char_count("## 제목\n공백 포함 문장입니다."), 12)
         self.assertLess(app.markdown_visible_char_count("짧은 본문"), profile["minimum"])
+
+    def test_persisted_platform_profiles_do_not_leak_across_renderers(self) -> None:
+        shared_generation = app.content_length_profile("long", ["naver", "tistory"])
+        naver = app.platform_length_profile(shared_generation, "naver")
+        tistory = app.platform_length_profile(naver, "tistory")
+        self.assertEqual((naver["platform"], naver["minimum"]), ("naver", 1800))
+        self.assertEqual((tistory["platform"], tistory["minimum"]), ("tistory", 2600))
 
     def test_tistory_category_mapping_wins_over_default_category(self) -> None:
         settings = {
@@ -6819,6 +6833,10 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
 
     def test_tistory_uses_shared_claims_with_independent_prose(self) -> None:
         draft = self._draft()
+        draft["articlePlan"] = app.build_article_plan(
+            draft["keyword"], "정보형", title=draft["title"], outline=draft["outline"], platform="naver",
+        )
+        draft["lengthProfile"] = app.platform_length_profile("long", "naver")
         with patch.object(app, "request_tistory_platform_rewrite", return_value=self._rewrite(draft)):
             variant = app.generate_platform_variant(draft, "tistory", regenerate=True)
         self.assertEqual(variant["platformVariantPolicy"], "canonical_claims_independent_projection")
@@ -6832,6 +6850,52 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         )
         self.assertEqual(variant["outline"], ["먼저 살펴볼 기준"])
         self.assertNotEqual(variant["outline"], draft["outline"])
+        self.assertEqual(draft["articlePlan"]["platform"], "naver")
+        self.assertEqual(draft["lengthProfile"]["platform"], "naver")
+        self.assertEqual(variant["articlePlan"]["platform"], "tistory")
+        self.assertEqual(variant["lengthProfile"]["platform"], "tistory")
+        self.assertEqual(variant["articlePlan"]["faqCount"], draft["articlePlan"]["faqCount"])
+
+    def test_post_finalize_short_naver_projection_uses_same_bounded_expander(self) -> None:
+        draft = self._draft()
+        claim_id = draft["claimSpecs"][0]["claimId"]
+        draft.update({
+            "articlePlan": {"faqCount": 0},
+            "lengthProfile": app.platform_length_profile("long", "naver"),
+            "content": "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 확인\n\n짧은 본문입니다.",
+            "annotatedContent": f"도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 확인\n\n짧은 본문입니다. 〔C:{claim_id}〕",
+        })
+        expanded = (
+            "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 확인\n\n"
+            + ("공식 안내 범위 안에서 적용 조건을 차례로 확인합니다. " * 120)
+            + f"〔C:{claim_id}〕"
+        )
+        expansion = {
+            "annotatedContent": expanded,
+            "content": app.strip_claim_markers(expanded),
+            "usage": {"inputTokens": 20, "outputTokens": 30},
+            "cost": 0.0002,
+            "providerAttempts": 1,
+            "sectionCount": 1,
+            "acceptedVisibleChars": 1800,
+            "acceptedHeadings": ["확인"],
+            "claimRepairReasons": [],
+        }
+
+        def unchanged(target, _platform, *, article_id=""):
+            return dict(target), {"imagePlacements": [], "qualityGateV2": {"hardFailures": []}}
+
+        with (
+            patch.object(app, "finalize_platform_evidence_contract", side_effect=unchanged),
+            patch.object(app, "request_platform_post_finalize_expansion", return_value=expansion) as focused,
+            patch.object(app, "_attach_v3_contract", side_effect=unchanged),
+        ):
+            finalized, _bundle = app.finalize_naver_draft(draft, article_id=draft["id"])
+
+        focused.assert_called_once()
+        self.assertEqual(finalized["lengthProfile"]["platform"], "naver")
+        self.assertGreaterEqual(finalized["postFinalizeValidationV2"]["visibleChars"], 1620)
+        self.assertIn("focused_section_expansion", finalized["postFinalizeValidationV2"]["repairs"])
 
     def test_post_finalize_short_tistory_projection_uses_focused_expansion(self) -> None:
         parent = self._draft()
@@ -6850,10 +6914,10 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             "platformVariantPolicy": "canonical_claims_independent_projection",
             "ai": {"provider": "DeepSeek", "providerAttempts": 1, "cost": 0.0001},
         }
-        expanded_content = "도입 문단입니다.\n\n## 독립 목차\n\n" + ("보완 문장입니다. " * 310) + f"〔C:{claim_id}〕"
+        expanded_content = "도입 첫 문단입니다.\n\n도입 두 번째 문단입니다.\n\n## 독립 목차\n\n" + ("보완 문장입니다. " * 310) + f"〔C:{claim_id}〕"
         expansion = {
             "annotatedContent": expanded_content,
-            "content": expanded_content,
+            "content": app.strip_claim_markers(expanded_content),
             "usage": {"inputTokens": 20, "outputTokens": 30},
             "cost": 0.0002,
             "providerAttempts": 1,
@@ -6868,7 +6932,7 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
 
         with (
             patch.object(app, "finalize_platform_evidence_contract", side_effect=unchanged),
-            patch.object(app, "request_tistory_post_finalize_expansion", return_value=expansion) as focused,
+            patch.object(app, "request_platform_post_finalize_expansion", return_value=expansion) as focused,
             patch.object(app, "_attach_v3_contract", side_effect=unchanged),
         ):
             finalized, _bundle = app.finalize_tistory_variant(parent, variant, article_id=parent["id"])
@@ -6897,7 +6961,7 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
 
         with (
             patch.object(app, "finalize_platform_evidence_contract", side_effect=unchanged),
-            patch.object(app, "request_tistory_post_finalize_expansion", return_value=None),
+            patch.object(app, "request_platform_post_finalize_expansion", return_value=None),
         ):
             with self.assertRaisesRegex(ValueError, "tistory_post_finalize_content_too_short"):
                 app.finalize_tistory_variant(parent, variant, article_id=parent["id"])

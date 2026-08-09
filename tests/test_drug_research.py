@@ -563,9 +563,9 @@ class DrugResearchTests(unittest.TestCase):
         self.assertIn("제품명=노스카나겔", context)
         self.assertIn("제형=겔", context)
         self.assertIn("공식 성상=흰색의 불투명 겔", context)
-        self.assertIn("공식 제품 이미지=확보됨", context)
+        self.assertIn("공식 제품 이미지=원본 URL 확보됨", context)
 
-    def test_local_image_fallback_keeps_product_cues_only_in_identity_scene(self) -> None:
+    def test_verified_product_asset_is_direct_and_context_scenes_keep_product_cues_out(self) -> None:
         prompts = app.build_image_prompts(
             "노스카나겔",
             ["상처가 아문 뒤 확인할 점", "사용 중 주의할 변화", "보관 방법"],
@@ -582,9 +582,9 @@ class DrugResearchTests(unittest.TestCase):
             }],
         )
         self.assertEqual(len(prompts), 3)
-        self.assertIn("제형=겔", prompts[0]["prompt"])
-        self.assertIn("흰색의 불투명 겔", prompts[0]["prompt"])
-        self.assertIn("브랜드 라벨·로고·글자", prompts[0]["prompt"])
+        self.assertEqual(prompts[0]["sourceAssetMode"], "direct_verified_product_asset")
+        self.assertEqual(prompts[0]["referenceImageUrls"], ["https://example.test/product.png"])
+        self.assertIn("AI로 편집하거나 재생성하지 않고", prompts[0]["prompt"])
         self.assertTrue(all("제형=겔" not in item["prompt"] for item in prompts[1:]))
         self.assertTrue(all("흰색의 불투명 겔" not in item["prompt"] for item in prompts[1:]))
 

@@ -108,7 +108,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.68"
+APP_VERSION = "1.8.69"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -7341,8 +7341,7 @@ EMPTY_PROSE_LINK_PATTERN = re.compile(
 KOREAN_SENTENCE_JOIN_PATTERN = re.compile(
     r"(?P<ending>(?:해야|받아야|보아야|확인해야|중단해야)?\s*합니다|"
     r"됩니다|있습니다|없습니다|않습니다|필요합니다|권장합니다)"
-    r"\s+(?P<next>이미|또한|따라서|특히|다만|반면|그리고|그러나|"
-    r"이런|이러한|재발|치료)\b"
+    r"\s+(?P<next>[0-9]+(?:[~～-][0-9]+)?|[A-Za-z]+|[가-힣]+)"
 )
 
 
@@ -7993,6 +7992,24 @@ def content_length_profile(value: Any, platforms: list[str] | tuple[str, ...] | 
     return resolve_content_length_profile(value, platforms)
 
 
+def platform_length_profile(value: Any, platform: str) -> dict[str, Any]:
+    """Return metadata for one renderer, independent of generation buffering.
+
+    A dual-platform generation may ask the writer for the larger Tistory
+    budget, but the persisted Naver projection must still be audited against
+    Naver's own contract.  Mixing those two concepts made the parent record
+    look like a Tistory document and produced false/late length failures.
+    """
+    normalized_platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+    if isinstance(value, dict):
+        mode = str(value.get("mode") or "long").strip().lower()
+    else:
+        mode = str(value or "long").strip().lower()
+    if mode in BASE_LENGTH_PROFILES:
+        return {**dict(BASE_LENGTH_PROFILES[mode]), "platform": normalized_platform}
+    return platform_policy(normalized_platform).length_profile("long")
+
+
 def publishable_content_minimum(length_profile: dict[str, Any] | None) -> int:
     """Return the hard floor below the editorial target minimum.
 
@@ -8013,6 +8030,28 @@ def markdown_visible_char_count(content: str, *, exclude_whitespace: bool = True
     text = re.sub(r"(?m)^\s*(?:[-+•·]|\d+[.)])\s+", " ", text)
     text = re.sub(r"\s+", "" if exclude_whitespace else " ", text).strip()
     return len(text)
+
+
+def normalize_platform_article_plan(draft: dict[str, Any], platform: str) -> dict[str, Any]:
+    """Build renderer-owned editorial metadata while preserving Canonical FAQ intent."""
+    normalized_platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+    current = draft.get("articlePlan") if isinstance(draft.get("articlePlan"), dict) else {}
+    headings = [
+        str(match.group(1) or "").strip()
+        for match in re.finditer(r"(?m)^##\s+(.+?)\s*$", str(draft.get("content") or ""))
+        if not re.search(r"(?:faq|자주\s*묻|태그|참고\s*자료|함께\s*보면)", str(match.group(1) or ""), re.I)
+    ]
+    outline = headings or clean_article_outline(current.get("outline") or draft.get("outline") or [])
+    plan = build_article_plan(
+        str(draft.get("keyword") or ""),
+        str(draft.get("intent") or "정보형"),
+        title=str(draft.get("title") or ""),
+        outline=outline,
+        platform=normalized_platform,
+    )
+    if "faqCount" in current:
+        plan["faqCount"] = max(0, min(4, int(current.get("faqCount") or 0)))
+    return plan
 
 
 def sanitize_generated_draft(content: str, title: str = "", *, exclude_faq: bool = False) -> str:
@@ -15715,8 +15754,9 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
             real_sources,
             expected_questions,
         )
-    planning_platform = "tistory" if "tistory" in [str(item).lower() for item in requested_platforms] else "naver"
-    article_plan = build_article_plan(keyword, intent, title=title, outline=supplied_outline, platform=planning_platform)
+    # The persisted parent is the Naver projection.  Tistory gets its own
+    # editorial plan from the shared ClaimSpec/Canonical IR later.
+    article_plan = build_article_plan(keyword, intent, title=title, outline=supplied_outline, platform="naver")
     exclude_faq = bool(payload.get("excludeFaq"))
     if exclude_faq:
         article_plan["faqCount"] = 0
@@ -15933,7 +15973,7 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
         "sourceReviewWarning": source_review_warning,
         "contentQualityIssues": content_quality_issues,
         "evidenceRepairV2": evidence_repair,
-        "lengthProfile": length_spec,
+        "lengthProfile": platform_length_profile(payload.get("length") or "long", "naver"),
         "contentMetrics": {
             "charCountNoWhitespace": markdown_visible_char_count(content),
             "charCount": markdown_visible_char_count(content, exclude_whitespace=False),
@@ -16332,7 +16372,12 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     saved["contentBlocks"] = parse_content_blocks(str(saved.get("content", "")))
     saved["updatedAt"] = now_iso()
     platform = "tistory" if str(saved.get("platform") or "").lower() == "tistory" else "naver"
-    saved, bundle = finalize_platform_evidence_contract(saved, platform, article_id=str(saved["id"]))
+    if platform == "naver":
+        saved, bundle = finalize_naver_draft(
+            saved, article_id=str(saved["id"]), allow_focused_expansion=True,
+        )
+    else:
+        saved, bundle = finalize_platform_evidence_contract(saved, platform, article_id=str(saved["id"]))
     blockers = final_contract_blockers(bundle)
     fatal_blockers = fatal_final_contract_blockers(bundle)
     if fatal_blockers:
@@ -16385,6 +16430,11 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
         )
         saved["imageManifest"] = active_manifest
         saved["representativeAssetId"] = image_manifest_representative_asset_id(active_manifest)
+    if platform == "naver":
+        saved, bundle = finalize_naver_draft(
+            saved, article_id=str(saved["id"]), allow_focused_expansion=False,
+        )
+        _persist_v3_revision(str(saved["id"]), saved, bundle, "naver", shared_ledger=True)
     # Platform variants share immutable image assets and the active manifest,
     # but own their renderer-specific placement projection. Refresh every
     # variant after parent activation so a cached Tistory package cannot retain
@@ -16407,10 +16457,10 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
         else:
             synced_variant = sync_platform_variant_images(saved, variant)
             synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
-            synced_variant, variant_bundle = finalize_platform_evidence_contract(
+            synced_variant, variant_bundle = finalize_naver_draft(
                 synced_variant,
-                platform_name,
                 article_id=str(saved["id"]),
+                allow_focused_expansion=False,
             )
         append_source_review_warning(
             synced_variant,
@@ -16853,13 +16903,45 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         if not draft:
             results.append({"id": draft_id, "status": "failed", "error": "작성글을 찾지 못했습니다."})
             continue
-        content = str(draft.get("content") or "")
         hydrated_sources = ensure_official_drug_sources(
             str(draft.get("keyword") or ""),
             str(draft.get("title") or ""),
             draft.get("sources") if isinstance(draft.get("sources"), list) else [],
         )
         draft["sources"] = hydrated_sources
+        try:
+            draft, _preflight_bundle = finalize_naver_draft(
+                draft,
+                article_id=draft_id,
+                allow_focused_expansion=False,
+                validate_images=False,
+            )
+            preflight_variants = (
+                draft.get("platformVariants")
+                if isinstance(draft.get("platformVariants"), dict)
+                else {}
+            )
+            for variant_name, preflight_variant in list(preflight_variants.items()):
+                if not isinstance(preflight_variant, dict) or str(variant_name).lower() != "tistory":
+                    continue
+                preflight_variant, _variant_bundle = finalize_tistory_variant(
+                    draft,
+                    preflight_variant,
+                    article_id=draft_id,
+                    allow_focused_expansion=False,
+                    validate_images=False,
+                )
+                preflight_variants[variant_name] = preflight_variant
+            draft["platformVariants"] = preflight_variants
+        except ValueError as exc:
+            results.append({
+                "id": draft_id,
+                "title": draft.get("title"),
+                "status": "blocked",
+                "error": f"원고 최종 검증을 먼저 통과해야 이미지 API를 호출할 수 있습니다: {exc}",
+            })
+            continue
+        content = str(draft.get("content") or "")
         headings = [
             str(item.get("text") or "").strip()
             for item in parse_content_blocks(content)
@@ -16935,7 +17017,9 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
             variant["updatedAt"] = now_iso()
             variants[platform] = variant
         draft["platformVariants"] = variants
-        draft, parent_bundle = _attach_v3_contract(draft, "naver", article_id=draft_id)
+        draft, parent_bundle = finalize_naver_draft(
+            draft, article_id=draft_id, allow_focused_expansion=False,
+        )
         _persist_v3_revision(draft_id, draft, parent_bundle, "naver", shared_ledger=True)
         final_manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
         final_readiness = image_manifest_readiness(final_manifest) if final_manifest else {"ready": False}
@@ -16963,7 +17047,9 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
                     article_id=draft_id,
                 )
             else:
-                variant, variant_bundle = _attach_v3_contract(variant, platform, article_id=draft_id)
+                variant, variant_bundle = finalize_naver_draft(
+                    variant, article_id=draft_id, allow_focused_expansion=False,
+                )
             _persist_v3_revision(draft_id, variant, variant_bundle, platform, shared_ledger=False)
             refreshed_variants[platform] = variant
         draft["platformVariants"] = refreshed_variants
@@ -17014,10 +17100,10 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
             variants[platform] = variant
         draft["platformVariants"] = variants
         draft = enrich_draft(draft)
-        draft, bundle = finalize_platform_evidence_contract(
+        draft, bundle = finalize_naver_draft(
             draft,
-            "naver",
             article_id=draft_id,
+            allow_focused_expansion=True,
         )
         bundle = _merge_platform_audit_gate(draft, bundle)
         audit = dict(draft.get("finalEvidenceValidationV2") or {})
@@ -17037,10 +17123,10 @@ def repair_saved_draft_evidence(payload: dict[str, Any]) -> dict[str, Any]:
                     article_id=draft_id,
                 )
             else:
-                variant, variant_bundle = finalize_platform_evidence_contract(
+                variant, variant_bundle = finalize_naver_draft(
                     variant,
-                    platform,
                     article_id=draft_id,
+                    allow_focused_expansion=True,
                 )
             variant_bundle = _merge_platform_audit_gate(variant, variant_bundle)
             variant["checks"] = run_checks(variant)
@@ -17640,10 +17726,10 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
             + ", ".join(evidence_blockers[:5])
         )
     notify("final_evidence", "플랫폼별 최종 원고 근거 계약 확인 중")
-    draft, naver_bundle = finalize_platform_evidence_contract(
+    draft, naver_bundle = finalize_naver_draft(
         draft,
-        "naver",
         article_id=str(draft.get("id") or ""),
+        allow_focused_expansion=True,
     )
     naver_blockers = final_contract_blockers(naver_bundle)
     naver_fatal_blockers = fatal_final_contract_blockers(naver_bundle)
@@ -19293,18 +19379,18 @@ def strip_unplanned_faq_sections(markdown: str) -> str:
     return normalize_draft_markdown("\n".join(kept))
 
 
-def request_tistory_post_finalize_expansion(
+def request_platform_post_finalize_expansion(
     parent: dict[str, Any],
     variant: dict[str, Any],
     *,
+    platform: str,
     missing_chars: int,
 ) -> dict[str, Any] | None:
-    """Expand only weak Tistory sections after deterministic claim repair.
+    """Expand only weak platform sections after deterministic claim repair.
 
-    This is deliberately separate from the full platform rewrite.  It uses the
-    current Tistory headings and the parent's immutable ClaimSpecs, so a final
-    evidence repair cannot silently turn a previously valid 2,400+ character
-    projection into a saved short article.
+    This is deliberately separate from a full rewrite. It uses the current
+    renderer headings and immutable ClaimSpecs, so final evidence repair cannot
+    silently turn a previously valid projection into a saved short article.
     """
     api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
     if not api_key:
@@ -19363,7 +19449,7 @@ def request_tistory_post_finalize_expansion(
         claim_marker_format="alias",
         target_buffer_ratio=1.6,
         target_each_max=820,
-        minimum_section_count=2,
+        minimum_section_count=2 if str(platform).lower() == "tistory" else 1,
     )
     if not expansion:
         return None
@@ -19407,7 +19493,7 @@ def request_tistory_post_finalize_expansion(
     }
 
 
-def _merge_tistory_expansion_usage(target: dict[str, Any], expansion: dict[str, Any]) -> None:
+def _merge_platform_expansion_usage(target: dict[str, Any], expansion: dict[str, Any]) -> None:
     ai = dict(target.get("ai") or {})
     usage = expansion.get("usage") if isinstance(expansion.get("usage"), dict) else {}
     for key in ("inputTokens", "outputTokens", "cacheHitTokens", "cacheMissTokens", "reasoningTokens"):
@@ -19424,12 +19510,153 @@ def _merge_tistory_expansion_usage(target: dict[str, Any], expansion: dict[str, 
     target["ai"] = ai
 
 
+def finalize_naver_draft(
+    draft: dict[str, Any],
+    *,
+    article_id: str = "",
+    allow_focused_expansion: bool = True,
+    validate_images: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the only persistable Naver projection after every text transform."""
+    target = dict(draft)
+    target["platform"] = "naver"
+    target["lengthProfile"] = platform_length_profile(
+        target.get("lengthProfile") or "long", "naver",
+    )
+    target["articlePlan"] = normalize_platform_article_plan(target, "naver")
+    annotated = normalize_generated_prose_artifacts(
+        str(target.get("annotatedContent") or target.get("content") or "")
+    )
+    target["annotatedContent"] = annotated
+    target["content"] = strip_claim_markers(annotated)
+    target["contentBlocks"] = parse_content_blocks(target["content"])
+    plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
+    faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(target["content"]))
+    if faq_count == 0:
+        target["annotatedContent"] = strip_unplanned_faq_sections(target["annotatedContent"])
+        target["content"] = strip_claim_markers(target["annotatedContent"])
+    required_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", target["annotatedContent"]))
+    target, bundle = finalize_platform_evidence_contract(
+        target, "naver", article_id=str(article_id or target.get("id") or ""),
+    )
+    expansion_history: list[dict[str, Any]] = []
+    repairs: list[str] = []
+    publishable_minimum = publishable_content_minimum(target["lengthProfile"])
+    for expansion_index in range(3):
+        visible = markdown_visible_char_count(str(target.get("content") or ""))
+        if not publishable_minimum or visible >= publishable_minimum:
+            break
+        if not allow_focused_expansion:
+            break
+        expansion = request_platform_post_finalize_expansion(
+            target,
+            target,
+            platform="naver",
+            missing_chars=publishable_minimum - visible,
+        )
+        if not expansion:
+            expansion_history.append({
+                "attempt": expansion_index + 1,
+                "visibleBefore": visible,
+                "status": "no_accepted_sections",
+            })
+            break
+        target["annotatedContent"] = str(expansion.get("annotatedContent") or "")
+        target["content"] = str(expansion.get("content") or "")
+        target["contentBlocks"] = parse_content_blocks(target["content"])
+        target["outline"] = tistory_editorial_outline(
+            target["content"], list(target.get("outline") or []),
+        )
+        _merge_platform_expansion_usage(target, expansion)
+        repairs.append("focused_section_expansion")
+        target, bundle = finalize_platform_evidence_contract(
+            target, "naver", article_id=str(article_id or target.get("id") or ""),
+        )
+        expanded_visible = markdown_visible_char_count(str(target.get("content") or ""))
+        expansion_history.append({
+            "attempt": expansion_index + 1,
+            "visibleBefore": visible,
+            "visibleAfter": expanded_visible,
+            "acceptedVisibleChars": int(expansion.get("acceptedVisibleChars") or 0),
+            "acceptedHeadings": list(expansion.get("acceptedHeadings") or []),
+            "providerAttempts": int(expansion.get("providerAttempts") or 1),
+            "estimatedCostUsd": round(float(expansion.get("cost") or 0), 8),
+            "status": "expanded" if expanded_visible > visible else "no_net_growth",
+        })
+        if expanded_visible <= visible + 60:
+            break
+    final_visible = markdown_visible_char_count(str(target.get("content") or ""))
+    if publishable_minimum and final_visible < publishable_minimum:
+        raise ValueError(
+            f"naver_post_finalize_content_too_short:{final_visible}/{publishable_minimum}:"
+            + json.dumps(expansion_history, ensure_ascii=False, separators=(",", ":"))[:900]
+        )
+    final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
+    missing_claim_ids = sorted(required_claim_ids.difference(final_claim_ids))
+    if missing_claim_ids:
+        raise ValueError("naver_post_finalize_missing_claim_ids:" + ",".join(missing_claim_ids))
+    actual_faq_count = len(parse_legacy_faq(str(target.get("annotatedContent") or target.get("content") or "")))
+    if actual_faq_count != faq_count:
+        raise ValueError(f"naver_post_finalize_faq_count_mismatch:{actual_faq_count}/{faq_count}")
+    target["content"] = normalize_generated_prose_artifacts(str(target.get("content") or ""))
+    target["contentBlocks"] = parse_content_blocks(target["content"])
+    structure_issues = draft_content_quality_issues(target["content"])
+    if structure_issues:
+        raise ValueError("naver_post_finalize_structure_invalid:" + ",".join(structure_issues[:6]))
+    target, bundle = _attach_v3_contract(
+        target, "naver", article_id=str(article_id or target.get("id") or ""),
+    )
+    fatal_blockers = fatal_final_contract_blockers(bundle)
+    if fatal_blockers:
+        raise ValueError("naver_post_finalize_contract_invalid:" + ",".join(fatal_blockers[:6]))
+    manifest = target.get("imageManifest") if isinstance(target.get("imageManifest"), dict) else {}
+    readiness = image_manifest_readiness(manifest) if manifest else {"state": "incomplete", "ready": False}
+    target["imageManifestReadiness"] = readiness
+    body_asset_ids = [
+        str((slot.get("selectedBinding") or {}).get("assetId") or "").strip()
+        for slot in (manifest.get("slots") or [])
+        if isinstance(slot, dict) and str(slot.get("layoutRole") or "") != "hero"
+        and str((slot.get("selectedBinding") or {}).get("assetId") or "").strip()
+    ]
+    placement_ids = {
+        str(item.get("assetId") or "")
+        for item in (bundle.get("imagePlacements") or [])
+        if isinstance(item, dict) and str(item.get("assetId") or "")
+    }
+    missing_body_assets = [asset_id for asset_id in body_asset_ids if asset_id not in placement_ids]
+    if validate_images and readiness.get("ready") and (
+        len(body_asset_ids) < platform_policy("naver").body_image_count or missing_body_assets
+    ):
+        raise ValueError(
+            "naver_post_finalize_image_placements_incomplete:"
+            + f"{len(placement_ids)}/{len(body_asset_ids)}"
+            + (":" + ",".join(missing_body_assets) if missing_body_assets else "")
+        )
+    representative_id = image_manifest_representative_asset_id(manifest) if manifest else ""
+    if validate_images and representative_id and str(target.get("representativeAssetId") or "") != representative_id:
+        raise ValueError("naver_post_finalize_representative_mismatch")
+    target["postFinalizeValidationV2"] = {
+        "status": "passed",
+        "platform": "naver",
+        "visibleChars": final_visible,
+        "publishableMinimumChars": publishable_minimum,
+        "canonicalClaimCount": len(required_claim_ids),
+        "faqCount": actual_faq_count,
+        "bodyImagePlacementCount": len(body_asset_ids),
+        "representativeAssetId": representative_id,
+        "repairs": unique(repairs),
+        "expansionHistory": expansion_history,
+    }
+    return target, bundle
+
+
 def finalize_tistory_variant(
     parent: dict[str, Any],
     variant: dict[str, Any],
     *,
     article_id: str = "",
     allow_focused_expansion: bool = True,
+    validate_images: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Create the one persistable Tistory projection from Canonical IR.
 
@@ -19443,6 +19670,15 @@ def finalize_tistory_variant(
     for key in ("sources", "evidenceCatalog", "claimSpecs", "articlePlan", "lengthProfile"):
         if not target.get(key) and parent.get(key):
             target[key] = copy.deepcopy(parent.get(key))
+    target["lengthProfile"] = platform_length_profile(
+        target.get("lengthProfile") or parent.get("lengthProfile") or "long", "tistory",
+    )
+    target["articlePlan"] = normalize_platform_article_plan(target, "tistory")
+    target["annotatedContent"] = normalize_generated_prose_artifacts(
+        str(target.get("annotatedContent") or target.get("content") or "")
+    )
+    target["content"] = strip_claim_markers(target["annotatedContent"])
+    target["contentBlocks"] = parse_content_blocks(target["content"])
     plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
     faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(str(target.get("content") or "")))
     if faq_count == 0:
@@ -19470,9 +19706,10 @@ def finalize_tistory_variant(
             break
         if not allow_focused_expansion:
             break
-        expansion = request_tistory_post_finalize_expansion(
+        expansion = request_platform_post_finalize_expansion(
             parent,
             target,
+            platform="tistory",
             missing_chars=publishable_minimum - visible,
         )
         if not expansion:
@@ -19490,7 +19727,7 @@ def finalize_tistory_variant(
         target["content"] = str(expansion.get("content") or "")
         target["contentBlocks"] = parse_content_blocks(target["content"])
         target["outline"] = tistory_editorial_outline(target["content"], list(target.get("outline") or []))
-        _merge_tistory_expansion_usage(target, expansion)
+        _merge_platform_expansion_usage(target, expansion)
         repairs.append("focused_section_expansion")
         target, bundle = finalize_platform_evidence_contract(
             target,
@@ -19559,6 +19796,16 @@ def finalize_tistory_variant(
         raise ValueError(
             f"tistory_persisted_content_too_short:{persisted_visible}/{publishable_minimum}"
         )
+    structure_issues = draft_content_quality_issues(str(target.get("content") or ""))
+    if structure_issues:
+        raise ValueError(
+            "tistory_post_finalize_structure_invalid:" + ",".join(structure_issues[:6])
+        )
+    fatal_blockers = fatal_final_contract_blockers(bundle)
+    if fatal_blockers:
+        raise ValueError(
+            "tistory_post_finalize_contract_invalid:" + ",".join(fatal_blockers[:6])
+        )
     final_heading_similarity = platform_heading_similarity(
         str(parent.get("content") or ""),
         str(target.get("content") or ""),
@@ -19585,14 +19832,14 @@ def finalize_tistory_variant(
         for item in ((bundle.get("qualityGateV2") or {}).get("manualHolds") or [])
         if isinstance(item, dict) and str(item.get("code") or "") == "orphan_image_placement"
     ]
-    if body_asset_ids and (len(body_asset_ids) < 3 or missing_body_assets or orphan_body_assets):
+    if validate_images and body_asset_ids and (len(body_asset_ids) < 3 or missing_body_assets or orphan_body_assets):
         raise ValueError(
             "tistory_post_finalize_image_placements_incomplete:"
             + f"{len(placement_ids)}/{len(body_asset_ids)}"
             + (":" + ",".join(unique([*missing_body_assets, *orphan_body_assets])) if missing_body_assets or orphan_body_assets else "")
         )
     representative_id = image_manifest_representative_asset_id(manifest) if manifest else ""
-    if representative_id and str(target.get("representativeAssetId") or "") != representative_id:
+    if validate_images and representative_id and str(target.get("representativeAssetId") or "") != representative_id:
         raise ValueError("tistory_post_finalize_representative_mismatch")
     target["postFinalizeValidationV2"] = {
         "status": "passed",
@@ -19638,6 +19885,15 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
     canonical_document_id = str(canonical_document.get("documentId") or canonical_document.get("revisionHash") or "")
     rewrite = request_tistory_platform_rewrite(draft, canonical_document)
     content = str(rewrite["content"])
+    variant_plan_seed = {
+        **draft,
+        "platform": "tistory",
+        "title": str(rewrite["title"]),
+        "content": content,
+        "outline": tistory_editorial_outline(content, list(draft.get("outline") or [])),
+        "articlePlan": copy.deepcopy(draft.get("articlePlan") or {}),
+    }
+    tistory_article_plan = normalize_platform_article_plan(variant_plan_seed, "tistory")
     variant = {
         "id": f"{draft.get('id')}:tistory",
         "parentId": draft.get("id"),
@@ -19649,7 +19905,7 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
         "annotatedContent": str(rewrite.get("annotatedContent") or content),
         "contentBlocks": parse_content_blocks(content),
         "contentQualityIssues": list(draft.get("contentQualityIssues") or []),
-        "articlePlan": draft.get("articlePlan") or {},
+        "articlePlan": tistory_article_plan,
         "platformProfile": {
             "platform": "tistory",
             "mode": "independent_claim_projection",
@@ -19668,7 +19924,7 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
             content,
         ),
         "seo": dict(draft.get("seo") or {}),
-        "lengthProfile": dict(draft.get("lengthProfile") or {}),
+        "lengthProfile": platform_length_profile(draft.get("lengthProfile") or "long", "tistory"),
         "sources": draft.get("sources") or [],
         "evidenceCatalog": dict(draft.get("evidenceCatalog") or {}),
         "claimSpecs": list(draft.get("claimSpecs") or []),
@@ -21761,10 +22017,10 @@ class AppHandler(BaseHTTPRequestHandler):
                             allow_focused_expansion=False,
                         )
                     else:
-                        refreshed_draft, refreshed_bundle = _attach_v3_contract(
+                        refreshed_draft, refreshed_bundle = finalize_naver_draft(
                             current_draft,
-                            platform,
                             article_id=draft_id,
+                            allow_focused_expansion=False,
                         )
                     _persist_v3_revision(
                         draft_id,
