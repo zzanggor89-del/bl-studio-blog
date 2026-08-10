@@ -1686,6 +1686,8 @@ async function naverBodyText(page) {
       item.getClientRects().length
       && !item.closest('.se-section-documentTitle, .se-documentTitle')
       && !item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')
+      && !item.closest('[aria-hidden="true"]')
+      && (item.matches('[contenteditable="true"]') || item.closest('[contenteditable="true"]'))
     ));
     return paragraphs
       .map((item) => String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim())
@@ -1714,6 +1716,8 @@ async function clearNaverEditorBody(page) {
         if (!item.getClientRects().length) continue;
         if (item.closest('.se-section-documentTitle, .se-documentTitle')) continue;
         if (item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')) continue;
+        if (item.closest('[aria-hidden="true"]')) continue;
+        if (!(item.matches('[contenteditable="true"]') || item.closest('[contenteditable="true"]'))) continue;
         if (!String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim()) continue;
         return index;
       }
@@ -2077,10 +2081,16 @@ async function injectNaver(page, transfer) {
     + '.se-section-documentTitle [contenteditable="true"], .se-documentTitle [contenteditable="true"], '
     + '[contenteditable="true"][data-placeholder*="제목"]',
   ).first();
-  const body = page.locator(
-    '.se-section-text .se-text-paragraph, .se-section-text [contenteditable="true"]:not([aria-hidden="true"]), '
+  let body = page.locator(
+    '.se-section-text [contenteditable="true"]:not([aria-hidden="true"]), '
     + '.se-body [contenteditable="true"]:not([aria-hidden="true"])',
   ).first();
+  if (!await body.count()) {
+    body = page.locator(
+      '.se-section-text .se-text-paragraph:not(.se-placeholder):not(.__se_placeholder), '
+      + '.se-body .se-text-paragraph:not(.se-placeholder):not(.__se_placeholder)',
+    ).first();
+  }
   if (!await body.count()) throw new Error('네이버 본문 입력 영역을 찾지 못했습니다.');
   const existing = await naverBodyText(page);
   if (existing && !await clearNaverEditorBody(page)) {
