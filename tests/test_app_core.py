@@ -7975,6 +7975,7 @@ class ImageRevisionStoreTests(unittest.TestCase):
             "negativePrompt": "fake package",
         }
         planning = {
+            "articleId": "article", "manifestRevisionId": "planning-manifest",
             "documentRevisionId": "doc", "identityRevisionId": "identity",
             "slots": [
                 {**slot_base, "slotId": "good", "sectionId": "good-sec", "prompt": "good scene"},
@@ -7982,6 +7983,7 @@ class ImageRevisionStoreTests(unittest.TestCase):
             ],
         }
         previous = copy.deepcopy(planning)
+        previous["manifestRevisionId"] = "previous-manifest"
         previous["slots"][0].update({
             "executionState": "validated", "selectedBinding": {"assetId": "asset-good"},
             "legacyPrompt": {"generationRevision": 0},
@@ -7996,12 +7998,17 @@ class ImageRevisionStoreTests(unittest.TestCase):
         ]
         with patch.object(app, "asset_record_by_id", return_value={
             "id": "asset-good", "status": "generated", "manifestSlotId": "good",
+        }), patch.object(app.JOB_STORE, "latest_image_execution", return_value={
+            "state": "rejected", "attempt_count": 1,
+            "error": {"message": "empty_body_template"},
         }):
             revised, reusable = app.resume_incomplete_image_package(prompts, planning, previous)
 
         self.assertEqual([item["id"] for item in reusable], ["asset-good"])
         self.assertNotIn("generationRevision", revised[0])
         self.assertEqual(revised[1]["generationRevision"], 3)
+        self.assertEqual(revised[1]["batchRepairPass"], "missing_slot_context_fallback_v1")
+        self.assertNotEqual(revised[1]["prompt"], "failed scene")
 
     def test_store_accepts_reference_guided_cover_production_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -8246,6 +8253,9 @@ class ImageRevisionStoreTests(unittest.TestCase):
             self.assertTrue(first["created"])
             self.assertFalse(second["created"])
             self.assertTrue(store.finish_image_execution("image-key", "ambiguous_outcome", error={"message": "timeout"}))
+            latest = store.latest_image_execution("article", "manifest-a", "hero")
+            self.assertEqual(latest["state"], "ambiguous_outcome")
+            self.assertEqual(latest["error"]["message"], "timeout")
 
     def test_outbox_key_lease_prevents_duplicate_renderer_and_supports_dead_letter(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

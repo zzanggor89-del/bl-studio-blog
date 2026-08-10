@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.97"
+APP_VERSION = "1.8.98"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -18640,6 +18640,22 @@ def resume_incomplete_image_package(
             continue
         previous = previous_slots.get(slot_id) or {}
         previous_prompt = previous.get("legacyPrompt") if isinstance(previous.get("legacyPrompt"), dict) else {}
+        previous_execution = JOB_STORE.latest_image_execution(
+            str(previous_attempt.get("articleId") or planning_manifest.get("articleId") or ""),
+            str(previous_attempt.get("manifestRevisionId") or ""),
+            slot_id,
+        )
+        if str(previous_execution.get("state") or "") == "rejected":
+            execution_error = previous_execution.get("error") if isinstance(previous_execution.get("error"), dict) else {}
+            recovery = _missing_image_slot_recovery_payload(item, {
+                "status": "rejected",
+                "executionState": "rejected",
+                "message": str(execution_error.get("message") or "이전 이미지 품질 검사에서 거절되었습니다."),
+                "rejectionReasons": ["previous_visual_rejection"],
+                "generationAttempt": int(previous_execution.get("attempt_count") or 1),
+            })
+            if recovery:
+                revised[index] = item = recovery
         item["generationRevision"] = max(
             int(item.get("generationRevision") or 0),
             int(previous_prompt.get("generationRevision") or 0),

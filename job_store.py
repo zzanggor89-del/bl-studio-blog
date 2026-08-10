@@ -1606,6 +1606,27 @@ class JobStore:
             )
             return result.rowcount == 1
 
+    def latest_image_execution(
+        self,
+        article_id: str,
+        manifest_revision_hash: str,
+        slot_id: str,
+    ) -> dict[str, Any]:
+        """Return the latest durable execution result for one immutable slot."""
+        if not (str(article_id).strip() and str(manifest_revision_hash).strip() and str(slot_id).strip()):
+            return {}
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                """SELECT * FROM image_execution_records
+                WHERE article_id=? AND manifest_revision_hash=? AND slot_id=?
+                ORDER BY updated_at DESC, created_at DESC LIMIT 1""",
+                (str(article_id), str(manifest_revision_hash), str(slot_id)),
+            ).fetchone()
+        item = dict(row) if row else {}
+        if item:
+            item["error"] = _decode(item.pop("error_json", "{}"), {})
+        return item
+
     def claim_outbox_event(self, worker_id: str) -> dict[str, Any]:
         """Lease one due event. Replays are idempotent by unique event_key."""
         now = _now_iso()
