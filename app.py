@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.96"
+APP_VERSION = "1.8.97"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -16321,6 +16321,18 @@ def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
                 completed_asset["idempotencyKey"] = idempotency_key
                 completed_asset["idempotentReplay"] = True
                 return completed_asset
+        if execution_state == "rejected":
+            try:
+                execution_error = json.loads(str(execution.get("error_json") or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                execution_error = {}
+            return {
+                "status": "rejected",
+                "message": str(execution_error.get("message") or "이전 이미지 품질 검사에서 거절된 요청입니다."),
+                "executionState": "rejected",
+                "idempotencyKey": idempotency_key,
+                "idempotentRejectedReplay": True,
+            }
         return {
             "status": "failed",
             "message": "같은 이미지 요청이 이미 실행되었거나 결과 확인이 필요합니다.",

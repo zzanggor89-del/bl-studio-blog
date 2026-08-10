@@ -6834,6 +6834,31 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("제품 패키지", generator.call_args_list[1].args[0]["prompt"])
         self.assertEqual(generator.call_count, 2)
 
+    def test_rejected_execution_replay_is_exposed_for_slot_replanning_without_paid_call(self) -> None:
+        execution = {
+            "created": False,
+            "state": "rejected",
+            "asset_id": "rejected-asset",
+            "error_json": '{"message":"이전 품질 검사 실패"}',
+        }
+        payload = {
+            "articleId": "article-1",
+            "manifestRevisionId": "manifest-1",
+            "manifestSlotId": "slot-1",
+            "prompt": "주의사항 장면",
+            "sourceAssetMode": "context_only",
+        }
+        with patch.object(app.JOB_STORE, "begin_image_execution", return_value=execution), patch.object(
+            app, "_generate_image_asset_impl",
+        ) as paid_provider:
+            result = app.generate_image_asset(payload)
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["executionState"], "rejected")
+        self.assertTrue(result["idempotentRejectedReplay"])
+        self.assertIn("이전 품질 검사 실패", result["message"])
+        paid_provider.assert_not_called()
+
     def test_missing_slot_recovery_never_retries_verified_or_ambiguous_assets(self) -> None:
         verified = {"sourceAssetMode": "direct_verified_product_asset", "sourceAssetRequired": True}
         rejected = {"status": "rejected_after_pixel_audit", "rejectionReasons": ["visual_defect"]}
