@@ -5285,6 +5285,12 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("missing_claim_block_regenerated_from_spec", reasons)
         self.assertLess(repaired.index("공식 자료에서 다시 확인할 점"), repaired.index("함께 보면 좋은 글"))
 
+    def test_tistory_rewrite_uses_deterministic_claim_restore_before_failure(self) -> None:
+        source = inspect.getsource(app.request_tistory_platform_rewrite)
+        restore = source.index("restore_missing_claim_markers_from_specs")
+        failure = source.index("tistory_independent_rewrite_missing_claim_ids", restore)
+        self.assertLess(restore, failure)
+
     def test_image_regeneration_rebases_ready_manifest_after_document_finalize(self) -> None:
         source = inspect.getsource(app.regenerate_draft_images)
 

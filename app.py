@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.03"
+APP_VERSION = "1.9.04"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -21423,6 +21423,25 @@ def request_tistory_platform_rewrite(
 
     final_validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
     final_issues = [str(item) for item in (final_validation.get("issueCodes") or []) if str(item)]
+    if "missing_claim_ids" in final_issues:
+        missing_ids = [str(item) for item in (final_validation.get("missingClaimIds") or []) if str(item)]
+        restored_content, deterministic_repairs = restore_missing_claim_markers_from_specs(
+            str(rewrite.get("content") or ""),
+            missing_ids,
+            list(draft.get("claimSpecs") or []),
+        )
+        if deterministic_repairs:
+            rewrite = projection_result(
+                str(rewrite.get("title") or ""),
+                restored_content,
+                dict(rewrite.get("usage") or {}),
+                str(rewrite.get("model") or model),
+                float(rewrite.get("cost") or 0),
+                provider_attempts=int(rewrite.get("providerAttempts") or 1),
+            )
+            repair_reasons.extend(deterministic_repairs)
+            final_validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
+            final_issues = [str(item) for item in (final_validation.get("issueCodes") or []) if str(item)]
     if final_issues:
         if "missing_claim_ids" in final_issues:
             missing_ids = [str(item) for item in (final_validation.get("missingClaimIds") or []) if str(item)]
