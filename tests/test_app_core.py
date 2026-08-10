@@ -2801,6 +2801,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("layoutAudit: result.layoutAudit || null", server_source)
         self.assertIn("paragraphSpacingViolations", server_source)
         self.assertIn("table.compareDocumentPosition(item)", server_source)
+        self.assertIn("[...new Set(document.querySelectorAll(", server_source)
+        self.assertGreaterEqual(app.PUBLISH_PACKAGE_RENDERER_VERSION, 5)
 
     def test_service_login_is_disabled(self) -> None:
         self.assertEqual(app.APP_NAME, "BL Studio")

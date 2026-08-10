@@ -1680,13 +1680,17 @@ async function dismissNaverDraftDialog(page) {
 
 async function naverBodyText(page) {
   return page.evaluate(() => {
-    const section = document.querySelector('.se-section-text');
-    if (!section) return '';
-    const cleanSection = section.cloneNode(true);
-    cleanSection
-      .querySelectorAll('.se-placeholder, .__se_placeholder, [class*="placeholder"]')
-      .forEach((item) => item.remove());
-    return String(cleanSection.innerText || cleanSection.textContent || '')
+    const paragraphs = [...new Set(document.querySelectorAll(
+      '.se-section-text .se-text-paragraph, .se-body .se-text-paragraph',
+    ))].filter((item) => (
+      item.getClientRects().length
+      && !item.closest('.se-section-documentTitle, .se-documentTitle')
+      && !item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')
+    ));
+    return paragraphs
+      .map((item) => String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join(' ')
       .replace(/\s+/g, ' ')
       .trim();
   }).catch(() => '');
