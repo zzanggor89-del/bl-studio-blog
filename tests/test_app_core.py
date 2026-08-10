@@ -5285,6 +5285,70 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("missing_claim_block_regenerated_from_spec", reasons)
         self.assertLess(repaired.index("공식 자료에서 다시 확인할 점"), repaired.index("함께 보면 좋은 글"))
 
+    def test_long_mfds_safety_claim_keeps_canonical_evidence_but_uses_public_summary(self) -> None:
+        canonical = (
+            "1) 중증 간장애 또는 신장장애 환자 2) 소화성궤양 또는 출혈 소인이 있는 환자 "
+            "3) 기관지천식 또는 알레르기 병력이 있는 사람 4) 임부 또는 수유부와 고령자 "
+            "5) 와르파린이나 항우울제를 복용 중이거나 알코올을 복용한 사람 "
+            "6) 복용 후 호흡곤란, 얼굴부기, 입술부종, 두드러기, 위장출혈, 황달, "
+            "스티븐스-존슨 증후군과 수포가 나타나는 경우 즉시 복용을 중단한다. "
+        ) * 3
+        spec = {
+            "claimId": "clm_longwarn",
+            "claimType": "side_effect",
+            "canonicalStatement": canonical,
+        }
+
+        summary = app.public_claim_statement(spec)
+
+        self.assertEqual(spec["canonicalStatement"], canonical)
+        self.assertLess(len(summary), 500)
+        self.assertNotIn("1)", summary)
+        self.assertIn("간·신장·심장", summary)
+        self.assertIn("의사·약사", summary)
+        self.assertIn("식약처 공식 제품 설명서", summary)
+
+    def test_raw_mfds_label_dump_is_compacted_without_dropping_claim_marker(self) -> None:
+        canonical = (
+            "1) 간장애 또는 신장장애 환자 2) 소화성궤양이나 출혈이 있는 환자 "
+            "3) 알레르기나 기관지천식 병력이 있는 사람 4) 임부, 수유부 또는 고령자 "
+            "5) 복용 후 호흡곤란, 얼굴부기, 입술부종, 두드러기 또는 황달이 나타난 경우 "
+        ) * 5
+        spec = {
+            "claimId": "clm_rawlabel",
+            "claimType": "side_effect",
+            "canonicalStatement": canonical,
+        }
+        annotated = f"## 복용 전 확인\n\n{canonical} 〔C:clm_rawlabel〕\n\n## 함께 보면 좋은 글\n\n관련 글"
+
+        compacted, reasons = app.compact_long_public_claim_blocks(annotated, [spec])
+
+        self.assertIn("raw_official_claim_compacted_for_publication", reasons)
+        self.assertIn("〔C:clm_rawlabel〕", compacted)
+        self.assertNotIn(canonical[:100], compacted)
+        self.assertLess(len(app.strip_claim_markers(compacted)), 600)
+        self.assertIn("## 함께 보면 좋은 글", compacted)
+
+    def test_missing_long_claim_restore_uses_public_summary_not_raw_label(self) -> None:
+        canonical = (
+            "1) 간장애 환자 2) 신장장애 환자 3) 소화성궤양 환자 4) 출혈 소인이 있는 환자 "
+            "5) 임부 또는 수유부 6) 와르파린을 복용 중인 사람 7) 호흡곤란이나 얼굴부기가 나타난 경우 "
+        ) * 4
+        repaired, reasons = app.restore_missing_claim_markers_from_specs(
+            "도입 문단입니다.\n\n## 확인할 점\n\n현재 상태를 먼저 확인합니다.",
+            ["clm_longrestore"],
+            [{
+                "claimId": "clm_longrestore",
+                "claimType": "side_effect",
+                "canonicalStatement": canonical,
+            }],
+        )
+
+        self.assertIn("missing_claim_block_regenerated_from_spec", reasons)
+        self.assertIn("〔C:clm_longrestore〕", repaired)
+        self.assertNotIn(canonical[:100], repaired)
+        self.assertIn("식약처 공식 제품 설명서", repaired)
+
     def test_tistory_rewrite_uses_deterministic_claim_restore_before_failure(self) -> None:
         source = inspect.getsource(app.request_tistory_platform_rewrite)
         restore = source.index("restore_missing_claim_markers_from_specs")

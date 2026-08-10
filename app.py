@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.06"
+APP_VERSION = "1.9.07"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -8760,6 +8760,128 @@ def normalize_structured_medicine_claim_tables(
     return normalize_draft_markdown("\n\n".join(rendered_sections)), unique(issues)
 
 
+def public_claim_statement(spec: dict[str, Any]) -> str:
+    """Return reader-facing prose without mutating the canonical evidence.
+
+    MFDS safety fields can contain several pages of enumerated label text. The
+    complete statement remains in ClaimSpec for validation, while renderers
+    receive a concise, deterministic summary of categories that are actually
+    present in that statement.
+    """
+    statement = re.sub(r"\s+", " ", str(spec.get("canonicalStatement") or "")).strip()
+    if not statement:
+        return ""
+    claim_type = str(spec.get("claimType") or "").strip().lower()
+    safety_terms = (
+        "주의사항", "부작용", "이상반응", "복용하기 전에", "복용하지 말",
+        "과민반응", "쇼크", "아나필락", "환자", "임부", "수유부",
+    )
+    safety_claim = claim_type in {
+        "side_effect", "warning", "contraindication", "precaution", "safety",
+    } or any(term in statement for term in safety_terms)
+    if len(statement) <= 260 or not safety_claim:
+        return statement
+
+    groups: list[str] = []
+    if any(term in statement for term in ("간장애", "간 장애", "신장애", "신장장애", "콩팥", "심장기능", "혈액 이상", "혈액이상", "출혈")):
+        groups.append("간·신장·심장 또는 혈액·출혈 관련 질환")
+    if any(term in statement for term in ("소화성궤양", "위장출혈", "속쓰림", "위부불쾌감", "위통", "궤양")):
+        groups.append("소화성궤양·출혈 또는 반복되는 위장 문제")
+    if any(term in statement for term in ("알레르기", "과민반응", "천식", "두드러기")):
+        groups.append("알레르기·과민반응 또는 천식 병력")
+    if any(term in statement for term in ("임부", "임신", "수유부", "고령자", "노인", "소아", "청소년")):
+        groups.append("임신·수유 중이거나 고령자·소아·청소년에 해당하는 경우")
+    if any(term in statement for term in ("와르파린", "항응고제", "항우울제", "리튬", "이뇨제", "다른 약물", "알코올", "음주")):
+        groups.append("다른 약을 복용 중이거나 음주한 경우")
+
+    signals: list[str] = []
+    if any(term in statement for term in ("호흡곤란", "숨가쁨", "얼굴부기", "입술", "혈관부기", "두드러기", "쇼크", "아나필락")):
+        signals.append("호흡곤란·얼굴이나 입술의 부종·전신 두드러기")
+    if any(term in statement for term in ("스티븐스", "리엘", "수포", "점막", "독성표피")):
+        signals.append("심한 발진·수포 또는 점막 증상")
+    if any(term in statement for term in ("위장출혈", "황달", "간질성폐렴", "숨이참", "청색증")):
+        signals.append("위장출혈 의심 증상·황달·심한 숨참")
+
+    parts: list[str] = []
+    if groups:
+        parts.append(
+            "제품 설명서의 복용 금기·복용 전 상담 대상에는 대표적으로 "
+            + ", ".join(groups[:5])
+            + " 등이 포함됩니다. 해당되면 임의로 복용하지 말고 의사·약사에게 먼저 확인하세요."
+        )
+    else:
+        parts.append(
+            "제품 설명서에는 복용하면 안 되는 대상과 복용 전 상담이 필요한 상태가 구분돼 있습니다. "
+            "현재 질환·알레르기 병력·복용 중인 약을 의사·약사에게 먼저 알리세요."
+        )
+    if signals:
+        parts.append(
+            "복용 후 " + ", ".join(signals[:3])
+            + " 등이 나타나면 복용을 중단하고 즉시 진료받으세요."
+        )
+    parts.append("세부 대상과 예외는 식약처 공식 제품 설명서의 전체 목록을 확인하세요.")
+    return " ".join(parts)
+
+
+def compact_long_public_claim_blocks(
+    annotated_markdown: str,
+    claim_specs: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """Replace raw label dumps already present in public prose with summaries."""
+    value = normalize_draft_markdown(annotated_markdown)
+    specs = {
+        str(item.get("claimId") or ""): item
+        for item in claim_specs
+        if isinstance(item, dict) and str(item.get("claimId") or "")
+    }
+    repairs: list[str] = []
+    rendered: list[str] = []
+    for block in re.split(r"\n\s*\n", value):
+        clean = block.strip()
+        marker_ids = unique(re.findall(r"〔C:(clm_[a-z0-9]+)〕", clean, re.I))
+        candidates = [
+            specs[claim_id]
+            for claim_id in marker_ids
+            if claim_id in specs
+            and len(re.sub(r"\s+", " ", str(specs[claim_id].get("canonicalStatement") or "")).strip()) > 260
+            and public_claim_statement(specs[claim_id])
+            != re.sub(r"\s+", " ", str(specs[claim_id].get("canonicalStatement") or "")).strip()
+        ]
+        plain = re.sub(r"\s+", " ", strip_claim_markers(clean)).strip()
+        compact_plain = re.sub(r"[^0-9A-Za-z가-힣]", "", plain).casefold()
+        matches_raw_statement = any(
+            (
+                (canonical := re.sub(
+                    r"[^0-9A-Za-z가-힣]", "",
+                    str(spec.get("canonicalStatement") or ""),
+                ).casefold())
+                and (
+                    canonical in compact_plain
+                    or compact_plain in canonical
+                    or difflib.SequenceMatcher(None, compact_plain[:5000], canonical[:5000]).ratio() >= 0.86
+                )
+            )
+            for spec in candidates
+        )
+        if (
+            clean
+            and not clean.startswith("#")
+            and not clean.startswith("|")
+            and candidates
+            and (len(plain) > 600 or matches_raw_statement)
+            and len(candidates) == len(marker_ids)
+        ):
+            summaries = unique([
+                f"{public_claim_statement(spec)} 〔C:{spec.get('claimId')}〕"
+                for spec in candidates
+            ])
+            rendered.append("\n\n".join(summaries))
+            repairs.append("raw_official_claim_compacted_for_publication")
+        else:
+            rendered.append(clean)
+    return normalize_draft_markdown("\n\n".join(rendered)), unique(repairs)
+
+
 def repair_invalid_claims_from_specs(
     annotated_markdown: str,
     *,
@@ -8787,6 +8909,7 @@ def repair_invalid_claims_from_specs(
         evidence_catalog=evidence_catalog,
         claim_specs=claim_specs,
     )
+    value, public_claim_issues = compact_long_public_claim_blocks(value, claim_specs)
 
     # Recompute the numeric contract from the canonical statement so drafts
     # saved before new unit support (mL, dose counts, pouches) self-heal during
@@ -8867,7 +8990,7 @@ def repair_invalid_claims_from_specs(
 
     def rendered_specs(specs: list[dict[str, Any]]) -> str:
         return " ".join(
-            f"{str(spec.get('canonicalStatement') or '').strip()} 〔C:{spec.get('claimId')}〕"
+            f"{public_claim_statement(spec)} 〔C:{spec.get('claimId')}〕"
             for spec in specs
         ).strip()
 
@@ -8902,7 +9025,7 @@ def repair_invalid_claims_from_specs(
             repaired_lines.append("|".join(cells))
         return "\n".join(repaired_lines)
 
-    initial_repair_issues: list[str] = list(scope_repair_issues)
+    initial_repair_issues: list[str] = [*scope_repair_issues, *public_claim_issues]
     blocks: list[str] = []
     inside_auxiliary_section = False
     for block in re.split(r"\n\s*\n", value):
@@ -9008,6 +9131,8 @@ def repair_invalid_claims_from_specs(
         claim_specs=claim_specs,
     )
     all_repair_issues.extend(structured_issues)
+    value, public_claim_issues = compact_long_public_claim_blocks(value, claim_specs)
+    all_repair_issues.extend(public_claim_issues)
     return value, unique(all_repair_issues)
 
 
@@ -17898,11 +18023,23 @@ def finalize_platform_evidence_contract(
     authoritative evidence check used before image generation and persistence.
     """
     target = dict(draft)
+    compacted_annotated, public_claim_repairs = compact_long_public_claim_blocks(
+        str(target.get("annotatedContent") or target.get("content") or ""),
+        list(target.get("claimSpecs") or []),
+    )
+    if public_claim_repairs:
+        target["annotatedContent"] = compacted_annotated
+        target["content"] = strip_claim_markers(compacted_annotated)
+        target["publicClaimPresentationV1"] = {
+            "status": "compacted",
+            "repairs": public_claim_repairs,
+            "canonicalEvidencePreserved": True,
+        }
     target["content"] = reflow_markdown_paragraphs(str(target.get("content") or ""))
     target["contentBlocks"] = parse_content_blocks(target["content"])
     target, bundle = _attach_v3_contract(target, platform, article_id=article_id)
     failures_before = _evidence_contract_hard_failures(bundle)
-    repair_issues: list[str] = []
+    repair_issues: list[str] = list(public_claim_repairs)
     if failures_before:
         plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
         faq_count = int(plan.get("faqCount") or 0) if "faqCount" in plan else len(parse_legacy_faq(str(target.get("content") or "")))
@@ -21041,7 +21178,7 @@ def restore_missing_claim_markers_from_specs(
             blocks[best_index] = blocks[best_index].rstrip() + f" 〔C:{claim_id}〕"
             repairs.append("missing_claim_marker_rebound_to_existing_paragraph")
         else:
-            additions.append(f"{statement} 〔C:{claim_id}〕")
+            additions.append(f"{public_claim_statement(specs[claim_id])} 〔C:{claim_id}〕")
             repairs.append("missing_claim_block_regenerated_from_spec")
 
     repaired = normalize_draft_markdown("".join(blocks))
@@ -21075,7 +21212,7 @@ def expand_short_tistory_from_claim_specs(
         if not isinstance(spec, dict):
             continue
         claim_id = str(spec.get("claimId") or "").strip()
-        statement = re.sub(r"\s+", " ", str(spec.get("canonicalStatement") or "")).strip()
+        statement = public_claim_statement(spec)
         if not claim_id or not statement:
             continue
         statements.append(f"{statement} 〔C:{claim_id}〕")
