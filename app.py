@@ -117,7 +117,8 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.93"
+APP_VERSION = "1.8.94"
+PUBLISH_PACKAGE_RENDERER_VERSION = 2
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10249,9 +10250,12 @@ def verify_frozen_publish_package(
     images = [item for item in (package.get("images") or []) if isinstance(item, dict)]
     representative = str(expected.get("representativeAssetId") or "")
     image_ids = [str(item.get("assetId") or item.get("id") or "") for item in images]
+    unique_image_ids = {asset_id for asset_id in image_ids if asset_id}
     if len(images) != int(expected.get("totalImageCount") or 0):
         issues.append("publish_package_image_count_mismatch")
-    actual_body_count = sum(1 for asset_id in image_ids if asset_id != representative)
+    if len(unique_image_ids) != len(image_ids):
+        issues.append("publish_package_duplicate_images")
+    actual_body_count = sum(1 for asset_id in unique_image_ids if asset_id != representative)
     if int(expected.get("bodyImageCount") or 0) < 3 or actual_body_count < 3:
         issues.append("publish_package_body_images_missing")
     if not representative or representative not in image_ids:
@@ -10345,7 +10349,13 @@ def build_frozen_publish_package(
         package_settings,
         representative_asset_id=representative_asset_id,
     )
-    settings_id = publish_settings_hash(settings)
+    # Renderer semantics participate in the immutable package identity. A
+    # corrected renderer therefore creates a new package instead of mutating
+    # or reusing a previously frozen package built with older placement rules.
+    settings_id = publish_settings_hash({
+        **settings,
+        "_packageRendererVersion": PUBLISH_PACKAGE_RENDERER_VERSION,
+    })
     cached = JOB_STORE.publish_package(
         article_id, platform, revision_hash, manifest_revision_id, settings_id,
     )
@@ -10519,7 +10529,7 @@ def build_frozen_publish_package(
         "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
     }
     package = {
-        "schemaVersion": 1,
+        "schemaVersion": PUBLISH_PACKAGE_RENDERER_VERSION,
         "articleId": str(article_id),
         "platform": platform,
         "revisionHash": revision_hash,

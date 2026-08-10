@@ -3653,6 +3653,29 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(package["imageAnchors"][0]["targetText"], "__BLOGFLOW_TOP__")
         self.assertLess(package["html"].index('data-blogflow-asset-id="cover"'), package["html"].index("<h1"))
 
+    def test_platform_renderer_never_repeats_an_asset_for_duplicate_section_headings(self) -> None:
+        document = {
+            "title": "중복 방지",
+            "keyword": "중복 방지",
+            "sections": [{"sectionId": "same-section", "heading": "확인 기준"}],
+            "blocks": [
+                {"blockId": "h1", "type": "heading", "level": 2, "sectionId": "same-section", "text": "확인 기준", "order": 1},
+                {"blockId": "p1", "type": "paragraph", "sectionId": "same-section", "text": "첫 설명", "order": 2},
+                {"blockId": "h2", "type": "heading", "level": 3, "sectionId": "same-section", "text": "세부 기준", "order": 3},
+                {"blockId": "p2", "type": "paragraph", "sectionId": "same-section", "text": "둘째 설명", "order": 4},
+            ],
+        }
+        rendered = app.render_platform_document(
+            document,
+            platform="tistory",
+            assets=[{"assetId": "body", "localPath": "body.png"}],
+            placements=[{"assetId": "body", "targetSectionId": "same-section", "decision": "include"}],
+        )
+
+        image_blocks = [item for item in rendered["document"]["blocks"] if item.get("type") == "image"]
+        self.assertEqual([item.get("assetId") for item in image_blocks], ["body"])
+        self.assertEqual(rendered["manifest"]["imageAssetIds"], ["body"])
+
     def test_cached_tistory_variant_uses_parent_current_representative(self) -> None:
         parent = {
             "keyword": "로섹스겔",
@@ -7555,6 +7578,19 @@ class ImageManifestRevisionTests(unittest.TestCase):
             manifest_revision_id="manifest-1",
             settings_hash="settings-1",
         ), [])
+        duplicate = copy.deepcopy(package)
+        duplicate["images"][-1] = {"assetId": "body-1"}
+        duplicate["packageHash"] = app.publish_package_hash(duplicate)
+        duplicate_issues = app.verify_frozen_publish_package(
+            duplicate,
+            article_id="article-1",
+            platform="naver",
+            revision_hash="doc-1",
+            manifest_revision_id="manifest-1",
+            settings_hash="settings-1",
+        )
+        self.assertIn("publish_package_duplicate_images", duplicate_issues)
+        self.assertIn("publish_package_body_images_missing", duplicate_issues)
         package["title"] = "변조된 제목"
         self.assertIn("publish_package_hash_mismatch", app.verify_frozen_publish_package(
             package,

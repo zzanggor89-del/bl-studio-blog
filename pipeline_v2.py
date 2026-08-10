@@ -1302,6 +1302,7 @@ def render_platform_document(
             })
     rendered_blocks: list[dict[str, Any]] = []
     image_ids: list[str] = []
+    rendered_image_asset_ids: set[str] = set()
     representative_asset_id = str(desired.get("representativeAssetId") or "")
     representative_asset = assets_by_id.get(representative_asset_id)
     if representative_asset:
@@ -1323,6 +1324,7 @@ def render_platform_document(
             placement="top",
         ))
         image_ids.append(representative_asset_id)
+        rendered_image_asset_ids.add(representative_asset_id)
     for block in sorted(document.get("blocks", []), key=lambda item: int(item.get("order") or 0)):
         if platform not in (block.get("platformVisibility") or ["naver", "tistory"]):
             continue
@@ -1331,6 +1333,8 @@ def render_platform_document(
             for placement in placement_by_section.get(str(block.get("sectionId") or ""), []):
                 asset_id = str(placement.get("assetId") or "")
                 if representative_asset and asset_id == representative_asset_id:
+                    continue
+                if not asset_id or asset_id in rendered_image_asset_ids:
                     continue
                 asset = assets_by_id.get(asset_id)
                 if not asset:
@@ -1349,6 +1353,7 @@ def render_platform_document(
                     caption=image_data["caption"],
                 ))
                 image_ids.append(asset_id)
+                rendered_image_asset_ids.add(asset_id)
     rendered_document = {**document, "platform": platform, "blocks": rendered_blocks}
     normalized_tags = clean_public_tags(
         tags or [],
