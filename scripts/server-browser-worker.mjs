@@ -1697,21 +1697,38 @@ async function naverBodyText(page) {
 }
 
 async function clearNaverEditorBody(page) {
-  const body = page.locator(
-    '.se-section-text .se-text-paragraph, .se-section-text [contenteditable="true"]:not([aria-hidden="true"]), '
-    + '.se-body [contenteditable="true"]:not([aria-hidden="true"])',
-  ).first();
-  if (!await body.count()) return false;
-  await body.click();
-  // SmartEditor uses the first Ctrl+A for the active text component and the
-  // second for the whole document.  A draft injection owns a clean canvas, so
-  // clear the restored autosave before inserting the selected BL Studio draft.
-  await page.keyboard.press('Control+A');
-  await sleep(80);
-  await page.keyboard.press('Control+A');
-  await sleep(80);
-  await page.keyboard.press('Backspace');
-  await sleep(500);
+  const paragraphs = page.locator(
+    '.se-section-text .se-text-paragraph, .se-body .se-text-paragraph',
+  );
+  if (!await paragraphs.count()) return false;
+
+  // SmartEditor does not consistently promote a second Ctrl+A from the active
+  // text component to the whole document.  In restored autosaves this used to
+  // leave one or more components behind and made every retry fail as
+  // EDITOR_NOT_CLEAN.  Clear each visible body paragraph from the end instead;
+  // reverse order keeps the remaining component indexes stable.
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const candidateIndex = await paragraphs.evaluateAll((items) => {
+      for (let index = items.length - 1; index >= 0; index -= 1) {
+        const item = items[index];
+        if (!item.getClientRects().length) continue;
+        if (item.closest('.se-section-documentTitle, .se-documentTitle')) continue;
+        if (item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')) continue;
+        if (!String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim()) continue;
+        return index;
+      }
+      return -1;
+    });
+    if (candidateIndex < 0) break;
+    const paragraph = paragraphs.nth(candidateIndex);
+    await paragraph.click({force: true});
+    await page.keyboard.press('Control+A');
+    await sleep(40);
+    await page.keyboard.press('Backspace');
+    await sleep(90);
+  }
+
+  await sleep(350);
   return !(await naverBodyText(page));
 }
 
