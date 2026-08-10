@@ -1653,8 +1653,9 @@ true;
                         && (paragraphText.includes('기준') || paragraphText.includes('판단'));
                     if (isEditorialNote) {{
                         paragraph.style.maxWidth = '620px';
-                        paragraph.style.margin = '42px auto 30px';
-                        paragraph.style.paddingTop = '20px';
+                        paragraph.style.setProperty('margin', '42px auto 30px', 'important');
+                        paragraph.style.setProperty('padding-top', '20px', 'important');
+                        paragraph.style.setProperty('padding-bottom', '4px', 'important');
                         paragraph.style.borderTop = '1px solid #e5e7eb';
                         paragraph.style.textAlign = 'center';
                         paragraph.style.fontSize = '13px';
@@ -1665,7 +1666,8 @@ true;
                     }}
                     if (isClosingGuidance) {{
                         paragraph.style.maxWidth = '620px';
-                        paragraph.style.margin = '38px auto 30px';
+                        paragraph.style.setProperty('margin', '38px auto 30px', 'important');
+                        paragraph.style.setProperty('padding-bottom', '4px', 'important');
                         paragraph.style.textAlign = 'center';
                         paragraph.style.fontSize = '16px';
                         paragraph.style.lineHeight = '1.8';
