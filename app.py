@@ -1647,7 +1647,7 @@ INTERNAL_LINK_STOP_WORDS = {
 
 INTERNAL_LINK_TOPIC_FAMILIES: dict[str, tuple[str, ...]] = {
     "analgesic": (
-        "게보린", "이지엔6", "타이레놀", "진통제", "해열진통", "두통", "생리통",
+        "게보린", "이지엔6", "타이레놀", "진통제", "해열진통",
         "아세트아미노펜", "이부프로펜", "덱시부프로펜", "나프록센", "nsaid",
     ),
     "cough_cold": (
@@ -1864,7 +1864,9 @@ def published_internal_link_candidates(
             "",
             candidate_corpus,
         )
-        shared_families = current_families & internal_link_topic_families(candidate_corpus)
+        # The public title is the navigation promise.  Do not classify a
+        # candidate from incidental symptom words buried in its RSS summary.
+        shared_families = current_families & internal_link_topic_families(title)
         if current_category and candidate_category and candidate_category != current_category and not shared_families:
             continue
         overlap = {token for token in corpus_tokens if token in candidate_text}
