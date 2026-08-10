@@ -5265,6 +5265,19 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             source.index("generate_image_assets"),
         )
 
+    def test_image_regeneration_rebases_ready_manifest_after_document_finalize(self) -> None:
+        source = inspect.getsource(app.regenerate_draft_images)
+
+        carry_candidate = source.index('draft["imageManifest"] = candidate_manifest')
+        finalize_document = source.index("draft, parent_bundle = finalize_naver_draft", carry_candidate)
+        rebase_manifest = source.index("build_final_document_image_manifest", finalize_document)
+        persist_document = source.index('_persist_v3_revision(draft_id, draft, parent_bundle, "naver"', rebase_manifest)
+        activate_manifest = source.index("activate_ready_manifest_from_lineage", persist_document)
+        self.assertLess(carry_candidate, finalize_document)
+        self.assertLess(finalize_document, rebase_manifest)
+        self.assertLess(rebase_manifest, persist_document)
+        self.assertLess(persist_document, activate_manifest)
+
     def test_content_image_sections_ignore_faq_child_questions(self) -> None:
         content = (
             "## 제형과 함량\n정제 제형을 확인합니다.\n\n"

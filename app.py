@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.00"
+APP_VERSION = "1.9.01"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -18914,8 +18914,14 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         draft["representativeAssetId"] = str((representative or {}).get("id") or "")
         draft["requestedImageCount"] = requested_count
         draft["imagePromptProvider"] = provider
-        draft["imageManifest"] = active_before or {}
+        # Carry the complete candidate through document finalization so the
+        # canonical renderer can build placements for all four images.  The
+        # exact final document hash is rebased immediately afterwards.
+        draft["imageManifest"] = candidate_manifest
+        draft["imageManifestReadiness"] = candidate_readiness
         draft = enrich_draft(draft)
+        draft["imageManifest"] = candidate_manifest
+        draft["imageManifestReadiness"] = candidate_readiness
         posts = [draft if str(item.get("id") or "") == draft_id else item for item in posts]
         draft["updatedAt"] = now_iso()
         variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
@@ -18934,9 +18940,28 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         draft, parent_bundle = finalize_naver_draft(
             draft, article_id=draft_id, allow_focused_expansion=False,
         )
-        _persist_v3_revision(draft_id, draft, parent_bundle, "naver", shared_ledger=True)
-        final_manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
-        final_readiness = image_manifest_readiness(final_manifest) if final_manifest else {"ready": False}
+        # Rebuild from the immutable candidate bindings, not from an enriched
+        # compatibility projection that may add a fresh manual-review flag to
+        # an already validated direct-copy asset.
+        canonical_assets = [
+            asset_record_by_id(str((slot.get("selectedBinding") or {}).get("assetId") or ""))
+            for slot in (candidate_manifest.get("slots") or [])
+            if str((slot.get("selectedBinding") or {}).get("assetId") or "")
+        ]
+        manifest_draft = dict(draft)
+        manifest_draft["imagePrompts"] = [dict(item) for item in generation_prompts]
+        manifest_draft["generatedImages"] = [dict(item) for item in canonical_assets]
+        final_identity, final_manifest, final_readiness = build_final_document_image_manifest(
+            manifest_draft,
+            parent_bundle,
+            article_id=draft_id,
+            previous_manifest=candidate_manifest,
+        )
+        draft["productIdentitySet"] = final_identity
+        draft["generatedImages"] = canonical_assets
+        draft["imageManifest"] = final_manifest
+        draft["imageManifestReadiness"] = final_readiness
+        JOB_STORE.persist_image_revision(draft_id, final_identity, final_manifest)
         if not final_readiness.get("ready"):
             results.append({
                 "id": draft_id, "title": draft.get("title"), "status": "failed",
@@ -18944,12 +18969,16 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
                 "manifestReadiness": final_readiness,
             })
             continue
-        draft["imageManifest"] = JOB_STORE.activate_image_revision(
-            draft_id, str(final_manifest.get("manifestRevisionId") or ""),
-            expected_pointer_version=int(active_before.get("pointerVersion") or 0),
-            expected_previous_manifest_hash=str(active_before.get("manifestRevisionId") or ""),
+        # Activation validates the manifest against the durable document
+        # revision, so persist the finalized text transaction first.
+        _persist_v3_revision(draft_id, draft, parent_bundle, "naver", shared_ledger=True)
+        draft["imageManifest"] = activate_ready_manifest_from_lineage(
+            draft_id,
+            final_manifest,
+            platforms=("naver", "tistory"),
         )
-        JOB_STORE.update_image_projection(draft_id, identity, draft["imageManifest"])
+        draft["imageManifestReadiness"] = image_manifest_readiness(draft["imageManifest"])
+        JOB_STORE.update_image_projection(draft_id, final_identity, draft["imageManifest"])
         refreshed_variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
