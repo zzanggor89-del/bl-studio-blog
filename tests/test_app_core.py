@@ -5277,6 +5277,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertLess(finalize_document, rebase_manifest)
         self.assertLess(rebase_manifest, persist_document)
         self.assertLess(persist_document, activate_manifest)
+        recompile_parent = source.index("# Recompile the parent after activation", activate_manifest)
+        self.assertLess(activate_manifest, recompile_parent)
 
     def test_content_image_sections_ignore_faq_child_questions(self) -> None:
         content = (
@@ -8100,6 +8102,41 @@ class ImageRevisionStoreTests(unittest.TestCase):
         self.assertTrue(reusable[0]["revalidatedFromRejected"])
         self.assertNotIn("generationRevision", revised[0])
         upsert.assert_called_once()
+
+    def test_incomplete_package_rebinds_identical_slot_across_document_revisions(self) -> None:
+        slot_contract = {
+            "layoutRole": "body", "semanticIntent": "usage", "requestedSemanticIntent": "usage",
+            "sectionId": "usage-sec", "productType": "tablet", "sourceAssetMode": "context_only",
+            "sourceAsset": None, "productionMode": "generated_scene",
+            "productIdentityMode": "context_without_recreated_product",
+            "separateProductIdentitySlotId": "", "prompt": "water glass scene", "negativePrompt": "package",
+        }
+        planning = {
+            "articleId": "article", "manifestRevisionId": "new-manifest",
+            "documentRevisionId": "new-doc", "identityRevisionId": "identity",
+            "slots": [{**slot_contract, "slotId": "new-slot"}],
+        }
+        previous = {
+            "articleId": "article", "manifestRevisionId": "old-manifest",
+            "documentRevisionId": "old-doc", "identityRevisionId": "identity",
+            "slots": [{
+                **slot_contract, "slotId": "old-slot", "executionState": "validated",
+                "selectedBinding": {"assetId": "usage-asset"}, "legacyPrompt": {},
+            }],
+        }
+        prompts = [{
+            "role": "action", "sectionId": "usage-sec", "prompt": "water glass scene",
+            "sourceAssetMode": "context_only",
+        }]
+        with patch.object(app, "asset_record_by_id", return_value={
+            "id": "usage-asset", "status": "generated", "manifestSlotId": "old-slot",
+        }):
+            revised, reusable = app.resume_incomplete_image_package(prompts, planning, previous)
+
+        self.assertEqual(revised, prompts)
+        self.assertEqual([item["id"] for item in reusable], ["usage-asset"])
+        self.assertEqual(reusable[0]["manifestSlotId"], "new-slot")
+        self.assertEqual(reusable[0]["reboundFromManifestSlotId"], "old-slot")
 
     def test_store_accepts_reference_guided_cover_production_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.01"
+APP_VERSION = "1.9.02"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -18642,9 +18642,7 @@ def resume_incomplete_image_package(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Reuse only contract-identical validated slots and revise failed requests."""
     if not previous_attempt or (
-        str(previous_attempt.get("documentRevisionId") or "")
-        != str(planning_manifest.get("documentRevisionId") or "")
-        or str(previous_attempt.get("identityRevisionId") or "")
+        str(previous_attempt.get("identityRevisionId") or "")
         != str(planning_manifest.get("identityRevisionId") or "")
     ):
         return [dict(item) for item in prompts], []
@@ -18653,16 +18651,26 @@ def resume_incomplete_image_package(
         for item in (previous_attempt.get("slots") or [])
         if isinstance(item, dict) and str(item.get("slotId") or "")
     }
+    previous_by_contract: dict[str, list[dict[str, Any]]] = {}
+    for previous_slot in previous_slots.values():
+        previous_by_contract.setdefault(_image_slot_resume_contract(previous_slot), []).append(previous_slot)
     reusable: list[dict[str, Any]] = []
     failed_slot_ids: set[str] = set()
     failed_execution_by_slot: dict[str, dict[str, Any]] = {}
+    matched_previous_by_slot: dict[str, dict[str, Any]] = {}
     for slot in planning_manifest.get("slots") or []:
         if not isinstance(slot, dict):
             continue
         slot_id = str(slot.get("slotId") or "")
         previous = previous_slots.get(slot_id)
-        if not previous or _image_slot_resume_contract(previous) != _image_slot_resume_contract(slot):
+        contract_hash = _image_slot_resume_contract(slot)
+        if not previous or _image_slot_resume_contract(previous) != contract_hash:
+            contract_matches = previous_by_contract.get(contract_hash) or []
+            previous = contract_matches[0] if len(contract_matches) == 1 else None
+        if not previous:
             continue
+        matched_previous_by_slot[slot_id] = previous
+        previous_slot_id = str(previous.get("slotId") or slot_id)
         binding = previous.get("selectedBinding") if isinstance(previous.get("selectedBinding"), dict) else {}
         asset_id = str(binding.get("assetId") or "").strip()
         if str(previous.get("executionState") or "") == "validated" and asset_id:
@@ -18672,12 +18680,13 @@ def resume_incomplete_image_package(
                 and not asset.get("requiresRegeneration")
             ):
                 asset["manifestSlotId"] = slot_id
+                asset["reboundFromManifestSlotId"] = previous_slot_id if previous_slot_id != slot_id else ""
                 reusable.append(asset)
                 continue
         previous_execution = JOB_STORE.latest_image_execution(
             str(previous_attempt.get("articleId") or planning_manifest.get("articleId") or ""),
             str(previous_attempt.get("manifestRevisionId") or ""),
-            slot_id,
+            previous_slot_id,
         )
         failed_execution_by_slot[slot_id] = previous_execution
         rejected_asset_id = str(previous_execution.get("asset_id") or "").strip()
@@ -18711,7 +18720,7 @@ def resume_incomplete_image_package(
         slot_id = str(slot.get("slotId") or "")
         if slot_id not in failed_slot_ids:
             continue
-        previous = previous_slots.get(slot_id) or {}
+        previous = matched_previous_by_slot.get(slot_id) or previous_slots.get(slot_id) or {}
         previous_prompt = previous.get("legacyPrompt") if isinstance(previous.get("legacyPrompt"), dict) else {}
         previous_execution = failed_execution_by_slot.get(slot_id) or {}
         if str(previous_execution.get("state") or "") == "rejected":
@@ -18979,6 +18988,12 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         )
         draft["imageManifestReadiness"] = image_manifest_readiness(draft["imageManifest"])
         JOB_STORE.update_image_projection(draft_id, final_identity, draft["imageManifest"])
+        # Recompile the parent after activation so its canonical Naver bundle
+        # receives the active manifest's body-image placements as well.
+        draft, parent_bundle = finalize_naver_draft(
+            draft, article_id=draft_id, allow_focused_expansion=False,
+        )
+        _persist_v3_revision(draft_id, draft, parent_bundle, "naver", shared_ledger=True)
         refreshed_variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
         for platform, variant in list(refreshed_variants.items()):
             if not isinstance(variant, dict):
