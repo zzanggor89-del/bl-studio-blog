@@ -27,6 +27,8 @@ from pipeline_v2 import (
     inspect_image_asset,
     numeric_tokens,
     normalize_source_records,
+    seo_quality_advisories,
+    seo_quality_metadata,
 )
 
 
@@ -3066,6 +3068,54 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(row["total_search"], 0)
         self.assertGreater(row["demand_signal"], 0)
         self.assertGreater(row["opportunity_score"], 0)
+
+    def test_keyword_lookup_never_substitutes_a_partial_match(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            refresh_signal_catalog(
+                data / "keyword_gui_data.csv",
+                ["여름"],
+                lambda _keyword: ["여름 건강"],
+                lambda _keyword: 120,
+                candidate_limit=2,
+            )
+            result = KeywordCatalog(data).lookup("여름철 건강관리")
+        self.assertFalse(result["found"])
+        self.assertFalse(result["exact"])
+        self.assertNotIn("metrics", result)
+        self.assertTrue(any(item["keyword"] == "여름" for item in result["candidates"]))
+
+    def test_keyword_authority_profile_filters_unrelated_trends(self) -> None:
+        settings = {"mappings": {"categories": [{"id": "health", "name": "건강", "keywords": ["건강", "수면", "혈압"]}]}}
+        posts = [{"category": "건강", "keyword": "여름철 건강관리", "title": "더위에 건강을 지키는 법"}]
+        with patch.object(app, "config_data", return_value=settings), patch.object(app, "read_json", return_value=posts):
+            profile = app.content_authority_profile()
+            self.assertEqual(app.keyword_authority_matches("여름철 건강관리", profile), ["건강"])
+            self.assertEqual(app.keyword_authority_matches("자동차 보험료", profile), [])
+
+    def test_keyword_search_ui_writes_the_requested_keyword_not_a_catalog_candidate(self) -> None:
+        source = (Path(app.ROOT) / "static" / "app.js").read_text(encoding="utf-8")
+        section = source[source.index("async function searchSingleKeyword"):source.index("async function refreshBlogCheck")]
+        self.assertIn("data.requestedKeyword || keyword", section)
+        self.assertIn("정확히 일치하는 측정값이 없습니다", section)
+
+    def test_seo_audit_records_internal_links_and_numeric_conflicts_as_advisories(self) -> None:
+        document = {"blocks": [
+            {"type": "heading", "text": "복용법 확인"},
+            {"type": "paragraph", "text": "성인은 1일 3회 20mL를 복용합니다. [관련 건강 글](https://blog.example/health)"},
+            {"type": "paragraph", "text": "성인은 1일 4회 20mL를 복용합니다."},
+        ]}
+        seo = seo_quality_metadata(
+            keyword="시럽 복용법",
+            title="시럽 복용법 확인",
+            document=document,
+            ledger={"claims": [], "sources": []},
+            primary_intent="시럽 복용법",
+        )
+        advisories = seo_quality_advisories(seo)
+        self.assertEqual(seo["internalLinkCount"], 1)
+        self.assertTrue(seo["numericConsistencyIssues"])
+        self.assertIn("seo_numeric_consistency_review", [item["code"] for item in advisories])
 
     def test_blocked_draft_cannot_auto_publish(self) -> None:
         checks = {"checks": [{"label": "근거 자료", "status": "차단", "detail": "공식 근거가 없습니다."}]}

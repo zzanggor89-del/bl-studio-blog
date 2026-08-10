@@ -1275,21 +1275,38 @@ async function searchSingleKeyword() {
     const data = await api('/api/keyword-search', {keyword});
     const metrics = data.metrics || {};
     const signalMode = metrics.measurement_mode === 'signal';
+    const legacyMode = metrics.measurement_mode === 'legacy';
     const related = data.related || metrics.related_keywords || [];
+    const evidence = data.keywordEvidence || {};
+    const candidates = data.candidates || [];
+    const overlap = data.contentOverlap || {};
+    const history = data.history || [];
+    const confidenceLabel = evidence.confidence === 'high' ? '높음' : evidence.confidence === 'medium' ? '보통' : evidence.confidence === 'low' ? '낮음' : '측정 없음';
+    const freshnessLabel = evidence.fresh ? '유효한 관찰값' : evidence.observedAt ? '갱신 필요' : '관찰 시각 없음';
     root.innerHTML = `
       <section class="card">
-        <div class="snapshot-head"><div><span class="card-kicker">SEARCH SNAPSHOT</span><h2>${escapeHtml(data.keyword || keyword)}</h2><p class="muted">${escapeHtml((data.providers || []).join(' · ') || data.source || '로컬 키워드 데이터')}</p></div><span class="grade-badge grade-${escapeAttr(metrics._tier_name || 'Silver')}">${escapeHtml(metrics._tier_name || (data.found ? 'Silver' : 'DATA'))}</span></div>
+        <div class="snapshot-head"><div><span class="card-kicker">SEARCH SNAPSHOT</span><h2>${escapeHtml(data.requestedKeyword || keyword)}</h2><p class="muted">${escapeHtml((data.providers || []).join(' · ') || data.source || '측정 자료 없음')}</p></div><span class="grade-badge grade-${escapeAttr(metrics._tier_name || 'DATA')}">${escapeHtml(metrics._tier_name || (data.found ? 'DATA' : 'NO DATA'))}</span></div>
+        ${!data.found ? `<div class="keyword-match-alert"><strong>정확히 일치하는 측정값이 없습니다.</strong><span>다른 키워드의 수치를 대신 붙이지 않았습니다. 아래 유사 후보는 직접 선택할 때만 조회됩니다.</span></div>` : ''}
         <div class="snapshot-grid">
           <div class="snapshot-card"><span>${signalMode ? '공개 수요 신호' : '월간 검색량'}</span><strong>${data.found ? (signalMode ? `${number(metrics.demand_signal)}점` : number(metrics.total_search)) : '-'}</strong></div>
           <div class="snapshot-card"><span>PC / Mobile</span><strong>${data.found && !signalMode ? `${number(metrics.pc_search)} / ${number(metrics.mobile_search)}` : '-'}</strong></div>
           <div class="snapshot-card"><span>월간 발행량</span><strong>${data.found && metrics.publication_available !== false ? number(metrics.monthly_blog_issue) : '-'}</strong></div>
-          <div class="snapshot-card"><span>기회점수</span><strong>${data.found ? number(metrics.opportunity_score) : '-'}</strong></div>
+          <div class="snapshot-card"><span>공급 포화도</span><strong>${data.found ? escapeHtml(data.saturation?.label || '계산 불가') : '-'}</strong><small>${data.saturation?.value != null ? `검색 1천회당 발행 ${number(data.saturation.value)}` : ''}</small></div>
         </div>
+        <div class="keyword-evidence-grid">
+          <article><span>자료 신뢰도</span><strong>${escapeHtml(confidenceLabel)}</strong><small>${escapeHtml(freshnessLabel)}</small></article>
+          <article><span>관찰 시각</span><strong>${escapeHtml(evidence.observedAt ? compactDate(evidence.observedAt) : '기록 없음')}</strong><small>${escapeHtml(evidence.source && evidence.source !== 'none' ? evidence.source : '출처 없음')}</small></article>
+          <article><span>내 글 중복 위험</span><strong>${overlap.level === 'high' ? '높음' : overlap.level === 'medium' ? '주의' : '낮음'}</strong><small>${number(overlap.count || 0)}건 유사</small></article>
+          <article><span>작성 분야</span><strong>${escapeHtml((data.authorityCategories || []).join(' · ') || '직접 입력')}</strong><small>분야 일치 여부</small></article>
+        </div>
+        ${history.length > 1 ? `<div class="keyword-history"><span class="card-kicker">OBSERVATION HISTORY</span><div>${history.slice(-8).map((item) => `<span title="${escapeAttr(item.observed_date || item.observed_at || '')}" style="--history-value:${Math.max(8, Math.min(100, Number(item.opportunity || item.demand_signal || 0)))}%"></span>`).join('')}</div><small>최근 ${number(history.length)}회 관찰의 기회·수요 신호</small></div>` : ''}
+        ${candidates.length && !data.found ? `<div class="related-panel candidate-panel"><span class="card-kicker">SIMILAR, NOT SUBSTITUTED</span><p>아래 값은 요청 키워드의 수치가 아닙니다.</p><div class="chip-row">${candidates.map((item) => `<button class="chip" data-candidate="${escapeAttr(item.keyword)}">${escapeHtml(item.keyword)}</button>`).join('')}</div></div>` : ''}
         <div class="related-panel"><span class="card-kicker">RELATED KEYWORDS</span><div class="chip-row">${related.slice(0,18).map((item) => `<button class="chip" data-related="${escapeAttr(item)}">${escapeHtml(item)}</button>`).join('') || '<span class="muted">연관 키워드가 없습니다.</span>'}</div></div>
-        <div class="composer-actions"><span class="guard-note">${signalMode ? '수요 신호와 기회점수는 자동완성·공개 발행량으로 계산한 추정치이며 공식 검색량이 아닙니다.' : '검색량은 로컬에 저장된 측정값이며 실제 조회수와 다릅니다.'}</span><button class="btn btn-primary" id="write-searched-keyword">이 키워드로 글 작성</button></div>
+        <div class="composer-actions"><span class="guard-note">${legacyMode ? '이전 자료라 출처·관찰 시각이 없어 수치 신뢰도가 낮습니다. 글 작성은 가능하지만 수치 인용은 피하세요.' : signalMode ? '수요 신호와 기회점수는 자동완성·공개 발행량으로 계산한 추정치이며 공식 검색량이 아닙니다.' : data.measurementNotice}</span><button class="btn btn-primary" id="write-searched-keyword">이 키워드로 글 작성</button></div>
       </section>`;
     $$('[data-related]', root).forEach((button) => button.addEventListener('click', () => { $('#single-keyword').value = button.dataset.related; searchSingleKeyword(); }));
-    $('#write-searched-keyword')?.addEventListener('click', () => { $('#gen-keyword').value = data.keyword || keyword; setPage('generator'); analyzeKeyword(); });
+    $$('[data-candidate]', root).forEach((button) => button.addEventListener('click', () => { $('#single-keyword').value = button.dataset.candidate; searchSingleKeyword(); }));
+    $('#write-searched-keyword')?.addEventListener('click', () => { $('#gen-keyword').value = data.requestedKeyword || keyword; setPage('generator'); analyzeKeyword(); });
   } catch (error) {
     root.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
   }

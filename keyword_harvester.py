@@ -183,6 +183,11 @@ def refresh_catalog(
             "_tier_name": tier,
             "_tier_color": color,
             "_tier_priority": str(priority),
+            "measurement_mode": "measured",
+            "demand_signal": "0",
+            "opportunity_score": "0",
+            "observed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": "Naver Search Ads API + Naver public blog search (31d)",
         }
         measured += 1
     if measured:

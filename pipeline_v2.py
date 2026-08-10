@@ -1235,18 +1235,73 @@ def seo_quality_metadata(*, keyword: str, title: str, document: dict[str, Any], 
     high_risk = [claim for claim in claims if claim.get("riskLevel") == "high"]
     linked = [claim for claim in claims if claim.get("status") == "supported"]
     intent_terms = _tokens(primary_intent or keyword)
+    source_urls = {
+        canonical_url(source.get("canonicalUrl") or source.get("url"))
+        for source in (ledger.get("sources") or [])
+        if canonical_url(source.get("canonicalUrl") or source.get("url"))
+    }
+    inline_links: list[tuple[str, str]] = []
+    dosage_sentences: list[str] = []
+    for block in document.get("blocks", []):
+        values = [str(block.get("text") or "")]
+        values.extend(str(item.get("text") or item) if isinstance(item, dict) else str(item or "") for item in (block.get("items") or []))
+        for row in (block.get("rows") or []):
+            values.extend(str(cell.get("text") or cell) if isinstance(cell, dict) else str(cell or "") for cell in (row or []))
+        for value in values:
+            inline_links.extend((anchor, canonical_url(url)) for anchor, url in re.findall(r"\[([^\]]+)\]\((https?://[^)]+)\)", value))
+            dosage_sentences.extend(
+                sentence.strip() for sentence in re.split(r"(?<=[.!?다요])\s+|\n+", value)
+                if re.search(r"\d+(?:\.\d+)?\s*(?:mL|mg|g|회|정|캡슐|시간|일)", sentence, re.I)
+            )
+    internal_links = [(anchor, url) for anchor, url in inline_links if url and url not in source_urls]
+    link_scores = [_semantic_overlap(f"{keyword} {title}", anchor) for anchor, _url in internal_links]
+    numeric_consistency: list[dict[str, Any]] = []
+    for index, sentence in enumerate(dosage_sentences):
+        numbers = set(re.findall(r"\d+(?:\.\d+)?", sentence))
+        for other in dosage_sentences[:index]:
+            other_numbers = set(re.findall(r"\d+(?:\.\d+)?", other))
+            if numbers == other_numbers or _semantic_overlap(sentence, other) < 0.72:
+                continue
+            numeric_consistency.append({"left": other[:180], "right": sentence[:180]})
+            break
+        if len(numeric_consistency) >= 5:
+            break
     return {
         "primaryIntent": primary_intent or keyword,
         "intentCoverageScore": round(_semantic_overlap(primary_intent or keyword, f"{title} {intro} {' '.join(headings)}"), 3),
         "titlePromiseAlignment": round(_semantic_overlap(title, f"{intro} {' '.join(headings)}"), 3),
         "metaDescriptionSupported": bool(linked or not claims),
         "headingSemanticDuplicationCount": duplicate_count,
-        "internalLinkRelevanceScore": 0.0,
+        "internalLinkRelevanceScore": round(sum(link_scores) / len(link_scores), 3) if link_scores else 0.0,
+        "internalLinkCount": len(internal_links),
         "citationCoverage": round(len(linked) / max(1, len(claims)), 3),
         "highRiskClaimCoverage": round(sum(1 for claim in high_risk if claim.get("status") == "supported") / max(1, len(high_risk)), 3),
         "questionHeadingCount": sum(1 for heading in headings if "?" in heading),
         "readerIntentAddressed": bool(intent_terms & _tokens(f"{title} {intro} {' '.join(headings)}")),
+        "numericConsistencyIssues": numeric_consistency,
     }
+
+
+def seo_quality_advisories(seo: dict[str, Any]) -> list[dict[str, Any]]:
+    """Add non-blocking editorial advisories to the quality gate.
+
+    These signals must never turn a successful evidence/image pipeline into a
+    late 96% failure.  They are review cues attached to the frozen revision.
+    """
+    advisories: list[dict[str, Any]] = []
+    if not seo.get("readerIntentAddressed"):
+        advisories.append({"code": "seo_primary_intent_missing", "severity": "warning"})
+    if float(seo.get("titlePromiseAlignment") or 0) < 0.12:
+        advisories.append({"code": "seo_title_promise_alignment_low", "severity": "warning"})
+    if int(seo.get("headingSemanticDuplicationCount") or 0) > 0:
+        advisories.append({"code": "seo_heading_duplication", "severity": "warning"})
+    if seo.get("numericConsistencyIssues"):
+        advisories.append({
+            "code": "seo_numeric_consistency_review",
+            "severity": "warning",
+            "count": len(seo.get("numericConsistencyIssues") or []),
+        })
+    return advisories
 
 
 def render_platform_document(
@@ -1989,9 +2044,11 @@ def build_pipeline_bundle(draft: dict[str, Any], *, platform: str = "common", do
         "platform": platform,
         "desiredSettings": draft.get("desiredSettings") or {},
     })
-    gate = quality_state(hard_failures=hard, manual_holds=holds, review=active_review, revision_hash_value=rev)
     freshness = freshness_metadata(sources, ledger.get("claims", []), research_started_at=str(draft.get("researchStartedAt") or ""), research_completed_at=str(draft.get("researchCompletedAt") or draft.get("createdAt") or ""), ledger_verified_at=utc_now())
     seo = seo_quality_metadata(keyword=keyword, title=str(draft.get("title") or ""), document=document, ledger=ledger, primary_intent=str(draft.get("intent") or keyword))
+    seo["advisories"] = seo_quality_advisories(seo)
+    gate = quality_state(hard_failures=hard, manual_holds=holds, review=active_review, revision_hash_value=rev)
+    gate["advisories"] = list(seo["advisories"])
     return {
         "schemaVersion": 4,
         "evidenceCatalog": catalog,

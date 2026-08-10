@@ -117,8 +117,8 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.94"
-PUBLISH_PACKAGE_RENDERER_VERSION = 2
+APP_VERSION = "1.8.95"
+PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -2341,6 +2341,71 @@ def keyword_matches_existing(keyword: str, existing_keys: set[str]) -> bool:
     return any(key == existing or (min(len(key), len(existing)) >= 2 and (key in existing or existing in key)) for existing in existing_keys if existing)
 
 
+def content_authority_profile() -> dict[str, Any]:
+    """Return the configured topics that this blog has actually been writing about."""
+    categories = [item for item in ((config_data().get("mappings") or {}).get("categories") or []) if isinstance(item, dict)]
+    content = [item for item in read_json(POSTS_FILE, []) + read_json(QUEUE_FILE, []) if isinstance(item, dict)]
+    generic_terms = {"약", "방법", "사용법", "비교", "정리", "효과", "추천"}
+    scored: list[dict[str, Any]] = []
+    for category in categories:
+        name = str(category.get("name") or category.get("id") or "").strip()
+        terms = unique([
+            re.sub(r"\s+", "", str(term)).casefold()
+            for term in (category.get("keywords") or [])
+            if len(re.sub(r"\s+", "", str(term))) >= 2 and re.sub(r"\s+", "", str(term)).casefold() not in generic_terms
+        ])
+        score = 0
+        for item in content:
+            corpus = re.sub(r"\s+", "", f"{item.get('category') or ''} {item.get('keyword') or ''} {item.get('title') or ''}").casefold()
+            if name and name.casefold() in corpus:
+                score += 3
+            score += min(2, sum(1 for term in terms if term in corpus))
+        scored.append({"id": str(category.get("id") or ""), "name": name, "terms": terms, "score": score})
+    active = [item for item in scored if int(item.get("score") or 0) > 0]
+    if not active:
+        active = scored
+    return {
+        "categories": active,
+        "categoryNames": [item["name"] for item in active if item.get("name")],
+        "terms": unique([term for item in active for term in item.get("terms") or []]),
+        "contentCount": len(content),
+    }
+
+
+def keyword_authority_matches(keyword: str, profile: dict[str, Any] | None = None) -> list[str]:
+    authority = profile or content_authority_profile()
+    normalized = re.sub(r"\s+", "", str(keyword or "")).casefold()
+    if not normalized:
+        return []
+    matches = []
+    for category in authority.get("categories") or []:
+        if any(term in normalized for term in (category.get("terms") or [])):
+            matches.append(str(category.get("name") or ""))
+    return unique([item for item in matches if item])
+
+
+def keyword_content_overlap(keyword: str) -> dict[str, Any]:
+    normalized = re.sub(r"\s+", "", str(keyword or "")).casefold()
+    matches: list[dict[str, str]] = []
+    for item in read_json(POSTS_FILE, []) + read_json(QUEUE_FILE, []):
+        if not isinstance(item, dict):
+            continue
+        existing = re.sub(r"\s+", "", str(item.get("keyword") or item.get("title") or "")).casefold()
+        if not existing or min(len(existing), len(normalized)) < 2:
+            continue
+        if existing == normalized or existing in normalized or normalized in existing:
+            matches.append({
+                "keyword": str(item.get("keyword") or ""),
+                "title": str(item.get("title") or ""),
+                "status": str(item.get("status") or "saved"),
+            })
+    return {
+        "level": "high" if any(re.sub(r"\s+", "", item["keyword"]).casefold() == normalized for item in matches) else "medium" if matches else "none",
+        "count": len(matches),
+        "matches": matches[:8],
+    }
+
+
 def request_ai_keyword_curation(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
     """Use DeepSeek to remove news-only spikes and keep useful blog topics."""
     api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
@@ -2433,9 +2498,13 @@ def discover_content_keywords() -> dict[str, Any]:
 
 def realtime_keyword_insights(limit: int = 30) -> dict[str, Any]:
     rows = []
+    authority = content_authority_profile()
     for rank, item in enumerate(google_trending_keywords(), start=1):
         keyword = re.sub(r"\s+", " ", str(item.get("keyword") or "")).strip()
         if not keyword:
+            continue
+        categories = keyword_authority_matches(keyword, authority)
+        if authority.get("terms") and not categories:
             continue
         rows.append({
             "rank": rank,
@@ -2444,6 +2513,7 @@ def realtime_keyword_insights(limit: int = 30) -> dict[str, Any]:
             "trafficLabel": item.get("trafficLabel") or "급상승",
             "published": item.get("published") or "",
             "provider": "Google Trends KR",
+            "authorityCategories": categories,
             "news": (item.get("news") or [])[:3],
             "naverNewsUrl": f"https://search.naver.com/search.naver?where=news&query={quote(keyword)}",
         })
@@ -2451,7 +2521,8 @@ def realtime_keyword_insights(limit: int = 30) -> dict[str, Any]:
         "keywords": rows[:max(1, min(limit, 50))],
         "observedAt": now_iso(),
         "source": "Google Trends KR 공개 RSS",
-        "notice": "실시간 순위는 검색 급상승 신호이며 네이버 검색량 순위가 아닙니다.",
+        "authorityProfile": authority.get("categoryNames") or [],
+        "notice": "실시간 순위 중 현재 블로그의 작성 분야와 일치하는 항목만 표시합니다. 네이버 검색량 순위가 아닙니다.",
     }
 
 
@@ -2462,9 +2533,11 @@ def golden_keyword_insights(query: str = "", limit: int = 50) -> dict[str, Any]:
         rows = [row for row in rows if needle in str(row.get("normalized") or "")]
     navigation_terms = {"유튜브", "구글", "다음", "쿠팡", "나무위키", "사람인", "인스타그램", "파파고", "홈택스", "정부24", "네이버지도", "삼성전자"}
     intent_terms = ("방법", "가격", "예약", "추천", "효과", "부작용", "비교", "사용법", "원인", "증상", "시세", "주가", "예보", "당첨", "번호", "신청", "후기", "맛집", "여행", "식단", "운동", "관리")
+    authority = content_authority_profile()
     rows = [row for row in rows if (
         str(row.get("normalized") or "") not in navigation_terms
         and (int(row.get("total_search") or 0) <= 1_500_000 or " " in str(row.get("keyword") or "") or any(term in str(row.get("keyword") or "") for term in intent_terms))
+        and (not authority.get("terms") or bool(keyword_authority_matches(str(row.get("keyword") or ""), authority)))
     )]
     candidates = sorted(
         rows,
@@ -2477,13 +2550,19 @@ def golden_keyword_insights(query: str = "", limit: int = 50) -> dict[str, Any]:
     for row in candidates:
         public = {key: value for key, value in row.items() if key != "normalized"}
         keyword = str(row.get("keyword") or "")
-        enriched.append({**public, **golden_score(row, histories.get(keyword, []))})
+        enriched.append({
+            **public,
+            **golden_score(row, histories.get(keyword, [])),
+            "authorityCategories": keyword_authority_matches(keyword, authority),
+            "contentOverlap": keyword_content_overlap(keyword),
+        })
     enriched.sort(key=lambda row: (row["goldenScore"], int(row.get("total_search") or row.get("demand_signal") or 0)), reverse=True)
     return {
         "keywords": enriched[:max(1, min(limit, 100))],
         "observedAt": now_iso(),
         "source": "BL Studio 로컬 키워드 데이터",
-        "notice": "황금점수는 수요·공급·신선도·지속성·추세를 합산한 자체 파생지표이며 실제 검색 노출을 보장하지 않습니다.",
+        "authorityProfile": authority.get("categoryNames") or [],
+        "notice": "현재 블로그 작성 분야 안에서 수요·공급·신선도·지속성·추세를 합산한 자체 파생지표입니다. 실제 검색 노출을 보장하지 않습니다.",
     }
 
 
@@ -3116,7 +3195,13 @@ def naver_searchad_metrics(keyword: str) -> dict[str, Any] | None:
         with urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
         rows = payload.get("keywordList") or []
-        row = next((item for item in rows if str(item.get("relKeyword", "")).lower() == keyword.lower()), rows[0] if rows else {})
+        normalized = re.sub(r"\s+", "", keyword).casefold()
+        row = next(
+            (item for item in rows if re.sub(r"\s+", "", str(item.get("relKeyword") or "")).casefold() == normalized),
+            None,
+        )
+        if not row:
+            return None
         return {
             "provider": "네이버 검색광고",
             "mode": "live",
@@ -3128,6 +3213,16 @@ def naver_searchad_metrics(keyword: str) -> dict[str, Any] | None:
     except Exception as exc:
         print(f"Naver Search Ads unavailable: {exc}")
         return None
+
+
+def search_metric_number(value: Any) -> int:
+    text = str(value or "").strip().replace(",", "")
+    if text in {"< 10", "<10"}:
+        return 5
+    try:
+        return max(0, int(float(text)))
+    except (TypeError, ValueError):
+        return 0
 
 
 def naver_recent_blog_publication_count(keyword: str) -> int | None:
@@ -10334,12 +10429,13 @@ def build_frozen_publish_package(
         or draft.get("representativeAssetId")
         or ""
     )
+    resolved_category = resolve_platform_category(platform, draft.get("category"), config_data())
     package_settings = {
         **(desired_settings if isinstance(desired_settings, dict) else {}),
         "categoryId": str(
             (desired_settings or {}).get("categoryId")
             or (desired_settings or {}).get("category")
-            or draft.get("category")
+            or resolved_category
             or ""
         ),
         "tags": (desired_settings or {}).get("tags") or draft.get("tags") or [],
@@ -10487,7 +10583,7 @@ def build_frozen_publish_package(
     )
     package_issues = platform_package_issues(
         platform,
-        category=draft.get("category"),
+        category=settings.get("categoryId"),
         representative_asset_id=representative_asset_id,
         body_image_count=body_image_count,
     )
@@ -10528,6 +10624,27 @@ def build_frozen_publish_package(
         ),
         "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
     }
+    source_link_count = sum(
+        len(item.get("entries") or [])
+        for item in blocks if item.get("kind") == "references"
+    )
+    missing_alt_count = sum(
+        1 for item in package_images if not str(item.get("alt") or item.get("altText") or "").strip()
+    )
+    editorial_advisories: list[str] = []
+    if expected["faqQuestionCount"] < 3:
+        editorial_advisories.append(f"faq_short:{expected['faqQuestionCount']}/3")
+    if read_json(POSTS_FILE, []) and expected["relatedLinkCount"] < 1:
+        editorial_advisories.append("related_posts_missing")
+    if sources and source_link_count < 1:
+        editorial_advisories.append("official_sources_missing_from_render")
+    if missing_alt_count:
+        editorial_advisories.append(f"image_alt_missing:{missing_alt_count}")
+    expected.update({
+        "sourceLinkCount": source_link_count,
+        "missingAltCount": missing_alt_count,
+        "categoryId": str(settings.get("categoryId") or ""),
+    })
     package = {
         "schemaVersion": PUBLISH_PACKAGE_RENDERER_VERSION,
         "articleId": str(article_id),
@@ -10547,7 +10664,7 @@ def build_frozen_publish_package(
         "desiredSettings": settings,
         "renderManifest": rendered.get("manifest") or {},
         "inputManifestAudit": manifest_audit,
-        "platformIssues": [],
+        "platformIssues": editorial_advisories,
         "expected": expected,
         "createdAt": now_iso(),
     }
@@ -23676,15 +23793,73 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not keyword:
                     return json_response(self, {"error": "키워드를 입력하세요."}, 400)
                 catalog = KEYWORD_CATALOG.lookup(keyword)
+                catalog_exact_found = bool(catalog.get("found"))
                 suggestions, providers = keyword_suggestions(keyword)
                 live = naver_searchad_metrics(keyword)
+                if live and not catalog.get("found"):
+                    pc = search_metric_number(live.get("monthlyPc"))
+                    mobile = search_metric_number(live.get("monthlyMobile"))
+                    catalog = {
+                        **catalog,
+                        "found": True,
+                        "exact": True,
+                        "keyword": keyword,
+                        "metrics": {
+                            "keyword": keyword,
+                            "pc_search": pc,
+                            "mobile_search": mobile,
+                            "total_search": pc + mobile,
+                            "monthly_blog_issue": 0,
+                            "publication_available": False,
+                            "related_keywords": [],
+                            "_tier_name": "LIVE",
+                            "measurement_mode": "measured",
+                            "demand_signal": 0,
+                            "opportunity_score": 0,
+                            "supply_per_thousand": None,
+                            "observed_at": now_iso(),
+                            "metric_source": "네이버 검색광고 API",
+                            "evidence": {
+                                "mode": "measured",
+                                "source": "Naver Search Ads API",
+                                "observedAt": now_iso(),
+                                "expiresAt": (datetime.now(timezone.utc).astimezone() + timedelta(days=35)).isoformat(timespec="seconds"),
+                                "fresh": True,
+                                "confidence": "high",
+                            },
+                        },
+                    }
+                metrics = dict(catalog.get("metrics") or {})
+                if metrics:
+                    KEYWORD_INSIGHTS.snapshot([metrics])
+                history = KEYWORD_INSIGHTS.history(str(catalog.get("keyword") or keyword)) if metrics else []
+                overlap = keyword_content_overlap(keyword)
+                candidate_rows = list(catalog.get("candidates") or [])
+                saturation = metrics.get("supply_per_thousand")
+                saturation_label = (
+                    "공급 데이터 없음" if not metrics.get("publication_available", True)
+                    else "낮음" if saturation is not None and float(saturation) <= 55
+                    else "보통" if saturation is not None and float(saturation) <= 130
+                    else "높음" if saturation is not None
+                    else "계산 불가"
+                )
                 return json_response(self, {
                     **catalog,
                     "requestedKeyword": keyword,
-                    "related": unique((catalog.get("metrics") or {}).get("related_keywords", []) + suggestions)[:20],
-                    "providers": unique((["로컬 키워드 데이터셋"] if catalog.get("found") else []) + providers + (["네이버 검색광고"] if live else [])),
+                    "related": unique(metrics.get("related_keywords", []) + suggestions)[:20],
+                    "providers": unique((["로컬 키워드 데이터셋"] if catalog_exact_found else []) + providers + (["네이버 검색광고"] if live else [])),
                     "liveMetrics": live,
-                    "measurementNotice": "검색량·발행량은 데이터셋 기준값이며, 기회점수와 검색 1천회당 발행량은 두 값을 이용한 파생 지표입니다.",
+                    "keywordEvidence": metrics.get("evidence") or {
+                        "mode": "unmeasured", "source": "none", "observedAt": "", "expiresAt": "", "fresh": False, "confidence": "none",
+                    },
+                    "history": history,
+                    "contentOverlap": overlap,
+                    "saturation": {"value": saturation, "label": saturation_label},
+                    "authorityCategories": keyword_authority_matches(keyword),
+                    "measurementNotice": (
+                        "요청한 키워드와 정확히 일치하는 자료만 수치로 표시합니다. 비슷한 키워드는 대체값이 아니라 별도 후보로만 제공합니다."
+                    ),
+                    "candidateNotice": "정확히 일치하는 측정값이 없어 비슷한 키워드를 별도 후보로 표시합니다." if candidate_rows and not catalog.get("found") else "",
                 })
             if parsed.path == "/api/keyword-catalog/refresh":
                 try:

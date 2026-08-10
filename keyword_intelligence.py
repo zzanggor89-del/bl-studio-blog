@@ -5,7 +5,7 @@ import math
 import os
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +66,12 @@ class KeywordCatalog:
         mobile = _integer(row.get("mobile_search"))
         total = _integer(row.get("total_search")) or pc + mobile
         published = _integer(row.get("monthly_blog_issue"))
-        measurement_mode = str(row.get("measurement_mode") or "measured").strip().lower()
+        raw_mode = str(row.get("measurement_mode") or "").strip().lower()
+        observed_at = str(row.get("observed_at") or "").strip()
+        source = str(row.get("source") or "").strip()
+        # Old imports did not record provenance.  Keep their numeric values
+        # available, but never label them as a current official measurement.
+        measurement_mode = raw_mode or ("legacy" if total or published else "signal")
         demand_signal = _integer(row.get("demand_signal"))
         stored_opportunity = _integer(row.get("opportunity_score"))
         priority = _integer(row.get("_tier_priority"))
@@ -89,8 +94,47 @@ class KeywordCatalog:
             "demand_signal": demand_signal,
             "opportunity_score": stored_opportunity if measurement_mode == "signal" else opportunity_score(total, published),
             "supply_per_thousand": round((published * 1000 / total), 2) if total else None,
-            "observed_at": str(row.get("observed_at") or "").strip(),
-            "metric_source": str(row.get("source") or ("로컬 측정값" if measurement_mode != "signal" else "공개 검색 신호")).strip(),
+            "observed_at": observed_at,
+            "metric_source": source or (
+                "출처 메타데이터가 없는 이전 로컬 자료"
+                if measurement_mode == "legacy"
+                else "공개 검색 신호"
+                if measurement_mode == "signal"
+                else "네이버 검색광고·공개 발행량 측정"
+            ),
+            "evidence": self._evidence_metadata(
+                measurement_mode=measurement_mode,
+                observed_at=observed_at,
+                source=source,
+            ),
+        }
+
+    @staticmethod
+    def _evidence_metadata(*, measurement_mode: str, observed_at: str, source: str) -> dict[str, Any]:
+        observed: datetime | None = None
+        if observed_at:
+            try:
+                observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+                if observed.tzinfo is None:
+                    observed = observed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                observed = None
+        ttl_days = 35 if measurement_mode == "measured" else 7 if measurement_mode == "signal" else 0
+        expires = observed + timedelta(days=ttl_days) if observed and ttl_days else None
+        now = datetime.now(timezone.utc)
+        fresh = bool(expires and expires.astimezone(timezone.utc) >= now)
+        confidence = (
+            "high" if measurement_mode == "measured" and fresh and source
+            else "medium" if measurement_mode == "signal" and fresh and source
+            else "low"
+        )
+        return {
+            "mode": measurement_mode,
+            "source": source or "legacy_local_import",
+            "observedAt": observed_at,
+            "expiresAt": expires.isoformat(timespec="seconds") if expires else "",
+            "fresh": fresh,
+            "confidence": confidence,
         }
 
     def load(self) -> list[dict[str, Any]]:
@@ -183,9 +227,18 @@ class KeywordCatalog:
                 (row for row in rows if needle in row["normalized"] or row["normalized"] in needle),
                 key=lambda row: (-row["total_search"], abs(len(row["normalized"]) - len(needle))),
             )[:10]
-        row = exact or (candidates[0] if candidates else None)
-        if not row:
-            return {"found": False, "keyword": re.sub(r"\s+", " ", keyword).strip(), **self.metadata()}
+        if not exact:
+            return {
+                "found": False,
+                "exact": False,
+                "keyword": re.sub(r"\s+", " ", keyword).strip(),
+                "candidates": [
+                    {key: value for key, value in item.items() if key != "normalized"}
+                    for item in candidates[:5]
+                ],
+                **self.metadata(),
+            }
+        row = exact
         public = {key: value for key, value in row.items() if key != "normalized"}
         return {
             "found": True,
