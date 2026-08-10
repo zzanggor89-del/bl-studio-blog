@@ -1685,9 +1685,8 @@ async function naverBodyText(page) {
     ))].filter((item) => (
       item.getClientRects().length
       && !item.closest('.se-section-documentTitle, .se-documentTitle')
-      && !item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')
+      && !item.closest('.se-placeholder, .__se_placeholder, [class*="placeholder"], [data-placeholder]')
       && !item.closest('[aria-hidden="true"]')
-      && (item.matches('[contenteditable="true"]') || item.closest('[contenteditable="true"]'))
     ));
     return paragraphs
       .map((item) => String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim())
@@ -1715,9 +1714,8 @@ async function clearNaverEditorBody(page) {
         const item = items[index];
         if (!item.getClientRects().length) continue;
         if (item.closest('.se-section-documentTitle, .se-documentTitle')) continue;
-        if (item.matches('.se-placeholder, .__se_placeholder, [class*="placeholder"]')) continue;
+        if (item.closest('.se-placeholder, .__se_placeholder, [class*="placeholder"], [data-placeholder]')) continue;
         if (item.closest('[aria-hidden="true"]')) continue;
-        if (!(item.matches('[contenteditable="true"]') || item.closest('[contenteditable="true"]'))) continue;
         if (!String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim()) continue;
         return index;
       }
