@@ -270,6 +270,28 @@ class LocalApplicationTests(unittest.TestCase):
             )
         self.assertEqual(rows, [])
 
+    def test_internal_links_match_verified_topic_family(self) -> None:
+        settings = {"account": {"blogId": "fredby"}}
+        feed_rows = [{
+            "title": "이지엔6 이브와 프로 선택 전 확인사항",
+            "url": "https://blog.naver.com/fredby/224359150499",
+            "platform": "naver",
+            "published": "2026-08-01",
+            "summary": "이부프로펜과 덱시부프로펜 계열 진통제의 차이를 설명합니다.",
+        }]
+        with (
+            patch.object(app, "config_data", return_value=settings),
+            patch.object(app, "read_json", return_value=[]),
+            patch.object(app, "_own_blog_rss_posts", return_value=feed_rows),
+        ):
+            rows = app.published_internal_link_candidates(
+                "게보린정",
+                "아세트아미노펜이 포함된 진통제의 성분과 복용 전 확인사항을 살펴봅니다.",
+                platform="naver",
+                current_title="게보린정 성분과 복용 전 확인사항",
+            )
+        self.assertEqual([row["url"] for row in rows], ["https://blog.naver.com/fredby/224359150499"])
+
     def test_saved_draft_related_links_are_refreshed_before_editor_transfer(self) -> None:
         draft = {
             "keyword": "인테놀정",
@@ -282,6 +304,36 @@ class LocalApplicationTests(unittest.TestCase):
             refreshed = app.ensure_draft_internal_links(draft, "naver")
         self.assertIn("## 함께 보면 좋은 글", refreshed["content"])
         self.assertIn("https://blog.naver.com/fredby/123", refreshed["annotatedContent"])
+        self.assertEqual(refreshed["relatedPosts"], candidates)
+        self.assertEqual(refreshed["relatedPostsPlatform"], "naver")
+        self.assertEqual(refreshed["relatedPostsStatus"], "attached")
+
+    def test_related_posts_can_be_injected_into_canonical_document_at_render_time(self) -> None:
+        document = {
+            "title": "게보린정 확인사항",
+            "sections": [{"sectionId": "main", "heading": "핵심 내용", "order": 1}],
+            "blocks": [{
+                "blockId": "main-heading",
+                "sectionId": "main",
+                "type": "heading",
+                "level": 2,
+                "text": "핵심 내용",
+                "order": 1,
+            }],
+        }
+        candidates = [{
+            "title": "이지엔6 이브와 프로 선택 전 확인사항",
+            "url": "https://blog.naver.com/fredby/224359150499",
+        }]
+
+        rendered = app.inject_related_posts_into_document(document, candidates)
+        package = app.build_server_editor_package(rendered)
+
+        self.assertFalse(any(section.get("heading") == "함께 보면 좋은 글" for section in document["sections"]))
+        self.assertEqual(sum(section.get("heading") == "함께 보면 좋은 글" for section in rendered["sections"]), 1)
+        related = [block for block in package["blocks"] if block.get("kind") == "related_links"]
+        self.assertEqual(len(related), 1)
+        self.assertEqual(related[0]["links"][0]["url"], candidates[0]["url"])
 
     def test_related_post_footer_is_not_a_thin_content_failure(self) -> None:
         content = (
@@ -2611,8 +2663,12 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(tables[0]["rows"][0], ["아목시실린", "250mg", "500mg"])
         self.assertEqual(len([item for item in package["blocks"] if item.get("kind") == "paragraph"]), 0)
         self.assertIn("<table ", package["html"])
-        helper = (app.ROOT / "scripts" / "cdp_insert_naver_body.mjs").read_text(encoding="utf-8")
-        self.assertIn("insertNativeTable", helper)
+        desktop_helper = (app.ROOT / "scripts" / "cdp_insert_naver_body.mjs").read_text(encoding="utf-8")
+        server_worker = (app.ROOT / "scripts" / "server-browser-worker.mjs").read_text(encoding="utf-8")
+        self.assertIn("insertNativeTable", desktop_helper)
+        self.assertIn("insertNaverNativeTable", server_worker)
+        self.assertIn("block.kind === 'table'", server_worker)
+        self.assertIn("native_tables_missing", server_worker)
 
     def test_editorial_note_omits_author_and_review_date(self) -> None:
         disclaimer = "건강·의약품 정보는 개인 진료를 대신하지 않으며, 복용·치료 결정 전 공식 안내와 의료진 상담을 확인하세요."

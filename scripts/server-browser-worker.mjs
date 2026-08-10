@@ -1109,6 +1109,7 @@ async function verifyEditorPackageDom(page, platform, transfer) {
         title: normalize(title?.value),
         bodyLength: normalize(body?.innerText || body?.textContent).length,
         imageCount: body?.querySelectorAll('figure[data-ke-type="image"], figure.imageblock').length || 0,
+        nativeTableCount: body?.querySelectorAll('table').length || 0,
         relatedLinkCount: body?.querySelectorAll('a[href]').length || 0,
         relatedLinkUrls: [...(body?.querySelectorAll('a[href]') || [])].map((item) => String(item.href || '')).filter(Boolean),
         faqQuestionCount: (normalize(body?.innerText || body?.textContent).match(/Q\d+\./g) || []).length,
@@ -1126,6 +1127,7 @@ async function verifyEditorPackageDom(page, platform, transfer) {
       title: normalize(title?.innerText || title?.textContent),
       bodyLength: bodyText.length,
       imageCount: document.querySelectorAll('.se-component.se-image').length,
+      nativeTableCount: document.querySelectorAll('.se-component.se-table').length,
       relatedLinkCount: document.querySelectorAll('.se-component.se-oglink').length,
       relatedLinkUrls: [...document.querySelectorAll('.se-component.se-oglink a[href]')].map((item) => String(item.href || '')).filter(Boolean),
       faqQuestionCount: (bodyText.match(/Q\d+\./g) || []).length,
@@ -1138,6 +1140,7 @@ async function verifyEditorPackageDom(page, platform, transfer) {
   if (normalize(observed.title) !== normalize(transfer.title)) failures.push('title_mismatch');
   if (Number(observed.bodyLength || 0) < Number(expected.minimumBodyTextLength || 0)) failures.push('body_too_short');
   if (Number(observed.imageCount || 0) < Number(expected.totalImageCount || 0)) failures.push('images_missing');
+  if (Number(observed.nativeTableCount || 0) < Number(expected.nativeTableCount || 0)) failures.push('native_tables_missing');
   if (Number(observed.relatedLinkCount || 0) < Number(expected.relatedLinkCount || 0)) failures.push('related_links_missing');
   const canonicalUrl = (value) => {
     try {
@@ -1858,6 +1861,157 @@ async function verifyNaverRelatedLinkLayout(page, urls, disclaimer, requireDiscl
   }
 }
 
+async function insertNaverNativeTable(page, block) {
+  const plainCell = (value) => String(value || '')
+    .replace(/\[([^\]]+)\]\([^\s)]+\)/g, '$1')
+    .replace(/[*_`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const columns = (Array.isArray(block?.columns) ? block.columns : []).map(plainCell);
+  const rows = (Array.isArray(block?.rows) ? block.rows : [])
+    .map((row) => (Array.isArray(row) ? row : []).map(plainCell));
+  const matrix = [columns, ...rows].filter((row) => row.length);
+  if (!matrix.length) throw new Error('네이버 표 데이터가 비어 있습니다.');
+  const wantedRows = matrix.length;
+  const wantedColumns = Math.max(...matrix.map((row) => row.length));
+  const normalizedMatrix = matrix.map((row) => [
+    ...row,
+    ...Array(Math.max(0, wantedColumns - row.length)).fill(''),
+  ]);
+  const baselineIds = await page.evaluate(() => [
+    ...document.querySelectorAll('.se-component.se-table'),
+  ].map((item) => item.id).filter(Boolean));
+  const toolbar = page.locator([
+    '.se-table-toolbar-button[data-name="table"]',
+    'button[data-group="documentToolbar"][data-name="table"]',
+    '.se-insert-menu-button-table',
+  ].join(', ')).filter({visible: true}).first();
+  if (!await toolbar.count()) throw new Error('네이버 표 삽입 버튼을 찾지 못했습니다.');
+  await toolbar.click();
+  await sleep(300);
+  let tableId = '';
+  for (let attempt = 0; attempt < 20 && !tableId; attempt += 1) {
+    tableId = await page.evaluate((knownIds) => {
+      const known = new Set(knownIds);
+      return [...document.querySelectorAll('.se-component.se-table')]
+        .find((item) => !known.has(item.id))?.id || '';
+    }, baselineIds);
+    if (!tableId) await sleep(150);
+  }
+  if (!tableId) throw new Error('네이버 표 컴포넌트 생성을 확인하지 못했습니다.');
+
+  const clickTable = async () => page.evaluate((id) => {
+    const table = document.getElementById(id);
+    if (!table) return false;
+    table.scrollIntoView({block: 'center', inline: 'nearest'});
+    (table.querySelector('td .se-text-paragraph') || table.querySelector('table') || table).click();
+    return true;
+  }, tableId);
+  await clickTable();
+  await sleep(120);
+
+  for (let rowIndex = 3; rowIndex < wantedRows; rowIndex += 1) {
+    const added = await page.evaluate((id) => {
+      const table = document.getElementById(id);
+      const button = [...(table?.querySelectorAll('.se-cell-controlbar-row .se-cell-add-button') || [])].at(-1);
+      if (!button) return false;
+      button.click();
+      return true;
+    }, tableId);
+    if (!added) throw new Error(`네이버 표 행 추가 실패 (${rowIndex + 1}행)`);
+    await sleep(120);
+  }
+  for (let columnIndex = 3; columnIndex < wantedColumns; columnIndex += 1) {
+    const added = await page.evaluate((id) => {
+      const table = document.getElementById(id);
+      const button = [...(table?.querySelectorAll('.se-cell-controlbar-column .se-cell-add-button') || [])].at(-1);
+      if (!button) return false;
+      button.click();
+      return true;
+    }, tableId);
+    if (!added) throw new Error(`네이버 표 열 추가 실패 (${columnIndex + 1}열)`);
+    await sleep(120);
+  }
+
+  const availableCells = await page.evaluate((id) => (
+    document.getElementById(id)?.querySelectorAll('td .se-text-paragraph').length || 0
+  ), tableId);
+  if (availableCells < wantedRows * wantedColumns) {
+    throw new Error(`네이버 표 크기 확인 실패 (${availableCells}/${wantedRows * wantedColumns}셀)`);
+  }
+  const values = normalizedMatrix.flat();
+  for (let index = 0; index < values.length; index += 1) {
+    const cell = page.locator(`#${tableId} td .se-text-paragraph`).nth(index);
+    await cell.scrollIntoViewIfNeeded();
+    await cell.click();
+    if (values[index]) await page.keyboard.insertText(values[index]);
+    await sleep(35);
+  }
+
+  await clickTable();
+  const headerSelected = await page.evaluate((id) => {
+    const table = document.getElementById(id);
+    const button = table?.querySelector('.se-cell-controlbar-row .se-cell-select-button');
+    if (!button) return false;
+    button.click();
+    return true;
+  }, tableId);
+  if (headerSelected) {
+    await sleep(80);
+    const bold = page.locator('button[data-name="bold"]:visible').first();
+    if (await bold.count()) await bold.click().catch(() => {});
+  }
+
+  let focusedTrailing = await page.evaluate((id) => {
+    const table = document.getElementById(id);
+    const components = [...document.querySelectorAll('.se-section-text .se-component')];
+    const tableIndex = components.indexOf(table);
+    const paragraph = components.slice(tableIndex + 1)
+      .find((item) => item.classList.contains('se-text'))
+      ?.querySelector('.se-text-paragraph');
+    if (!paragraph) return false;
+    paragraph.scrollIntoView({block: 'center', inline: 'nearest'});
+    paragraph.click();
+    paragraph.focus?.();
+    return true;
+  }, tableId);
+  if (!focusedTrailing) {
+    const bottom = page.locator('.se-canvas-bottom-button:visible').first();
+    if (await bottom.count()) {
+      await bottom.click();
+      await sleep(150);
+      focusedTrailing = await page.evaluate((id) => {
+        const table = document.getElementById(id);
+        const components = [...document.querySelectorAll('.se-section-text .se-component')];
+        const tableIndex = components.indexOf(table);
+        const paragraph = components.slice(tableIndex + 1)
+          .find((item) => item.classList.contains('se-text'))
+          ?.querySelector('.se-text-paragraph');
+        paragraph?.click();
+        paragraph?.focus?.();
+        return Boolean(paragraph);
+      }, tableId);
+    }
+  }
+  if (!focusedTrailing) throw new Error('네이버 표 뒤 본문 입력 위치를 만들지 못했습니다.');
+  await page.keyboard.press('Enter');
+  await sleep(100);
+
+  const audit = await page.evaluate(({id, expected}) => {
+    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const table = document.getElementById(id);
+    const observed = [...(table?.querySelectorAll('td .se-text-paragraph') || [])]
+      .slice(0, expected.length)
+      .map((item) => normalize(item.innerText || item.textContent));
+    return {
+      cellCount: table?.querySelectorAll('td .se-text-paragraph').length || 0,
+      valuesMatch: expected.every((value, index) => normalize(value) === observed[index]),
+    };
+  }, {id: tableId, expected: values});
+  if (!audit.valuesMatch) throw new Error('네이버 표 셀 내용 검증에 실패했습니다.');
+  return {ok: true, tableId, rows: wantedRows, columns: wantedColumns, cellCount: audit.cellCount};
+}
+
 async function injectNaver(page, transfer) {
   await reportProgress(transfer, 'editor_body', '네이버 제목·본문 입력 중', 89);
   await dismissNaverDraftDialog(page);
@@ -1884,7 +2038,7 @@ async function injectNaver(page, transfer) {
     {origin: 'https://blog.naver.com'},
   ).catch(() => {});
   const blocks = (Array.isArray(transfer.blocks) ? transfer.blocks : [])
-    .filter((item) => item && String(item.text || '').trim() && item.kind !== 'separator');
+    .filter((item) => item && (String(item.text || '').trim() || item.kind === 'table') && item.kind !== 'separator');
   const allRelatedUrls = blocks
     .filter((item) => item.kind === 'related_links' && Array.isArray(item.links))
     .flatMap((item) => item.links)
@@ -1898,7 +2052,13 @@ async function injectNaver(page, transfer) {
   const expectedDisclaimer = disclaimerBlockIndex >= 0
     ? String(blocks[disclaimerBlockIndex].text || '').replace(/\s+/g, ' ').trim()
     : '';
+  let nativeTables = 0;
   for (const block of blocks) {
+    if (block.kind === 'table') {
+      await insertNaverNativeTable(page, block);
+      nativeTables += 1;
+      continue;
+    }
     if (block.kind === 'related_links' && Array.isArray(block.links) && block.links.length) {
       const initialCardCount = await page.locator('.se-component.se-oglink').count().catch(() => 0);
       const relatedUrls = [];
@@ -1963,7 +2123,7 @@ async function injectNaver(page, transfer) {
   await reportProgress(
     transfer,
     'editor_formatting',
-    `네이버 소제목 ${formatting.headings}개 · 본문 왼쪽 정렬 ${formatting.leftAligned}개 적용`,
+    `네이버 소제목 ${formatting.headings}개 · 표 ${nativeTables}개 · 본문 왼쪽 정렬 ${formatting.leftAligned}개 적용`,
     94,
   );
   const images = transferImages(transfer);

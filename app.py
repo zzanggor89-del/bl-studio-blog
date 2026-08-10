@@ -117,8 +117,8 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.08"
-PUBLISH_PACKAGE_RENDERER_VERSION = 3
+APP_VERSION = "1.9.09"
+PUBLISH_PACKAGE_RENDERER_VERSION = 4
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -1645,6 +1645,41 @@ INTERNAL_LINK_STOP_WORDS = {
     "효능", "효과", "성분", "사용법", "복용법", "주의사항",
 }
 
+INTERNAL_LINK_TOPIC_FAMILIES: dict[str, tuple[str, ...]] = {
+    "analgesic": (
+        "게보린", "이지엔6", "타이레놀", "진통제", "해열진통", "두통", "생리통",
+        "아세트아미노펜", "이부프로펜", "덱시부프로펜", "나프록센", "nsaid",
+    ),
+    "cough_cold": (
+        "코푸시럽", "기침", "가래", "감기약", "진해", "거담", "덱스트로메토르판",
+        "아세틸시스테인", "클로르페니라민",
+    ),
+    "wound_skin": (
+        "마데카솔", "후시딘", "상처", "흉터", "연고", "피부염", "항생제연고",
+    ),
+    "moisturizer": (
+        "제로이드", "보습", "크림", "로션", "피부장벽", "건조피부", "선크림",
+    ),
+    "digestive": (
+        "포리부틴", "트리메부틴", "소화", "위장", "복통", "장운동", "속쓰림",
+    ),
+    "antifungal": (
+        "무좀", "항진균", "테르비나핀", "이트라코나졸", "발톱무좀",
+    ),
+    "hair_loss": (
+        "탈모", "피나스테리드", "두타스테리드", "미녹시딜",
+    ),
+}
+
+
+def internal_link_topic_families(text: str) -> set[str]:
+    compact = re.sub(r"\s+", "", str(text or "")).casefold()
+    return {
+        family
+        for family, terms in INTERNAL_LINK_TOPIC_FAMILIES.items()
+        if any(re.sub(r"\s+", "", term).casefold() in compact for term in terms)
+    }
+
 
 def _internal_link_platform(value: Any, url: str = "") -> str:
     raw = str(value or "").strip().lower()
@@ -1821,6 +1856,9 @@ def published_internal_link_candidates(
         overlap = {token for token in corpus_tokens if token in candidate_text}
         keyword_compact = re.sub(r"\s+", "", str(keyword or "")).lower()
         score = sum(min(len(token), 8) for token in overlap)
+        shared_families = internal_link_topic_families(corpus) & internal_link_topic_families(candidate_text)
+        if shared_families:
+            score += 8 * len(shared_families)
         if keyword_compact and keyword_compact in normalized_title:
             score += 12
         if current_category and candidate_category == current_category:
@@ -1869,6 +1907,7 @@ def ensure_draft_internal_links(draft: dict[str, Any], platform: str) -> dict[st
         content,
         platform=platform,
         current_title=title,
+        current_url=str(result.get("publishedUrl") or result.get("url") or ""),
     )
     result["content"] = inject_internal_links(content, candidates)
     annotated = str(result.get("annotatedContent") or "").strip()
@@ -1877,7 +1916,62 @@ def ensure_draft_internal_links(draft: dict[str, Any], platform: str) -> dict[st
             strip_internal_link_section(annotated),
             candidates,
         )
+    result["relatedPosts"] = candidates
+    result["relatedPostsPlatform"] = platform
+    result["relatedPostsStatus"] = "attached" if candidates else "no_relevant_published_post"
     return result
+
+
+def inject_related_posts_into_document(
+    document: dict[str, Any],
+    candidates: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Append renderer-owned related navigation without changing ClaimSpec IR."""
+    target = copy.deepcopy(document)
+    if not candidates or any(
+        str(item.get("heading") or "").strip() == "함께 보면 좋은 글"
+        for item in (target.get("sections") or []) if isinstance(item, dict)
+    ):
+        return target
+    section_id = stable_id("sec", "related-posts")
+    blocks = [dict(item) for item in (target.get("blocks") or []) if isinstance(item, dict)]
+    maximum_order = max((float(item.get("order") or 0) for item in blocks), default=0.0)
+    sections = [dict(item) for item in (target.get("sections") or []) if isinstance(item, dict)]
+    sections.append({
+        "sectionId": section_id,
+        "heading": "함께 보면 좋은 글",
+        "order": maximum_order + 1,
+        "render": True,
+        "sourceOfTruth": "platform_related_navigation",
+    })
+    blocks.extend([
+        {
+            "blockId": stable_id("blk", f"{section_id}:heading"),
+            "sectionId": section_id,
+            "type": "heading",
+            "level": 2,
+            "text": "함께 보면 좋은 글",
+            "order": maximum_order + 1,
+            "render": True,
+        },
+        {
+            "blockId": stable_id("blk", f"{section_id}:links"),
+            "sectionId": section_id,
+            "type": "list",
+            "style": "bullet",
+            "items": [
+                {"text": f"[{item['title']}]({item['url']})"}
+                for item in candidates[:3]
+                if str(item.get("title") or "").strip() and str(item.get("url") or "").strip()
+            ],
+            "order": maximum_order + 2,
+            "render": True,
+            "sourceOfTruth": "platform_related_navigation",
+        },
+    ])
+    target["sections"] = sections
+    target["blocks"] = blocks
+    return target
 
 
 def optimize_image_alt(keyword: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -10651,6 +10745,14 @@ def build_frozen_publish_package(
     sources = [item for item in (draft.get("sources") or []) if isinstance(item, dict)]
     tags = [str(item) for item in (settings.get("tags") or []) if str(item).strip()]
     public_document = _sanitize_nonpublic_document(document, sources)
+    related_candidates = published_internal_link_candidates(
+        str(draft.get("keyword") or public_document.get("keyword") or ""),
+        str(draft.get("content") or public_document.get("legacyMarkdown") or ""),
+        platform=platform,
+        current_title=str(draft.get("title") or public_document.get("title") or ""),
+        current_url=str(draft.get("publishedUrl") or draft.get("url") or ""),
+    )
+    public_document = inject_related_posts_into_document(public_document, related_candidates)
     eligible_section_ids = [
         str(item.get("sectionId") or "")
         for item in sorted(public_document.get("blocks") or [], key=lambda row: int((row or {}).get("order") or 0))
@@ -10751,6 +10853,7 @@ def build_frozen_publish_package(
         "representativeAssetId": representative_asset_id,
         "relatedLinkCount": len(related_link_urls),
         "relatedLinkUrls": related_link_urls,
+        "nativeTableCount": sum(1 for item in blocks if item.get("kind") == "table"),
         "faqQuestionCount": sum(
             1 for item in blocks
             if item.get("kind") == "heading" and re.match(r"^Q\d+\.", str(item.get("text") or "").strip())
@@ -22110,6 +22213,9 @@ def finalize_naver_draft(
     structure_blockers = draft_content_quality_blockers(target["content"])
     if structure_blockers:
         raise ValueError("naver_post_finalize_structure_invalid:" + ",".join(structure_blockers[:6]))
+    target = ensure_draft_internal_links(target, "naver")
+    target["contentBlocks"] = parse_content_blocks(str(target.get("content") or ""))
+    final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     target, bundle = _attach_v3_contract(
         target, "naver", article_id=str(article_id or target.get("id") or ""),
     )
@@ -22336,6 +22442,9 @@ def finalize_tistory_variant(
         "mode": "independent_claim_projection",
     })
     target["platformIndependenceAudit"] = independence
+
+    target = ensure_draft_internal_links(target, "tistory")
+    target["contentBlocks"] = parse_content_blocks(str(target.get("content") or ""))
 
     # Reproject the immutable shared assets only after the final Tistory
     # document has stable section IDs, then rebuild the contract once more.
