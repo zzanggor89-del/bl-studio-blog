@@ -6882,6 +6882,26 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("약국 상담", recovery["prompt"])
         self.assertIn("medicine shelves", recovery["negativePrompt"])
 
+    def test_product_free_stomach_context_uses_visible_anchors_not_low_vision_score(self) -> None:
+        asset = {
+            "actualAuditStatus": "inspected",
+            "sourceAssetMode": "context_only",
+            "section": "위장 보호를 위한 복용 방법(식후 복용, 충분한 물)",
+            "scenePurpose": "warning_checklist",
+            "actualDescription": "A woman sits after a meal with a glass of water and holds her stomach.",
+            "detectedSubjects": ["adult", "water glass", "empty plate"],
+            "visualDefects": ["unrelated_scene"],
+            "topicFitScore": 0.1,
+        }
+        reasons = app._generated_image_retry_reasons(asset)
+        self.assertNotIn("visual_defect", reasons)
+        self.assertNotIn("topic_mismatch", reasons)
+
+        unrelated = {**asset, "actualDescription": "A decorative lamp on an empty desk", "detectedSubjects": []}
+        unrelated_reasons = app._generated_image_retry_reasons(unrelated)
+        self.assertIn("visual_defect", unrelated_reasons)
+        self.assertIn("topic_mismatch", unrelated_reasons)
+
     def test_parallel_image_batch_preserves_planned_order_and_contract(self) -> None:
         prompts = [
             {
@@ -8025,6 +8045,48 @@ class ImageRevisionStoreTests(unittest.TestCase):
         self.assertEqual(revised[1]["generationRevision"], 3)
         self.assertEqual(revised[1]["batchRepairPass"], "missing_slot_context_fallback_v1")
         self.assertNotEqual(revised[1]["prompt"], "failed scene")
+
+    def test_incomplete_package_revalidates_matching_product_free_context_asset(self) -> None:
+        slot_base = {
+            "layoutRole": "body", "semanticIntent": "warning", "requestedSemanticIntent": "warning",
+            "productType": "tablet", "sourceAssetMode": "context_only", "sourceAsset": None,
+            "productionMode": "generated_scene", "productIdentityMode": "context_without_recreated_product",
+            "negativePrompt": "fake package",
+        }
+        planning = {
+            "articleId": "article", "manifestRevisionId": "planning-manifest",
+            "documentRevisionId": "doc", "identityRevisionId": "identity",
+            "slots": [{**slot_base, "slotId": "warning", "sectionId": "warning-sec", "prompt": "meal scene"}],
+        }
+        previous = copy.deepcopy(planning)
+        previous["manifestRevisionId"] = "previous-manifest"
+        previous["slots"][0].update({
+            "executionState": "rejected", "selectedBinding": None,
+            "legacyPrompt": {"generationRevision": 1},
+        })
+        prompt = {
+            "role": "decision", "sectionId": "warning-sec", "prompt": "meal scene",
+            "section": "위장 보호를 위한 복용 방법(식후 복용, 충분한 물)",
+            "scenePurpose": "warning_checklist", "sourceAssetMode": "context_only",
+        }
+        rejected_asset = {
+            **prompt, "id": "rejected-context", "status": "rejected_after_pixel_audit",
+            "actualAuditStatus": "inspected", "topicFitScore": 0.1,
+            "visualDefects": ["unrelated_scene"],
+            "actualDescription": "An adult holds her stomach after a meal beside a glass of water.",
+        }
+        with patch.object(app.JOB_STORE, "latest_image_execution", return_value={
+            "state": "rejected", "asset_id": "rejected-context", "error": {"message": "topic_mismatch"},
+        }), patch.object(app, "asset_record_by_id", return_value=rejected_asset), patch.object(
+            app, "upsert_asset_record",
+        ) as upsert:
+            revised, reusable = app.resume_incomplete_image_package([prompt], planning, previous)
+
+        self.assertEqual([item["id"] for item in reusable], ["rejected-context"])
+        self.assertEqual(reusable[0]["status"], "generated")
+        self.assertTrue(reusable[0]["revalidatedFromRejected"])
+        self.assertNotIn("generationRevision", revised[0])
+        upsert.assert_called_once()
 
     def test_store_accepts_reference_guided_cover_production_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

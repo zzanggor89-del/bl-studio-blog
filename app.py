@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.99"
+APP_VERSION = "1.9.00"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -15668,6 +15668,42 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _context_scene_anchor_match(asset: dict[str, Any]) -> bool:
+    """Confirm product-free context scenes with deterministic visible anchors.
+
+    Vision scoring can underrate an intentionally product-free scene because
+    the article title contains a medicine name.  Only override that one
+    semantic score when the visible description contains two role-specific
+    anchor groups from the section itself.
+    """
+    if str(asset.get("sourceAssetMode") or "") != "context_only":
+        return False
+    intended = " ".join(str(asset.get(key) or "") for key in (
+        "section", "sectionSummary", "scenePurpose", "prompt",
+    )).lower()
+    actual = " ".join([
+        str(asset.get("actualDescription") or ""),
+        " ".join(str(item) for item in (asset.get("detectedSubjects") or [])),
+    ]).lower()
+    anchor_groups: list[tuple[str, str]] = []
+    if re.search(r"(?:위장|속쓰림|식후|공복|복부|stomach|abdomen)", intended, re.I):
+        anchor_groups = [
+            (r"(?:stomach|abdomen|belly|복부|배를|배 위)", "stomach"),
+            (r"(?:water|glass|meal|plate|bowl|식사|물컵|식기)", "meal_or_water"),
+        ]
+    elif re.search(r"(?:보관|수납|직사광선|습기|storage)", intended, re.I):
+        anchor_groups = [
+            (r"(?:cabinet|shelf|storage|수납장|선반|보관함)", "storage"),
+            (r"(?:sunlight|shade|dry|high|window|그늘|건조|높은|창)", "environment"),
+        ]
+    elif re.search(r"(?:복용|사용|물과|administration|usage)", intended, re.I):
+        anchor_groups = [
+            (r"(?:adult|person|hand|성인|사람|손)", "person"),
+            (r"(?:water|glass|cup|물컵|물\s*잔)", "water"),
+        ]
+    return bool(anchor_groups) and all(re.search(pattern, actual, re.I) for pattern, _label in anchor_groups)
+
+
 def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
     """Return pixel-evidence failures that one bounded regeneration may fix."""
     if str(asset.get("actualAuditStatus") or "") != "inspected":
@@ -15722,6 +15758,9 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
         if asset.get("coverBrokenIconVisible") is True:
             reasons.append("broken_cover_icon")
     defects = {str(item or "").strip().lower() for item in (asset.get("visualDefects") or []) if str(item or "").strip()}
+    context_anchor_match = _context_scene_anchor_match(asset)
+    if context_anchor_match:
+        defects.discard("unrelated_scene")
     if (
         str(asset.get("sourceAssetMode") or "") == "direct_verified_product_asset"
         and asset.get("sourceAssetVerified") is True
@@ -15771,7 +15810,7 @@ def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
         if scene_purpose in {"dosage_form_identity", "preparation_before_use"}
         else 0.65
     )
-    if "unrelated_scene" in defects or topic_fit < topic_fit_threshold:
+    if not context_anchor_match and ("unrelated_scene" in defects or topic_fit < topic_fit_threshold):
         reasons.append("topic_mismatch")
     actual = (
         f"{asset.get('actualDescription', '')} "
@@ -18616,6 +18655,7 @@ def resume_incomplete_image_package(
     }
     reusable: list[dict[str, Any]] = []
     failed_slot_ids: set[str] = set()
+    failed_execution_by_slot: dict[str, dict[str, Any]] = {}
     for slot in planning_manifest.get("slots") or []:
         if not isinstance(slot, dict):
             continue
@@ -18634,6 +18674,31 @@ def resume_incomplete_image_package(
                 asset["manifestSlotId"] = slot_id
                 reusable.append(asset)
                 continue
+        previous_execution = JOB_STORE.latest_image_execution(
+            str(previous_attempt.get("articleId") or planning_manifest.get("articleId") or ""),
+            str(previous_attempt.get("manifestRevisionId") or ""),
+            slot_id,
+        )
+        failed_execution_by_slot[slot_id] = previous_execution
+        rejected_asset_id = str(previous_execution.get("asset_id") or "").strip()
+        if str(previous_execution.get("state") or "") == "rejected" and rejected_asset_id:
+            rejected_asset = asset_record_by_id(rejected_asset_id)
+            if (
+                str(rejected_asset.get("actualAuditStatus") or "") == "inspected"
+                and not _generated_image_retry_reasons(rejected_asset)
+            ):
+                rejected_asset = dict(rejected_asset)
+                rejected_asset.update({
+                    "status": "generated",
+                    "approved": True,
+                    "requiresRegeneration": False,
+                    "manifestSlotId": slot_id,
+                    "revalidatedFromRejected": True,
+                    "revalidatedByVersion": APP_VERSION,
+                })
+                upsert_asset_record(rejected_asset)
+                reusable.append(rejected_asset)
+                continue
         failed_slot_ids.add(slot_id)
     if not reusable:
         return [dict(item) for item in prompts], []
@@ -18648,11 +18713,7 @@ def resume_incomplete_image_package(
             continue
         previous = previous_slots.get(slot_id) or {}
         previous_prompt = previous.get("legacyPrompt") if isinstance(previous.get("legacyPrompt"), dict) else {}
-        previous_execution = JOB_STORE.latest_image_execution(
-            str(previous_attempt.get("articleId") or planning_manifest.get("articleId") or ""),
-            str(previous_attempt.get("manifestRevisionId") or ""),
-            slot_id,
-        )
+        previous_execution = failed_execution_by_slot.get(slot_id) or {}
         if str(previous_execution.get("state") or "") == "rejected":
             execution_error = previous_execution.get("error") if isinstance(previous_execution.get("error"), dict) else {}
             recovery = _missing_image_slot_recovery_payload(item, {
