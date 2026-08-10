@@ -2811,6 +2811,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("const isComposerHint = (item)", server_source)
         self.assertIn("const resumeExistingDocument = Boolean(", server_source)
         self.assertIn("for (const block of resumeExistingDocument ? [] : blocks)", server_source)
+        self.assertIn("const titleCandidates = [...document.querySelectorAll(", server_source)
+        self.assertIn("for (const attribute of ['href', 'data-link', 'data-url', 'data-oglink', 'data-og-url'])", server_source)
         self.assertIn("await page.keyboard.press('Control+A')", server_source)
         self.assertGreaterEqual(app.PUBLISH_PACKAGE_RENDERER_VERSION, 5)
 
