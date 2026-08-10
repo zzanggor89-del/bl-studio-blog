@@ -8499,8 +8499,11 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
                 "text": "네이버에서만 쓴 소제목",
             }],
         }
+        fabricated_experience = "제가 직접 선풍기를 써 보니 누구에게나 더 편했습니다."
         independent_content = (
-            ("더운 밤에는 냉방 기기 하나만 고르기보다 방의 상태를 먼저 살펴볼 필요가 있습니다. " * 18)
+            fabricated_experience
+            + "\n"
+            + ("더운 밤에는 냉방 기기 하나만 고르기보다 방의 상태를 먼저 살펴볼 필요가 있습니다. " * 18)
             + "\n\n"
             + ("온도와 습도, 공기 흐름을 나누어 보면 자신에게 맞는 선택 기준이 또렷해집니다. " * 18)
             + "\n\n## 실내 조건부터 나누어 보기\n"
@@ -8526,6 +8529,8 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertIn("질병관리청 여름철 건강 안내", prompt)
         self.assertNotIn(naver_only_sentence, prompt)
         self.assertNotIn("네이버 승인 원고:", prompt)
+        self.assertNotIn(fabricated_experience, rewrite["content"])
+        self.assertEqual(rewrite["validation"]["removedExperienceLineCount"], 1)
         self.assertTrue(rewrite["validation"]["passed"])
         self.assertLess(rewrite["similarity"], app.PLATFORM_BODY_SIMILARITY_LIMIT)
 

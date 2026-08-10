@@ -39,7 +39,13 @@ from keyword_harvester import refresh_signal_catalog
 from keyword_intelligence import KeywordCatalog
 from keyword_insights import KeywordInsightStore, golden_score, smartblock_candidate
 from platforms import build_platform_registry
-from content_pipeline import audit_document_contract, enrich_draft, numeric_fact_tokens, numeric_mentions
+from content_pipeline import (
+    audit_document_contract,
+    enrich_draft,
+    numeric_fact_tokens,
+    numeric_mentions,
+    remove_unverified_experience,
+)
 from pipeline_v2 import (
     HIGH_RISK_CLAIM_TYPES,
     audit_article_document,
@@ -111,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.89"
+APP_VERSION = "1.8.90"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -20252,6 +20258,7 @@ def request_tistory_platform_rewrite(
 - 첫 H2 전에 제목 없는 도입 문단을 2개 이상 작성합니다.
 - 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
 - 네이버 본문은 입력으로 제공되지 않았습니다. 공유 근거를 바탕으로 문장을 처음부터 구성합니다.
+- 직접 써 봤다·경험했다 같은 1인칭 체험담이나 운영자가 하지 않은 경험을 만들지 않습니다.
 - 공백과 Markdown을 제외한 본문은 검증 최소 {minimum_chars}자보다 여유 있게 약 {generation_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
@@ -20282,6 +20289,10 @@ def request_tistory_platform_rewrite(
         provider_attempts: int = 1,
     ) -> dict[str, Any]:
         normalized_content = canonicalize_claim_aliases(content)
+        normalized_content, removed_experience = remove_unverified_experience(
+            normalized_content,
+            allow_experience=False,
+        )
         visible_chars = markdown_visible_char_count(normalized_content)
         first_h2 = re.search(r"(?m)^##\s+", normalized_content)
         intro_paragraphs = [
@@ -20329,6 +20340,7 @@ def request_tistory_platform_rewrite(
                 "unknownClaimIds": unknown_claim_ids,
                 "faqCount": actual_faq_count,
                 "expectedFaqCount": faq_count,
+                "removedExperienceLineCount": len(removed_experience),
             },
         }
 
