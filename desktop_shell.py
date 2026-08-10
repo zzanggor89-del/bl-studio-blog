@@ -1665,7 +1665,7 @@ true;
                     }}
                     if (isClosingGuidance) {{
                         paragraph.style.maxWidth = '620px';
-                        paragraph.style.margin = '38px auto 18px';
+                        paragraph.style.margin = '38px auto 30px';
                         paragraph.style.textAlign = 'center';
                         paragraph.style.fontSize = '16px';
                         paragraph.style.lineHeight = '1.8';
