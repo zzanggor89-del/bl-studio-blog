@@ -5291,6 +5291,18 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         failure = source.index("tistory_independent_rewrite_missing_claim_ids", restore)
         self.assertLess(restore, failure)
 
+    def test_short_tistory_is_expanded_only_from_claim_specs_before_auxiliary_sections(self) -> None:
+        content = "도입 문단입니다.\n\n## 핵심 확인\n\n짧은 본문입니다.\n\n## 함께 보면 좋은 글\n\n관련 글입니다."
+        specs = [
+            {"claimId": f"clm_{index}", "canonicalStatement": f"공식 허가자료에서 확인되는 안전 확인 문장 {index}입니다."}
+            for index in range(1, 8)
+        ]
+        expanded, reasons = app.expand_short_tistory_from_claim_specs(content, specs, 260)
+        self.assertGreaterEqual(app.markdown_visible_char_count(app.strip_claim_markers(expanded)), 260)
+        self.assertIn("short_tistory_regenerated_from_claim_specs", reasons)
+        self.assertIn("〔C:clm_1〕", expanded)
+        self.assertLess(expanded.index("공식 자료를 기준으로 확인하는 순서"), expanded.index("함께 보면 좋은 글"))
+
     def test_image_regeneration_rebases_ready_manifest_after_document_finalize(self) -> None:
         source = inspect.getsource(app.regenerate_draft_images)
 

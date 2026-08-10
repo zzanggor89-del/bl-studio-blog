@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.04"
+APP_VERSION = "1.9.05"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -21032,6 +21032,51 @@ def restore_missing_claim_markers_from_specs(
     return repaired, unique(repairs)
 
 
+def expand_short_tistory_from_claim_specs(
+    annotated_markdown: str,
+    claim_specs: list[dict[str, Any]],
+    minimum_visible_chars: int,
+) -> tuple[str, list[str]]:
+    """Fill a post-repair length gap using only canonical ClaimSpec text."""
+    value = normalize_draft_markdown(annotated_markdown)
+    if markdown_visible_char_count(strip_claim_markers(value)) >= int(minimum_visible_chars or 0):
+        return value, []
+    statements: list[str] = []
+    for spec in claim_specs:
+        if not isinstance(spec, dict):
+            continue
+        claim_id = str(spec.get("claimId") or "").strip()
+        statement = re.sub(r"\s+", " ", str(spec.get("canonicalStatement") or "")).strip()
+        if not claim_id or not statement:
+            continue
+        statements.append(f"{statement} 〔C:{claim_id}〕")
+    statements = unique(statements)
+    if not statements:
+        return value, []
+    section_parts = [
+        "## 공식 자료를 기준으로 확인하는 순서",
+        "아래 내용은 제품 설명서와 공식 허가자료에 연결된 항목만 다시 묶은 것입니다. 먼저 현재 상황과 직접 관련된 항목을 구분하고, 복용 전 확인할 내용을 순서대로 살펴보세요.",
+    ]
+    for statement in statements:
+        section_parts.append(statement)
+        candidate = normalize_draft_markdown("\n\n".join(section_parts))
+        if markdown_visible_char_count(strip_claim_markers(value + "\n\n" + candidate)) >= minimum_visible_chars + 80:
+            break
+    grounded_section = normalize_draft_markdown("\n\n".join(section_parts))
+    auxiliary = re.search(
+        r"(?m)^##\s+(?:FAQ|자주\s*묻|참고\s*자료|출처|태그|관련\s*글|함께\s*보면).*$",
+        value,
+        re.I,
+    )
+    if auxiliary:
+        value = normalize_draft_markdown(
+            value[:auxiliary.start()].rstrip() + "\n\n" + grounded_section + "\n\n" + value[auxiliary.start():]
+        )
+    else:
+        value = normalize_draft_markdown(value + "\n\n" + grounded_section)
+    return value, ["short_tistory_regenerated_from_claim_specs"]
+
+
 def request_tistory_platform_rewrite(
     draft: dict[str, Any],
     canonical_document: dict[str, Any],
@@ -22058,6 +22103,23 @@ def finalize_tistory_variant(
     if claim_repaired:
         repairs.append("deterministic_claim_repair")
     final_visible = markdown_visible_char_count(str(target.get("content") or ""))
+    if publishable_minimum and final_visible < publishable_minimum:
+        expanded, grounded_repairs = expand_short_tistory_from_claim_specs(
+            str(target.get("annotatedContent") or target.get("content") or ""),
+            list(parent.get("claimSpecs") or target.get("claimSpecs") or []),
+            publishable_minimum,
+        )
+        if grounded_repairs:
+            target["annotatedContent"] = expanded
+            target["content"] = strip_claim_markers(expanded)
+            target["contentBlocks"] = parse_content_blocks(target["content"])
+            repairs.extend(grounded_repairs)
+            target, bundle = finalize_platform_evidence_contract(
+                target,
+                "tistory",
+                article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+            )
+            final_visible = markdown_visible_char_count(str(target.get("content") or ""))
     if publishable_minimum and final_visible < publishable_minimum:
         raise ValueError(
             f"tistory_post_finalize_content_too_short:{final_visible}/{publishable_minimum}:"
