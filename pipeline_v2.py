@@ -818,6 +818,23 @@ def parse_legacy_faq(markdown: str) -> list[dict[str, Any]]:
     return result
 
 
+def parse_flattened_markdown_table(value: Any) -> tuple[list[str], list[list[str]]] | None:
+    """Recover a Markdown table whose row newlines were flattened by an older renderer."""
+    text = str(value or "").strip()
+    if not (text.startswith("|") and text.endswith("|") and re.search(r"\|\s+\|\s*:?-{3,}", text)):
+        return None
+    row_texts = [row.strip().strip("|").strip() for row in re.split(r"\|\s+\|", text) if row.strip(" |")]
+    rows = [[cell.strip() for cell in row.split("|")] for row in row_texts]
+    if len(rows) < 3 or len(rows[0]) < 2:
+        return None
+    width = len(rows[0])
+    if len(rows[1]) != width or not all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in rows[1]):
+        return None
+    if any(len(row) != width for row in rows[2:]):
+        return None
+    return rows[0], rows[2:]
+
+
 def markdown_to_blocks(markdown: str, outline_plan: dict[str, Any], claim_ledger: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sections = [dict(item) for item in outline_plan.get("sections", [])]
     by_heading = {_key(item.get("heading")): item for item in sections}
@@ -884,6 +901,24 @@ def markdown_to_blocks(markdown: str, outline_plan: dict[str, Any], claim_ledger
                 current_section = section["sectionId"]
                 emit("heading", level=min(3, max(2, len(heading.group(1)))), text=text)
             index += 1; continue
+        flattened_table = parse_flattened_markdown_table(line)
+        if flattened_table:
+            flush()
+            headers, flattened_rows = flattened_table
+            rows = [
+                [
+                    {
+                        "text": strip_claim_markers(cell),
+                        "claimIds": claims_for(cell)[0],
+                        "evidenceIds": claims_for(cell)[1],
+                    }
+                    for cell in cells
+                ]
+                for cells in flattened_rows
+            ]
+            emit("table", columns=[{"key": f"c{idx}", "label": label} for idx, label in enumerate(headers)], rows=rows)
+            index += 1
+            continue
         if line.startswith("|") and index + 1 < len(lines) and re.match(r"^\s*\|?\s*:?-{3,}(?:\s*\|\s*:?-{3,})+\s*\|?\s*$", lines[index + 1]):
             flush()
             headers = [cell.strip() for cell in line.strip("|").split("|")]

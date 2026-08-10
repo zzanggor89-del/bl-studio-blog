@@ -64,6 +64,7 @@ from pipeline_v2 import (
     compute_perceptual_hash,
     normalize_tags,
     numeric_tokens,
+    parse_flattened_markdown_table,
     parse_legacy_faq,
     quality_state,
     repair_article_document,
@@ -10171,6 +10172,69 @@ def _editor_inline_html(value: Any) -> str:
     return escaped
 
 
+def _publication_table_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Recover legacy flattened tables and remove row-level table duplicates.
+
+    Canonical documents created by an older repair round-trip can contain a
+    complete Markdown table as one paragraph, followed by smaller native table
+    fragments for the same ingredients.  Repair that compatibility shape once
+    at the renderer boundary so both platform packages consume one table IR.
+    """
+    normalized: list[dict[str, Any]] = []
+    seen_rows: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+    previous_paragraph: tuple[str, str] | None = None
+    for source in blocks:
+        block = dict(source)
+        if str(block.get("type") or "") == "paragraph":
+            parsed = parse_flattened_markdown_table(block.get("text"))
+            if parsed:
+                labels, rows = parsed
+                block["type"] = "table"
+                block.pop("text", None)
+                block["columns"] = [
+                    {"key": f"c{index}", "label": strip_claim_markers(label)}
+                    for index, label in enumerate(labels)
+                ]
+                block["rows"] = [
+                    [{"text": strip_claim_markers(cell), "claimIds": [], "evidenceIds": []} for cell in row]
+                    for row in rows
+                ]
+                block["compatibilityRepair"] = "flattened_markdown_table_recovered"
+        if str(block.get("type") or "") == "table":
+            labels = tuple(
+                _editor_plain_markdown(column.get("label") if isinstance(column, dict) else column)
+                for column in (block.get("columns") or [])
+            )
+            if not labels:
+                continue
+            known = seen_rows.setdefault(labels, set())
+            kept_rows: list[Any] = []
+            for row in block.get("rows") or []:
+                fingerprint = tuple(
+                    _editor_plain_markdown(cell.get("text") if isinstance(cell, dict) else cell)
+                    for cell in (row or [])
+                )
+                if not any(fingerprint) or fingerprint in known:
+                    continue
+                known.add(fingerprint)
+                kept_rows.append(row)
+            if not kept_rows:
+                continue
+            block["rows"] = kept_rows
+        if str(block.get("type") or "") == "paragraph":
+            paragraph_key = (
+                str(block.get("sectionId") or ""),
+                _editor_plain_markdown(block.get("text")).casefold(),
+            )
+            if paragraph_key[1] and paragraph_key == previous_paragraph:
+                continue
+            previous_paragraph = paragraph_key
+        else:
+            previous_paragraph = None
+        normalized.append(block)
+    return normalized
+
+
 def _coalesce_publication_paragraphs(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group adjacent prose into short mobile-friendly paragraphs."""
     grouped: list[dict[str, Any]] = []
@@ -10283,7 +10347,7 @@ def build_server_editor_package(
         "line-height:1.55;word-break:keep-all;text-wrap:balance;"
     )
     paragraph_style = (
-        f"max-width:{reading_width};margin:0 auto 24px;text-align:left;font-size:16px;"
+        f"max-width:{reading_width};margin:0 auto 28px !important;padding:0 0 4px;text-align:left;font-size:16px;"
         "line-height:1.9;letter-spacing:.01em;word-break:keep-all;overflow-wrap:anywhere;text-wrap:pretty;"
     )
     list_style = (
@@ -10316,11 +10380,11 @@ def build_server_editor_package(
         })
 
     publication_blocks = _normalize_publication_checklists(
-        _coalesce_publication_paragraphs([
+        _coalesce_publication_paragraphs(_publication_table_blocks([
             item
             for item in sorted(document.get("blocks") or [], key=lambda row: float((row or {}).get("order") or 0))
             if isinstance(item, dict)
-        ])
+        ]))
     )
     # Related-post cards are a footer. The structured FAQ block is appended by
     # the document builder, so explicitly move the entire related section after

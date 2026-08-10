@@ -1420,7 +1420,8 @@ async function injectTistory(page, transfer) {
         return;
       }
       paragraph.style.maxWidth = '620px';
-      paragraph.style.margin = '0 auto 24px';
+      paragraph.style.setProperty('margin', '0 auto 28px', 'important');
+      paragraph.style.setProperty('padding-bottom', '4px', 'important');
       paragraph.style.textAlign = 'left';
       paragraph.style.fontSize = '16px';
       paragraph.style.lineHeight = '1.9';
@@ -1442,8 +1443,19 @@ async function injectTistory(page, transfer) {
     editor.save?.();
     const outline = [...body.querySelectorAll('h2,h3,h4,p,figure[data-ke-type="image"],figure.imageblock')];
     const imageNodes = outline.filter((item) => item.matches('figure[data-ke-type="image"],figure.imageblock'));
+    const readableParagraphs = [...body.querySelectorAll('p')].filter((paragraph) => (
+      String(paragraph.textContent || '').trim()
+      && !paragraph.closest('figure,table,blockquote,li')
+      && !paragraph.classList.contains('bl-studio-editorial-note')
+    ));
+    const paragraphSpacingViolations = readableParagraphs.filter((paragraph) => {
+      const style = getComputedStyle(paragraph);
+      return (parseFloat(style.marginBottom) || 0) + (parseFloat(style.paddingBottom) || 0) < 28;
+    }).length;
     return {
       imageCount: imageNodes.length,
+      readableParagraphCount: readableParagraphs.length,
+      paragraphSpacingViolations,
       images: imageNodes.map((imageNode, imageIndex) => {
         const outlineIndex = outline.indexOf(imageNode);
         const previousImage = imageIndex > 0 ? imageNodes[imageIndex - 1] : null;
@@ -1476,6 +1488,9 @@ async function injectTistory(page, transfer) {
     .filter((item) => Number(item.paragraphsSincePreviousImage || 0) < 1);
   if (crowdedImages.length) {
     throw new Error('티스토리 본문 이미지 사이에 문단이 없어 배치를 중단했습니다.');
+  }
+  if (Number(layoutAudit?.readableParagraphCount || 0) > 1 && Number(layoutAudit?.paragraphSpacingViolations || 0) > 0) {
+    throw new Error(`티스토리 본문 문단 간격 검증 실패 (${layoutAudit.paragraphSpacingViolations}개 문단)`);
   }
   if (uploaded !== images.length || Number(layoutAudit?.imageCount || 0) < images.length) {
     throw new Error(`티스토리 이미지 계약 검증 실패 (${uploaded}/${images.length}장 업로드)`);
@@ -1962,39 +1977,41 @@ async function insertNaverNativeTable(page, block) {
     if (await bold.count()) await bold.click().catch(() => {});
   }
 
-  let focusedTrailing = await page.evaluate((id) => {
+  const focusTrailingParagraph = () => page.evaluate((id) => {
     const table = document.getElementById(id);
-    const components = [...document.querySelectorAll('.se-section-text .se-component')];
-    const tableIndex = components.indexOf(table);
-    const paragraph = components.slice(tableIndex + 1)
-      .find((item) => item.classList.contains('se-text'))
-      ?.querySelector('.se-text-paragraph');
+    if (!table) return false;
+    const paragraphs = [...document.querySelectorAll(
+      '.se-section-text .se-text-paragraph, .se-body .se-text-paragraph',
+    )].filter((item) => (
+      !table.contains(item)
+      && !item.closest('.se-section-documentTitle, .se-documentTitle')
+      && item.getClientRects().length
+    ));
+    const paragraph = paragraphs.find((item) => (
+      Boolean(table.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ));
     if (!paragraph) return false;
     paragraph.scrollIntoView({block: 'center', inline: 'nearest'});
     paragraph.click();
     paragraph.focus?.();
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(paragraph);
+    range.collapse(false);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
     return true;
   }, tableId);
+  let focusedTrailing = await focusTrailingParagraph();
   if (!focusedTrailing) {
     const bottom = page.locator('.se-canvas-bottom-button:visible').first();
     if (await bottom.count()) {
       await bottom.click();
       await sleep(150);
-      focusedTrailing = await page.evaluate((id) => {
-        const table = document.getElementById(id);
-        const components = [...document.querySelectorAll('.se-section-text .se-component')];
-        const tableIndex = components.indexOf(table);
-        const paragraph = components.slice(tableIndex + 1)
-          .find((item) => item.classList.contains('se-text'))
-          ?.querySelector('.se-text-paragraph');
-        paragraph?.click();
-        paragraph?.focus?.();
-        return Boolean(paragraph);
-      }, tableId);
+      focusedTrailing = await focusTrailingParagraph();
     }
   }
   if (!focusedTrailing) throw new Error('네이버 표 뒤 본문 입력 위치를 만들지 못했습니다.');
-  await page.keyboard.press('Enter');
   await sleep(100);
 
   const audit = await page.evaluate(({id, expected}) => {

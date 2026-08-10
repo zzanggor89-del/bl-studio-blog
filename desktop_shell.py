@@ -1673,7 +1673,8 @@ true;
                         return;
                     }}
                     paragraph.style.maxWidth = '620px';
-                    paragraph.style.margin = '0 auto 24px';
+                    paragraph.style.setProperty('margin', '0 auto 28px', 'important');
+                    paragraph.style.setProperty('padding-bottom', '4px', 'important');
                     paragraph.style.textAlign = 'left';
                     paragraph.style.fontSize = '16px';
                     paragraph.style.lineHeight = '1.9';

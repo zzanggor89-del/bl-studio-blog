@@ -2676,6 +2676,42 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("block.kind === 'table'", server_worker)
         self.assertIn("native_tables_missing", server_worker)
 
+    def test_legacy_flattened_composition_table_is_recovered_once(self) -> None:
+        flattened = (
+            "| 제품 | 함량 기준 | 성분 | 함량 | 규격 | "
+            "| --- | --- | --- | --- | --- | "
+            "| 게보린정 | 1정589.3밀리그램 | 이소프로필안티피린 | 150 mg | KP | "
+            "| 게보린정 | 1정589.3밀리그램 | 카페인무수물 | 50 mg | KP | "
+            "| 게보린정 | 1정589.3밀리그램 | 아세트아미노펜 | 300 mg | USP |"
+        )
+        document = {
+            "title": "성분 확인",
+            "blocks": [
+                {"blockId": "legacy", "type": "paragraph", "order": 1, "text": flattened},
+                {
+                    "blockId": "duplicate",
+                    "type": "table",
+                    "order": 2,
+                    "columns": [{"label": "제품"}, {"label": "함량 기준"}, {"label": "성분"}, {"label": "함량"}, {"label": "규격"}],
+                    "rows": [[
+                        {"text": "게보린정"}, {"text": "1정589.3밀리그램"},
+                        {"text": "카페인무수물"}, {"text": "50 mg"}, {"text": "KP"},
+                    ]],
+                },
+                {"blockId": "p1", "type": "paragraph", "sectionId": "s1", "order": 3, "text": "같은 안전 안내 문장입니다."},
+                {"blockId": "p2", "type": "paragraph", "sectionId": "s1", "order": 4, "text": "같은 안전 안내 문장입니다."},
+            ],
+        }
+
+        package = app.build_server_editor_package(document)
+        tables = [item for item in package["blocks"] if item.get("kind") == "table"]
+
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(len(tables[0]["rows"]), 3)
+        self.assertEqual(tables[0]["rows"][0][2], "이소프로필안티피린")
+        self.assertNotIn("| --- |", package["html"])
+        self.assertEqual(package["html"].count("같은 안전 안내 문장입니다."), 1)
+
     def test_editorial_note_omits_author_and_review_date(self) -> None:
         disclaimer = "건강·의약품 정보는 개인 진료를 대신하지 않으며, 복용·치료 결정 전 공식 안내와 의료진 상담을 확인하세요."
         document = {
@@ -2755,12 +2791,16 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             self.assertIn("data-blogflow-known-sources", source)
             self.assertIn("marker", source)
             self.assertIn("const anchor = caret || marker", source)
+            self.assertIn("paragraph.style.setProperty('margin', '0 auto 28px', 'important')", source)
+            self.assertIn("paragraph.style.setProperty('padding-bottom', '4px', 'important')", source)
         self.assertIn("newNode.setAttribute('data-blogflow-file', fileName)", server_source)
         self.assertIn("placements.forEach((placement, index)", server_source)
         self.assertIn("paragraph.insertAdjacentElement('afterend', imageNode)", server_source)
         self.assertIn("paragraphsSincePreviousImage", server_source)
         self.assertIn("티스토리 본문 이미지 사이에 문단이 없어 배치를 중단했습니다.", server_source)
         self.assertIn("layoutAudit: result.layoutAudit || null", server_source)
+        self.assertIn("paragraphSpacingViolations", server_source)
+        self.assertIn("table.compareDocumentPosition(item)", server_source)
 
     def test_service_login_is_disabled(self) -> None:
         self.assertEqual(app.APP_NAME, "BL Studio")
