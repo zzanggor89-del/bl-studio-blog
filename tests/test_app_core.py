@@ -57,6 +57,9 @@ class LocalApplicationTests(unittest.TestCase):
         loop = source[source.index("while (true)"):]
         self.assertIn("ROLE_KIND === 'engage'", loop)
         self.assertIn("await pollCommands()", loop)
+        polling = source[source.index("async function pollEngagement"):source.index("async function reportProgress")]
+        self.assertIn("keepSessionVisible", polling)
+        self.assertIn("...current", polling)
 
     def test_platform_editor_reserves_popup_before_async_packaging_and_restores_button(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")

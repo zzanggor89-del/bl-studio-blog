@@ -743,14 +743,20 @@ async function pollEngagement(platform) {
   }
   const unit = claim?.unit;
   if (!claim?.running || !unit?.id) {
+    const current = state.engagement[platform] || {};
+    const keepSessionVisible = current.state === 'session_ready' && current.url;
     state.engagement[platform] = {
-      state: claim?.waitingReason === 'pace' ? 'waiting' : 'idle',
-      message: claim?.waitingReason === 'pace' ? '대상 간 안전 대기 중' : '대기 중',
+      ...current,
+      state: claim?.waitingReason === 'pace' ? 'waiting' : (keepSessionVisible ? 'session_ready' : 'idle'),
+      message: claim?.waitingReason === 'pace'
+        ? '대상 간 안전 대기 중'
+        : (keepSessionVisible ? current.message : '대기 중'),
       updatedAt: now(),
     };
     return;
   }
   state.engagement[platform] = {
+    ...(state.engagement[platform] || {}),
     state: 'running',
     message: `${unit.title || unit.blogId || unit.type} 처리 중`,
     unitId: unit.id,
@@ -771,6 +777,7 @@ async function pollEngagement(platform) {
   }
   await reportEngageUnit(platform, unit, outcome);
   state.engagement[platform] = {
+    ...(state.engagement[platform] || {}),
     state: outcome.ok ? (outcome.skipped ? 'skipped' : 'done') : 'error',
     message: outcome.reason || `${unit.title || unit.blogId || unit.type} 처리 완료`,
     unitId: unit.id,
