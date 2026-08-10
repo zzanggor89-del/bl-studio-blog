@@ -2134,13 +2134,11 @@ async function injectNaver(page, transfer) {
     + '[contenteditable="true"][data-placeholder*="제목"]',
   ).first();
   let body = page.locator(
-    '.se-section-text [contenteditable="true"]:not([aria-hidden="true"]), '
-    + '.se-body [contenteditable="true"]:not([aria-hidden="true"])',
+    '.se-section-text [contenteditable="true"]:not([aria-hidden="true"])',
   ).first();
   if (!await body.count()) {
     body = page.locator(
-      '.se-section-text .se-text-paragraph:not(.se-placeholder):not(.__se_placeholder), '
-      + '.se-body .se-text-paragraph:not(.se-placeholder):not(.__se_placeholder)',
+      '.se-section-text .se-text-paragraph:not(.se-placeholder):not(.__se_placeholder)',
     ).first();
   }
   if (!await body.count()) throw new Error('네이버 본문 입력 영역을 찾지 못했습니다.');
