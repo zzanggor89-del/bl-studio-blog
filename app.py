@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.07"
+APP_VERSION = "1.9.08"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -8806,21 +8806,24 @@ def public_claim_statement(spec: dict[str, Any]) -> str:
     if groups:
         parts.append(
             "제품 설명서의 복용 금기·복용 전 상담 대상에는 대표적으로 "
-            + ", ".join(groups[:5])
-            + " 등이 포함됩니다. 해당되면 임의로 복용하지 말고 의사·약사에게 먼저 확인하세요."
+            + ", ".join(groups[:4])
+            + " 등이 포함되므로, 해당되면 임의로 복용하지 말고 의사·약사에게 먼저 확인해야 합니다"
         )
     else:
         parts.append(
-            "제품 설명서에는 복용하면 안 되는 대상과 복용 전 상담이 필요한 상태가 구분돼 있습니다. "
-            "현재 질환·알레르기 병력·복용 중인 약을 의사·약사에게 먼저 알리세요."
+            "제품 설명서에는 복용하면 안 되는 대상과 복용 전 상담이 필요한 상태가 구분돼 있으므로, "
+            "현재 질환·알레르기 병력·복용 중인 약을 의사·약사에게 먼저 알려야 합니다"
         )
     if signals:
         parts.append(
             "복용 후 " + ", ".join(signals[:3])
-            + " 등이 나타나면 복용을 중단하고 즉시 진료받으세요."
+            + " 등이 나타나면 복용을 중단하고 즉시 진료받아야 합니다"
         )
-    parts.append("세부 대상과 예외는 식약처 공식 제품 설명서의 전체 목록을 확인하세요.")
-    return " ".join(parts)
+    parts.append("세부 대상과 예외는 식약처 공식 제품 설명서의 전체 목록에서 확인할 수 있습니다")
+    # Keep this as one evidence-bound sentence. Claim markers are attached at
+    # the end by the caller, and sentence-level validators must not detach the
+    # useful category summary from that marker.
+    return "; ".join(part.rstrip(". ") for part in parts) + "."
 
 
 def compact_long_public_claim_blocks(

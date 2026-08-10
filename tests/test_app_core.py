@@ -5304,6 +5304,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual(spec["canonicalStatement"], canonical)
         self.assertLess(len(summary), 500)
         self.assertNotIn("1)", summary)
+        self.assertEqual(summary.count("."), 1)
         self.assertIn("간·신장·심장", summary)
         self.assertIn("의사·약사", summary)
         self.assertIn("식약처 공식 제품 설명서", summary)
