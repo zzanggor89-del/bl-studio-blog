@@ -1180,6 +1180,7 @@ async function verifyEditorPackageDom(page, platform, transfer) {
     failures.push('related_link_identity_mismatch');
   }
   if (Number(observed.faqQuestionCount || 0) < Number(expected.faqQuestionCount || 0)) failures.push('faq_missing');
+  if (Number(observed.faqQuestionCount || 0) > Number(expected.faqQuestionCount || 0)) failures.push('faq_duplicate');
   if (Number(observed.markerCount || 0) > 0) failures.push('image_markers_remaining');
   return {passed: failures.length === 0, failures, observed, expected};
 }

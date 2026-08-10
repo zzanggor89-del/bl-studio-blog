@@ -10671,9 +10671,31 @@ def verify_frozen_publish_package(
         issues.append("publish_package_body_images_missing")
     if not representative or representative not in image_ids:
         issues.append("publish_package_representative_missing")
+    if int(expected.get("faqDuplicateQuestionCount") or 0) > 0:
+        issues.append("publish_package_duplicate_faq_questions")
     if str(package.get("packageHash") or "") != publish_package_hash(package):
         issues.append("publish_package_hash_mismatch")
     return unique(issues)
+
+
+def editor_faq_diagnostics(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count rendered FAQ questions and identify repeated question identities."""
+    questions = [
+        re.sub(r"^Q\s*\d+\s*[.:：)]\s*", "", str(item.get("text") or "").strip(), flags=re.I)
+        for item in blocks
+        if isinstance(item, dict)
+        and item.get("kind") == "heading"
+        and re.match(r"^Q\s*\d+\s*[.:：)]", str(item.get("text") or "").strip(), re.I)
+    ]
+    keys = [re.sub(r"[^0-9A-Za-z가-힣]+", "", question).lower() for question in questions]
+    duplicate_keys = sorted({key for key in keys if key and keys.count(key) > 1})
+    return {
+        "questions": questions,
+        "questionCount": len(questions),
+        "uniqueQuestionCount": len(set(keys)),
+        "duplicateQuestionCount": len(keys) - len(set(keys)),
+        "duplicateKeys": duplicate_keys,
+    }
 
 
 def editor_manifest_not_ready_payload(manifest: dict[str, Any] | None) -> dict[str, Any]:
@@ -10936,6 +10958,10 @@ def build_frozen_publish_package(
         for item in blocks if item.get("kind") == "related_links"
         for link in (item.get("links") or []) if isinstance(link, dict) and str(link.get("url") or "").strip()
     ])
+    faq_diagnostics = editor_faq_diagnostics(blocks)
+    duplicate_faq_question_count = int(faq_diagnostics["duplicateQuestionCount"])
+    if duplicate_faq_question_count:
+        raise ValueError(f"PublishPackage FAQ 중복 실패: duplicate_faq_questions:{duplicate_faq_question_count}")
     expected = {
         "totalImageCount": len(package_images),
         "bodyImageCount": body_image_count,
@@ -10943,10 +10969,8 @@ def build_frozen_publish_package(
         "relatedLinkCount": len(related_link_urls),
         "relatedLinkUrls": related_link_urls,
         "nativeTableCount": sum(1 for item in blocks if item.get("kind") == "table"),
-        "faqQuestionCount": sum(
-            1 for item in blocks
-            if item.get("kind") == "heading" and re.match(r"^Q\d+\.", str(item.get("text") or "").strip())
-        ),
+        "faqQuestionCount": int(faq_diagnostics["questionCount"]),
+        "faqDuplicateQuestionCount": duplicate_faq_question_count,
         "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
     }
     source_link_count = sum(

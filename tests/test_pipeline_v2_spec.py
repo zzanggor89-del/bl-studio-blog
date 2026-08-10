@@ -186,6 +186,49 @@ class BFAQTests(unittest.TestCase):
         audit = audit_article_document(doc, {"claims": []})
         self.assertIn("unexpected_faq", [i["code"] for i in audit["warnings"]])
 
+    def test_unwrapped_faq_headings_are_absorbed_into_one_structured_group(self):
+        md = (
+            "## 본문\n설명입니다.\n"
+            "### Q1. 첫 질문인가요?\n첫 답변입니다.\n"
+            "### Q2. 둘째 질문인가요?\n둘째 답변입니다.\n"
+            "### Q3. 셋째 질문인가요?\n셋째 답변입니다."
+        )
+        doc = document_for(
+            md,
+            ["본문", "Q1. 첫 질문인가요?", "Q2. 둘째 질문인가요?", "Q3. 셋째 질문인가요?"],
+            faq_count=3,
+        )
+
+        faq_groups = [block for block in doc["blocks"] if block.get("type") == "faq_group"]
+        legacy_questions = [
+            block for block in doc["blocks"]
+            if block.get("type") == "heading" and str(block.get("text") or "").startswith("Q")
+        ]
+        self.assertEqual(len(faq_groups), 1)
+        self.assertEqual(len(faq_groups[0]["items"]), 3)
+        self.assertEqual(legacy_questions, [])
+        self.assertFalse(any(str(section.get("heading") or "").startswith("Q") for section in doc["sections"]))
+
+    def test_plain_q_lines_are_not_rendered_twice(self):
+        doc = document_for(
+            "## 본문\n설명입니다.\nQ1. 첫 질문?\n첫 답변\nQ2. 둘째 질문?\n둘째 답변\nQ3. 셋째 질문?\n셋째 답변",
+            ["본문"],
+            faq_count=3,
+        )
+
+        self.assertEqual(sum(block.get("type") == "faq_group" for block in doc["blocks"]), 1)
+        self.assertFalse(any(block.get("sectionId") == "faq" and block.get("type") != "faq_group" for block in doc["blocks"]))
+
+    def test_exact_duplicate_faq_question_is_hard_blocked(self):
+        doc = document_for(
+            "## FAQ\nQ1. 같은 질문인가요?\n첫 답변\nQ2. 같은 질문인가요?\n둘째 답변",
+            ["본문"],
+            faq_count=2,
+        )
+        audit = audit_article_document(doc, {"claims": []})
+
+        self.assertIn("duplicate_faq_question", [item["code"] for item in audit["hardFailures"]])
+
 
 class CClaimSpecTests(unittest.TestCase):
     def test_catalog_creates_atomic_claim_specs(self):

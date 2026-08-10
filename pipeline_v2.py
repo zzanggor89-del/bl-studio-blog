@@ -818,6 +818,21 @@ def parse_legacy_faq(markdown: str) -> list[dict[str, Any]]:
     return result
 
 
+def _prefixed_faq_question(value: Any) -> str:
+    """Return the question text for an explicit Q/질문 label."""
+    text = str(value or "").strip()
+    text = re.sub(r"^#{1,6}\s*", "", text)
+    text = re.sub(r"^\*{1,2}|\*{1,2}$", "", text).strip()
+    for pattern in (
+        r"^Q\s*(?:\d+)?\s*[.:：)\-]?\s*(.+)$",
+        r"^질문\s*\d*\s*[.:：)\-]?\s*(.+)$",
+    ):
+        match = re.match(pattern, text, re.I)
+        if match and _clean(match.group(1)):
+            return _clean(match.group(1))
+    return ""
+
+
 def parse_flattened_markdown_table(value: Any) -> tuple[list[str], list[list[str]]] | None:
     """Recover a Markdown table whose row newlines were flattened by an older renderer."""
     text = str(value or "").strip()
@@ -846,6 +861,7 @@ def markdown_to_blocks(markdown: str, outline_plan: dict[str, Any], claim_ledger
     index = 0
     paragraph: list[str] = []
     list_items: list[str] = []
+    faq_parent_level: int | None = None
 
     claims_by_id = {str(claim.get("claimId") or ""): claim for claim in claims}
 
@@ -888,11 +904,25 @@ def markdown_to_blocks(markdown: str, outline_plan: dict[str, Any], claim_ledger
         if heading:
             flush()
             text = _clean(heading.group(2))
+            level = len(heading.group(1))
             if re.search(r"FAQ|자주\s*묻", text, re.I):
                 current_section = "faq"
+                faq_parent_level = level
+            elif _prefixed_faq_question(text) or (
+                faq_parent_level is not None
+                and level > faq_parent_level
+                and text.rstrip().endswith("?")
+            ):
+                # FAQ questions are represented once by the structured
+                # faq_group. Do not also emit their legacy headings/answers as
+                # ordinary article sections.
+                current_section = "faq"
             elif re.search(r"참고\s*자료|출처|references", text, re.I):
+                faq_parent_level = None
                 current_section = "references"
             else:
+                if faq_parent_level is not None and level <= faq_parent_level:
+                    faq_parent_level = None
                 section = by_heading.get(_key(text))
                 if section is None:
                     section = {"sectionId": stable_id("sec", text), "heading": text, "semanticIntent": text, "requiredClaimIds": [], "requiredBlockTypes": ["paragraph"], "order": len(sections)}
@@ -901,6 +931,11 @@ def markdown_to_blocks(markdown: str, outline_plan: dict[str, Any], claim_ledger
                 current_section = section["sectionId"]
                 emit("heading", level=min(3, max(2, len(heading.group(1)))), text=text)
             index += 1; continue
+        if _prefixed_faq_question(line):
+            flush()
+            current_section = "faq"
+            index += 1
+            continue
         flattened_table = parse_flattened_markdown_table(line)
         if flattened_table:
             flush()
@@ -984,6 +1019,12 @@ def build_article_document(*, keyword: str, title: str, markdown: str, outline_p
     faq_block = _block("faq_group", "faq", len(blocks) + 1, items=faq_items)
     if faq_items:
         blocks = [block for block in blocks if block.get("sectionId") != "faq"] + [faq_block]
+        faq_question_keys = {_key(item.get("question")) for item in faq_items}
+        sections = [
+            section for section in sections
+            if not re.search(r"FAQ|자주\s*묻", str(section.get("heading") or ""), re.I)
+            and _key(_prefixed_faq_question(section.get("heading"))) not in faq_question_keys
+        ]
     used_evidence = {eid for block in blocks for eid in block.get("evidenceIds", [])}
     references: list[dict[str, Any]] = []
     for source in ledger.get("sources", []):
@@ -1194,7 +1235,9 @@ def audit_article_document(document: dict[str, Any], ledger: dict[str, Any]) -> 
             hard.append({"code": "faq_answer_missing", "faqId": item.get("faqId")})
         for previous in normalized_questions:
             ratio = SequenceMatcher(None, _key(previous), _key(question)).ratio()
-            if ratio >= 0.55 or _semantic_overlap(previous, question) >= 0.65:
+            if _key(previous) == _key(question):
+                hard.append({"code": "duplicate_faq_question", "faqId": item.get("faqId")})
+            elif ratio >= 0.55 or _semantic_overlap(previous, question) >= 0.65:
                 warnings.append({"code": "duplicate_faq_semantics", "faqId": item.get("faqId")})
         normalized_questions.append(question)
         high_risk = any(claims_by_id.get(str(cid), {}).get("riskLevel") == "high" for cid in item.get("claimIds", []))

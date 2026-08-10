@@ -46,6 +46,24 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertIn("resetEditorCycle", command)
         self.assertIn("captureEditorFailure", command)
 
+    def test_server_browser_rejects_extra_rendered_faq_questions(self) -> None:
+        source = (app.ROOT / "scripts" / "server-browser-worker.mjs").read_text(encoding="utf-8")
+        verifier = source[source.index("async function verifyEditorPackageDom"):source.index("async function ensureTistoryCategory")]
+        self.assertIn("observed.faqQuestionCount", verifier)
+        self.assertIn("expected.faqQuestionCount", verifier)
+        self.assertIn("faq_duplicate", verifier)
+
+    def test_editor_faq_diagnostics_identifies_duplicate_question_identity(self) -> None:
+        diagnostics = app.editor_faq_diagnostics([
+            {"kind": "heading", "text": "Q1. 같은 질문인가요?"},
+            {"kind": "heading", "text": "Q2. 다른 질문인가요?"},
+            {"kind": "heading", "text": "Q3. 같은 질문인가요?"},
+        ])
+
+        self.assertEqual(diagnostics["questionCount"], 3)
+        self.assertEqual(diagnostics["uniqueQuestionCount"], 2)
+        self.assertEqual(diagnostics["duplicateQuestionCount"], 1)
+
     def test_server_engagement_command_launches_a_visible_platform_page(self) -> None:
         source = (app.ROOT / "scripts" / "server-browser-worker.mjs").read_text(encoding="utf-8")
         engagement = source[
