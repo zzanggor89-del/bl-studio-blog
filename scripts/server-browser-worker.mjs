@@ -1418,7 +1418,7 @@ async function injectTistory(page, transfer) {
         && (paragraphText.includes('기준') || paragraphText.includes('판단'));
       if (isEditorialNote) {
         paragraph.style.maxWidth = '620px';
-        paragraph.style.margin = '42px auto 0';
+        paragraph.style.margin = '42px auto 30px';
         paragraph.style.paddingTop = '20px';
         paragraph.style.borderTop = '1px solid #e5e7eb';
         paragraph.style.textAlign = 'left';
