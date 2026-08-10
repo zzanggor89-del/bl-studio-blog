@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.95"
+APP_VERSION = "1.8.96"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -16426,6 +16426,73 @@ def _image_prompt_contract_issues(prompts: list[Any]) -> list[str]:
     return issues
 
 
+def _missing_image_slot_recovery_payload(
+    prompt: dict[str, Any],
+    failed: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Create one safer, text-free replacement for a rejected visual slot.
+
+    Provider/configuration failures and ambiguous timeouts must not spend
+    again automatically.  This recovery is only for a completed pixel result
+    that the deterministic visual audit rejected.
+    """
+    status = str(failed.get("status") or "").lower()
+    reasons = unique([
+        *[str(item) for item in (failed.get("rejectionReasons") or []) if str(item)],
+        *[str(item) for item in (failed.get("regeneratedFor") or []) if str(item)],
+    ])
+    if status not in {"rejected", "rejected_after_pixel_audit"}:
+        return None
+    if str(failed.get("executionState") or "") == "ambiguous_outcome":
+        return None
+    source_mode = str(prompt.get("sourceAssetMode") or "")
+    if source_mode in {"direct_verified_product_asset", "reference_asset"} or prompt.get("sourceAssetRequired"):
+        return None
+    semantic = " ".join(
+        str(prompt.get(key) or "")
+        for key in ("semanticIntent", "visualIntent", "scenePurpose", "role", "section")
+    ).lower()
+    section = re.sub(r"\s+", " ", str(prompt.get("section") or "해당 문단")).strip()
+    if any(term in semantic for term in ("warning", "contraindication", "side_effect", "주의", "금기", "상담")):
+        scene = (
+            "밝고 실제적인 약국 상담 공간에서 성인 방문자가 복부 불편을 설명하고 성인 약사가 차분히 듣는 순간을 "
+            "사진처럼 표현한다. 두 사람의 자연스러운 손동작과 상담 행동을 중심으로 하고 표정은 과장하지 않는다."
+        )
+    elif any(term in semantic for term in ("storage", "environment", "보관", "환경")):
+        scene = (
+            "성인의 손이 직사광선과 습기를 피해 서늘한 실내 수납장을 정리하는 실제 생활 장면을 사진처럼 표현한다. "
+            "닫히는 수납문, 햇빛을 가린 창, 정돈된 높은 선반을 핵심 피사체로 삼는다."
+        )
+    elif any(term in semantic for term in ("usage", "action", "administration", "복용", "사용")):
+        scene = (
+            "밝은 약국 상담대에서 성인의 손이 깨끗한 물컵을 준비하고 성인 약사의 설명을 듣는 복용 전 확인 행동을 "
+            "사진처럼 표현한다. 약을 삼키는 순간이나 정확한 용량을 암시하는 동작은 넣지 않는다."
+        )
+    else:
+        scene = (
+            "밝은 약국 상담 공간에서 성인 방문자와 성인 약사가 서로 마주 보고 선택 기준을 확인하는 실제 상담 장면을 "
+            "사진처럼 표현한다. 빈 도형이나 정보 카드 대신 자연스러운 인물 동작과 공간을 화면 중심에 둔다."
+        )
+    recovery = copy.deepcopy(prompt)
+    recovery["prompt"] = (
+        f"'{section}' 문단을 위한 고품질 무문자 본문 사진이다. {scene} "
+        "제품 패키지·약병·튜브·정제·캡슐·브랜드 라벨·문서 글자·표·차트·아이콘·빈 원형 도형은 화면에 넣지 않는다. "
+        "치료 전후나 효능을 단정하지 않고, 자연스러운 한국 성인과 실제 공간만 사용한다. "
+        "가로형 블로그 본문 사진 구도, 선명한 실제 촬영 질감, 장식용 템플릿이 아닌 완성된 상황 사진."
+    )
+    recovery["negativePrompt"] = unique([
+        *(str(prompt.get("negativePrompt") or "").split(",")),
+        "medicine package", "medicine bottle", "tube", "pill", "capsule",
+        "brand label", "readable text", "infographic", "empty circle",
+        "placeholder card", "chart", "icon", "watermark", "before and after",
+    ])
+    recovery["negativePrompt"] = ", ".join(item.strip() for item in recovery["negativePrompt"] if item.strip())
+    recovery["batchRepairPass"] = "missing_slot_context_fallback_v1"
+    recovery["repairReasons"] = reasons
+    recovery["generationAttempt"] = int(failed.get("generationAttempt") or 1) + 1
+    return recovery
+
+
 def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
     prompts = [
         canonicalize_representative_product_source(item)
@@ -16475,6 +16542,45 @@ def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
     assets.sort(key=lambda item: int(item.get("planOrder") if item.get("planOrder") is not None else 999))
     failed = [item for item in assets if item.get("status") != "generated"]
     generated = [item for item in assets if item.get("status") == "generated"]
+    # A completed but visually rejected slot is not an ambiguous provider
+    # outcome. Repair that one slot with a safer context scene before the
+    # article reaches the 96% persistence gate. This is deliberately bounded
+    # to one replacement pass and never retries auth, quota or timeout errors.
+    remaining_failed: list[dict[str, Any]] = []
+    recovered: list[dict[str, Any]] = []
+    for failed_item in failed:
+        plan_order = int(failed_item.get("planOrder") if failed_item.get("planOrder") is not None else 999)
+        original_prompt = valid_prompts[plan_order] if 0 <= plan_order < len(valid_prompts) else failed_item
+        recovery_payload = _missing_image_slot_recovery_payload(original_prompt, failed_item)
+        if not recovery_payload:
+            remaining_failed.append(failed_item)
+            continue
+        recovery_result = generate_image_asset(recovery_payload)
+        if not isinstance(recovery_result, dict):
+            recovery_result = {"status": "failed", "message": "슬롯 자동 보완 결과 형식이 올바르지 않습니다."}
+        recovery_result["planOrder"] = plan_order
+        for key in (
+            "section", "sectionId", "role", "assetRole", "scene", "visualSubjects",
+            "visualIntent", "slotId", "claimId", "evidenceBinding", "renderer",
+            "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
+            "manifestSlotId", "negativePrompt", "productType", "sourceAssetMode",
+            "sourceAssetRequired", "sourceAssetFile", "productionMode",
+            "productIdentityMode", "separateProductIdentitySlotId", "batchRepairPass",
+        ):
+            if recovery_result.get(key) in (None, "", [], {}) and recovery_payload.get(key) not in (None, "", [], {}):
+                recovery_result[key] = copy.deepcopy(recovery_payload.get(key))
+        if recovery_result.get("status") == "generated":
+            recovery_result["recoveredMissingSlot"] = True
+            recovery_result["recoveredFromReasons"] = list(recovery_payload.get("repairReasons") or [])
+            recovered.append(recovery_result)
+        else:
+            failed_item["slotRecoveryAttempted"] = True
+            failed_item["slotRecoveryError"] = _image_failure_text(recovery_result)
+            remaining_failed.append(failed_item)
+    if recovered:
+        generated.extend(recovered)
+        generated.sort(key=lambda item: int(item.get("planOrder") if item.get("planOrder") is not None else 999))
+    failed = remaining_failed
     if failed:
         details = [
             str(item.get("message") or item.get("error") or item.get("status") or "알 수 없는 오류")

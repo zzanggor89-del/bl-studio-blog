@@ -6801,6 +6801,46 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertEqual([item["id"] for item in result["assets"]], ["image-2"])
         self.assertEqual(len(result["failed"]), 1)
 
+    def test_rejected_visual_slot_is_replanned_once_before_batch_is_partial(self) -> None:
+        prompts = [{
+            "prompt": "주의사항을 보여주는 도형 안내 이미지",
+            "section": "복용 중 이상 증상",
+            "sectionId": "warning-section",
+            "role": "decision",
+            "scenePurpose": "warning_checklist",
+            "sourceAssetMode": "context_only",
+            "manifestSlotId": "warning-slot",
+        }]
+
+        def generate(payload):
+            if payload.get("batchRepairPass"):
+                return {"status": "generated", "id": "recovered-warning", "prompt": payload["prompt"]}
+            return {
+                "status": "rejected_after_pixel_audit",
+                "message": "재생성 후에도 품질 검사 실패",
+                "rejectionReasons": ["visual_defect", "empty_body_template", "topic_mismatch"],
+                "generationAttempt": 2,
+            }
+
+        with patch.object(app, "configured_image_provider", return_value="replicate"), patch.object(
+            app, "generate_image_asset", side_effect=generate,
+        ) as generator:
+            result = app.generate_image_assets({"prompts": prompts})
+
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(result["assets"][0]["id"], "recovered-warning")
+        self.assertTrue(result["assets"][0]["recoveredMissingSlot"])
+        self.assertEqual(result["assets"][0]["batchRepairPass"], "missing_slot_context_fallback_v1")
+        self.assertIn("제품 패키지", generator.call_args_list[1].args[0]["prompt"])
+        self.assertEqual(generator.call_count, 2)
+
+    def test_missing_slot_recovery_never_retries_verified_or_ambiguous_assets(self) -> None:
+        verified = {"sourceAssetMode": "direct_verified_product_asset", "sourceAssetRequired": True}
+        rejected = {"status": "rejected_after_pixel_audit", "rejectionReasons": ["visual_defect"]}
+        self.assertIsNone(app._missing_image_slot_recovery_payload(verified, rejected))
+        ambiguous = {**rejected, "executionState": "ambiguous_outcome"}
+        self.assertIsNone(app._missing_image_slot_recovery_payload({"sourceAssetMode": "context_only"}, ambiguous))
+
     def test_parallel_image_batch_preserves_planned_order_and_contract(self) -> None:
         prompts = [
             {
