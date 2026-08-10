@@ -6950,10 +6950,40 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertNotIn("visual_defect", reasons)
         self.assertNotIn("topic_mismatch", reasons)
 
-        unrelated = {**asset, "actualDescription": "A decorative lamp on an empty desk", "detectedSubjects": []}
+        unrelated = {
+            **asset,
+            "actualDescription": "A decorative lamp on an empty desk",
+            "detectedSubjects": [],
+            "visualDefects": ["unrelated_scene"],
+            "topicFitScore": 0.1,
+            "contextAnchorValidated": False,
+        }
         unrelated_reasons = app._generated_image_retry_reasons(unrelated)
         self.assertIn("visual_defect", unrelated_reasons)
         self.assertIn("topic_mismatch", unrelated_reasons)
+
+    def test_context_anchor_validation_clears_stale_renderer_manual_hold(self) -> None:
+        from pipeline_v2 import image_fit_score
+
+        asset = {
+            "id": "context-image", "actualAuditStatus": "inspected",
+            "sourceAssetMode": "context_only", "section": "식후 위장 보호와 충분한 물",
+            "scenePurpose": "warning_checklist", "semanticIntent": "warning",
+            "actualDescription": "An adult holds her stomach after a meal beside a glass of water.",
+            "visualDefects": ["unrelated_scene"], "topicFitScore": 0.1,
+            "claimIds": [], "textFree": True,
+        }
+        normalized = app._apply_context_scene_anchor_validation(asset)
+        decision = image_fit_score(
+            normalized,
+            {"platformLayoutScore": 0.8},
+            {"heading": "식후 위장 상태 확인", "semanticIntent": "warning", "requiredClaimIds": []},
+        )
+        self.assertEqual(normalized["originalVisionTopicFitScore"], 0.1)
+        self.assertEqual(normalized["topicFitScore"], 0.75)
+        self.assertEqual(normalized["visualDefects"], [])
+        self.assertNotIn("visual_defect_detected", decision["manualHolds"])
+        self.assertNotIn("actual_topic_fit_below_threshold", decision["manualHolds"])
 
     def test_parallel_image_batch_preserves_planned_order_and_contract(self) -> None:
         prompts = [

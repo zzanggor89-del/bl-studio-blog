@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.05"
+APP_VERSION = "1.9.06"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -15704,8 +15704,29 @@ def _context_scene_anchor_match(asset: dict[str, Any]) -> bool:
     return bool(anchor_groups) and all(re.search(pattern, actual, re.I) for pattern, _label in anchor_groups)
 
 
+def _apply_context_scene_anchor_validation(asset: dict[str, Any]) -> dict[str, Any]:
+    """Persist the deterministic context decision for downstream renderers."""
+    if not _context_scene_anchor_match(asset):
+        return asset
+    defects = [
+        str(item) for item in (asset.get("visualDefects") or [])
+        if str(item or "").strip().lower() != "unrelated_scene"
+    ]
+    try:
+        original_score = float(asset.get("topicFitScore"))
+    except (TypeError, ValueError):
+        original_score = 0.0
+    asset["originalVisionTopicFitScore"] = original_score
+    asset["topicFitScore"] = max(0.75, original_score)
+    asset["visualDefects"] = defects
+    asset["contextAnchorValidated"] = True
+    asset["contextAnchorValidationVersion"] = APP_VERSION
+    return asset
+
+
 def _generated_image_retry_reasons(asset: dict[str, Any]) -> list[str]:
     """Return pixel-evidence failures that one bounded regeneration may fix."""
+    _apply_context_scene_anchor_validation(asset)
     if str(asset.get("actualAuditStatus") or "") != "inspected":
         return []
     reasons: list[str] = []
@@ -18092,6 +18113,14 @@ def build_final_document_image_manifest(
 
 def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     prepared = dict(draft)
+    prepared["generatedImages"] = [
+        _apply_context_scene_anchor_validation(dict(item))
+        for item in (prepared.get("generatedImages") or [])
+        if isinstance(item, dict)
+    ]
+    for image in prepared["generatedImages"]:
+        if image.get("contextAnchorValidated"):
+            upsert_asset_record(image)
     prepared["content"] = reflow_markdown_paragraphs(
         normalize_generated_prose_artifacts(
             normalize_generated_checklists(str(prepared.get("content") or ""))
