@@ -2802,6 +2802,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("paragraphSpacingViolations", server_source)
         self.assertIn("table.compareDocumentPosition(item)", server_source)
         self.assertIn("[...new Set(document.querySelectorAll(", server_source)
+        self.assertIn("async function clearNaverEditorBody", server_source)
+        self.assertIn("await page.keyboard.press('Control+A')", server_source)
         self.assertGreaterEqual(app.PUBLISH_PACKAGE_RENDERER_VERSION, 5)
 
     def test_service_login_is_disabled(self) -> None:

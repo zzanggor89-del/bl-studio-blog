@@ -1696,6 +1696,25 @@ async function naverBodyText(page) {
   }).catch(() => '');
 }
 
+async function clearNaverEditorBody(page) {
+  const body = page.locator(
+    '.se-section-text .se-text-paragraph, .se-section-text [contenteditable="true"]:not([aria-hidden="true"]), '
+    + '.se-body [contenteditable="true"]:not([aria-hidden="true"])',
+  ).first();
+  if (!await body.count()) return false;
+  await body.click();
+  // SmartEditor uses the first Ctrl+A for the active text component and the
+  // second for the whole document.  A draft injection owns a clean canvas, so
+  // clear the restored autosave before inserting the selected BL Studio draft.
+  await page.keyboard.press('Control+A');
+  await sleep(80);
+  await page.keyboard.press('Control+A');
+  await sleep(80);
+  await page.keyboard.press('Backspace');
+  await sleep(500);
+  return !(await naverBodyText(page));
+}
+
 function balancedNaverLines(value, maxChars = 48) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   if (!text || text.length <= maxChars) return [text].filter(Boolean);
@@ -2047,7 +2066,9 @@ async function injectNaver(page, transfer) {
   ).first();
   if (!await body.count()) throw new Error('네이버 본문 입력 영역을 찾지 못했습니다.');
   const existing = await naverBodyText(page);
-  if (existing) throw new Error('네이버 본문에 기존 내용이 있습니다.');
+  if (existing && !await clearNaverEditorBody(page)) {
+    throw new Error('네이버 본문에 기존 내용이 있습니다.');
+  }
   if (await title.count()) {
     await title.click();
     await page.keyboard.press('Control+A');
