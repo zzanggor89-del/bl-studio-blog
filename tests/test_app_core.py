@@ -6866,6 +6866,22 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         ambiguous = {**rejected, "executionState": "ambiguous_outcome"}
         self.assertIsNone(app._missing_image_slot_recovery_payload({"sourceAssetMode": "context_only"}, ambiguous))
 
+    def test_stomach_warning_recovery_uses_meal_context_without_pharmacy_products(self) -> None:
+        recovery = app._missing_image_slot_recovery_payload({
+            "section": "위장 보호를 위한 복용 방법(식후 복용, 충분한 물)",
+            "role": "decision",
+            "scenePurpose": "warning_checklist",
+            "sourceAssetMode": "context_only",
+        }, {
+            "status": "rejected_after_pixel_audit",
+            "rejectionReasons": ["scene_role_violation"],
+        })
+        self.assertIsNotNone(recovery)
+        self.assertIn("식사를 마친", recovery["prompt"])
+        self.assertIn("물컵", recovery["prompt"])
+        self.assertNotIn("약국 상담", recovery["prompt"])
+        self.assertIn("medicine shelves", recovery["negativePrompt"])
+
     def test_parallel_image_batch_preserves_planned_order_and_contract(self) -> None:
         prompts = [
             {

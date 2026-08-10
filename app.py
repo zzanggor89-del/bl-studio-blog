@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.98"
+APP_VERSION = "1.8.99"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -16466,10 +16466,17 @@ def _missing_image_slot_recovery_payload(
     ).lower()
     section = re.sub(r"\s+", " ", str(prompt.get("section") or "해당 문단")).strip()
     if any(term in semantic for term in ("warning", "contraindication", "side_effect", "주의", "금기", "상담")):
-        scene = (
-            "밝고 실제적인 약국 상담 공간에서 성인 방문자가 복부 불편을 설명하고 성인 약사가 차분히 듣는 순간을 "
-            "사진처럼 표현한다. 두 사람의 자연스러운 손동작과 상담 행동을 중심으로 하고 표정은 과장하지 않는다."
-        )
+        if any(term in section for term in ("위장", "속쓰림", "식후", "공복", "충분한 물")):
+            scene = (
+                "밝은 가정 식탁에서 간단한 식사를 마친 성인의 상반신과 손을 사진처럼 표현한다. 한 손은 복부 위에 "
+                "가볍게 두고 다른 손 가까이에 깨끗한 물컵과 빈 식기를 배치해 식후 상태와 위장 불편 확인이 즉시 "
+                "읽히게 한다. 고통을 과장하거나 약을 복용하는 동작은 넣지 않는다."
+            )
+        else:
+            scene = (
+                "약품 진열대나 의료 제품이 없는 밝은 상담실에서 성인 방문자가 불편한 점을 설명하고 성인 상담자가 "
+                "차분히 듣는 순간을 사진처럼 표현한다. 두 사람의 자연스러운 손동작을 중심으로 하고 표정은 과장하지 않는다."
+            )
     elif any(term in semantic for term in ("storage", "environment", "보관", "환경")):
         scene = (
             "성인의 손이 직사광선과 습기를 피해 서늘한 실내 수납장을 정리하는 실제 생활 장면을 사진처럼 표현한다. "
@@ -16497,6 +16504,7 @@ def _missing_image_slot_recovery_payload(
         "medicine package", "medicine bottle", "tube", "pill", "capsule",
         "brand label", "readable text", "infographic", "empty circle",
         "placeholder card", "chart", "icon", "watermark", "before and after",
+        "medicine shelves", "pharmacy shelves", "clinic signage",
     ])
     recovery["negativePrompt"] = ", ".join(item.strip() for item in recovery["negativePrompt"] if item.strip())
     recovery["batchRepairPass"] = "missing_slot_context_fallback_v1"
