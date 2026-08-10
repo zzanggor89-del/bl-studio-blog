@@ -1799,7 +1799,13 @@ def published_internal_link_candidates(
     normalized_current_title = re.sub(r"\s+", "", str(current_title or "")).lower()
     corpus = f"{keyword} {current_title} {content}".lower()
     topic_query = f"{keyword} {current_title}".lower()
-    current_families = internal_link_topic_families(topic_query)
+    # Product keywords define the primary topic.  A title such as
+    # "painkiller with heartburn" may mention a secondary symptom, but that
+    # must not turn digestive articles into related-post matches.
+    current_families = (
+        internal_link_topic_families(str(keyword or ""))
+        or internal_link_topic_families(topic_query)
+    )
     corpus_tokens = {
         token for token in re.findall(r"[가-힣A-Za-z0-9]{2,}", corpus)
         if token not in INTERNAL_LINK_STOP_WORDS
