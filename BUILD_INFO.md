@@ -1,7 +1,7 @@
 # Build information
 
 - 제품명: BL Studio
-- 빌드: 1.8.91
+- 빌드: 1.8.92
 - 서버: Python 표준 HTTP 서버, 포트 8777
 - 데스크톱 메인 UI: pywebview 6 / Microsoft Edge WebView2
 - 플랫폼 편집기: 데스크톱은 별도 PyQt6 WebEngine, VPS는 Xvfb·Playwright Chromium·인증된 noVNC를 사용하며 네이버·티스토리 계정별 영구 프로필 유지
@@ -19,6 +19,8 @@
 - 문서 계약: ArticleDocument schema v3, 구조화 FAQ·표·인용·references, 주장별 evidenceIds/허용 수치/경고, 최신성 감사(freshnessAudit), 플랫폼별 독립 outline
 - 에디터 전송: 승인 문서 revision·활성 이미지 manifest·플랫폼 설정별 불변 PublishPackage를 저장하고, 에디터를 다시 열 때 문서나 manifest를 재생성·재활성화하지 않음
 - 에디터 복구: 플랫폼별 영구 프로필, 깨끗한 편집기 재진입 1회, 티스토리 전체 HTML 다단계 입력, 이미지별 업로드 재시도, 제목·본문·이미지·FAQ·관련 글 DOM 사후검증과 실패 포렌식 보존
+- 비용 보호: 유료 이미지 생성 뒤에는 스타일 경고나 개별 플랫폼 재구성 오류가 부모 원고·생성 자산을 폐기하지 않으며, 실패 플랫폼만 독립 복구 상태로 저장
+- 소통 화면: 네이버·티스토리 소통 worker가 전용 open 명령으로 실제 플랫폼 페이지를 띄운 뒤 noVNC 화면을 제공
 - 발행 복구: 제출 결과를 확인하지 못하면 `SUBMITTED_UNCONFIRMED`로 보존하고, 동일 revision의 중복 재발행을 차단. 공개 URL·제목·가시성·구조 매니페스트·대표 이미지 증명 전에는 `PUBLISHED` 금지
 - 승인 무결성: 사용자 승인 시점의 revision hash를 저장하고, 승인 후 원고가 바뀌면 재검토 전 발행을 막음
 - 데이터 보강: 기존 게시물 4건·플랫폼 변형 4건을 문서 계약 v3/콘텐츠 계약 v6로 마이그레이션. 기존 원고는 새 근거·이미지 검수에서 모두 정확히 차단되어 재검토 필요

@@ -44,6 +44,20 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertIn("resetEditorCycle", command)
         self.assertIn("captureEditorFailure", command)
 
+    def test_server_engagement_command_launches_a_visible_platform_page(self) -> None:
+        source = (app.ROOT / "scripts" / "server-browser-worker.mjs").read_text(encoding="utf-8")
+        engagement = source[
+            source.index("async function processEngagementSessionCommand"):
+            source.index("async function processCommand")
+        ]
+        self.assertIn("await ensurePage(platform)", engagement)
+        self.assertIn("definition.resetUrl || definition.url", engagement)
+        self.assertIn("await page.bringToFront()", engagement)
+        self.assertIn("state: 'session_ready'", engagement)
+        loop = source[source.index("while (true)"):]
+        self.assertIn("ROLE_KIND === 'engage'", loop)
+        self.assertIn("await pollCommands()", loop)
+
     def test_platform_editor_reserves_popup_before_async_packaging_and_restores_button(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
         open_editor = source[source.index("async function openEditor("):source.index("function previewHtml(")]
@@ -1570,6 +1584,24 @@ A1. 필요한 돌봄에 따라 다릅니다.
         self.assertIn("복용 전에 제품명과 성분을 확인합니다.", cleaned)
         self.assertIn("현재 함께 사용하는 제품을 한곳에 적습니다.", cleaned)
         self.assertNotIn("AI 제작형 도입 문구", app.draft_content_quality_issues(cleaned))
+
+    def test_post_finalize_repairs_ai_intro_and_keeps_style_repetition_as_warning(self) -> None:
+        content = (
+            "제품명보다 성분을 먼저 확인합니다. 어떤 차이가 있는지 알아보겠습니다. 〔C:claim-1〕\n\n"
+            "현재 상태와 공식 안내를 비교합니다.\n\n"
+            "## 첫 기준\n\n따라서 첫 항목을 확인합니다.\n\n"
+            "## 둘째 기준\n\n따라서 둘째 항목을 확인합니다.\n\n"
+            "## 셋째 기준\n\n따라서 셋째 항목을 확인합니다."
+        )
+        repaired, changed = app.apply_final_platform_structure_repairs({
+            "title": "성분 비교", "keyword": "성분", "annotatedContent": content,
+            "articlePlan": {"faqCount": 0},
+        })
+        self.assertTrue(changed)
+        self.assertNotIn("알아보겠습니다", repaired["annotatedContent"])
+        self.assertIn("〔C:claim-1〕", repaired["annotatedContent"])
+        self.assertIn("같은 연결어 문단 시작 반복", app.draft_content_quality_issues(repaired["content"]))
+        self.assertNotIn("같은 연결어 문단 시작 반복", app.draft_content_quality_blockers(repaired["content"]))
 
     def test_long_draft_gets_visual_break_without_changing_prose(self) -> None:
         paragraphs = [
@@ -5261,6 +5293,12 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn('document_revision_id=str(bundle.get("revisionHash")', helper_source)
         self.assertIn('JOB_STORE.persist_image_revision(str(saved["id"])', source)
 
+    def test_draft_save_never_discards_parent_for_platform_repair_after_images(self) -> None:
+        source = inspect.getsource(app.save_draft_record)
+        self.assertIn("allow_focused_expansion=False", source)
+        self.assertIn('saved.setdefault("platformPreparationErrors", {})', source)
+        self.assertIn("Never\n            # discard the approved parent draft or its paid image assets", source)
+
     def test_structural_final_contract_failure_still_blocks_persistence(self) -> None:
         bundle = {
             "qualityGateV2": {
@@ -6841,9 +6879,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             command_file = Path(temporary) / "commands.json"
             with patch.object(app, "SERVER_BROWSER_COMMANDS_FILE", command_file):
                 command = app.enqueue_server_browser_command("tistory", "open", mode="session")
+                engage_command = app.enqueue_server_browser_command(
+                    "tistory", "open", mode="session", role="tistory-engage",
+                )
                 commands = app.read_json(command_file, [])
         self.assertEqual(command["platform"], "tistory")
         self.assertEqual(command["mode"], "session")
+        self.assertEqual(engage_command["role"], "tistory-engage")
         self.assertEqual(commands[0]["id"], command["id"])
         self.assertNotIn("password", json.dumps(commands))
 
@@ -8231,6 +8273,7 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         self.assertEqual(variant["articlePlan"]["platform"], "tistory")
         self.assertEqual(variant["lengthProfile"]["platform"], "tistory")
         self.assertEqual(variant["articlePlan"]["faqCount"], draft["articlePlan"]["faqCount"])
+        self.assertNotIn("platformVariants", draft)
 
     def test_post_finalize_short_naver_projection_uses_same_bounded_expander(self) -> None:
         draft = self._draft()

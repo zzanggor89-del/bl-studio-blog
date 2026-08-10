@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.91"
+APP_VERSION = "1.8.92"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -601,10 +601,17 @@ def server_browser_status() -> dict[str, Any]:
 def enqueue_server_browser_command(platform: str, action: str, *, mode: str = "draft", role: str | None = None) -> dict[str, Any]:
     kind = "tistory" if str(platform).lower() == "tistory" else "naver"
     normalized_action = action if action in {"open", "refresh", "close"} else "open"
+    requested_role = str(role or "").strip().lower()
+    role_config = SERVER_BROWSER_ROLES.get(requested_role)
+    resolved_role = (
+        requested_role
+        if role_config and role_config["platform"] == kind
+        else f"{kind}-editor"
+    )
     command = {
         "id": str(uuid.uuid4()),
         "platform": kind,
-        "role": role if role in SERVER_BROWSER_ROLES and SERVER_BROWSER_ROLES[role]["kind"] == "editor" and SERVER_BROWSER_ROLES[role]["platform"] == kind else f"{kind}-editor",
+        "role": resolved_role,
         "action": normalized_action,
         "mode": "session" if str(mode).lower() == "session" else "draft",
         "createdAt": now_iso(),
@@ -7877,6 +7884,28 @@ def draft_content_quality_issues(markdown: str) -> list[str]:
     if tag_index is not None and not re.findall(r"#[^\s#]+", " ".join(lines[tag_index + 1:])):
         issues.append("태그 본문 비어 있음")
     return list(dict.fromkeys(issues))
+
+
+NON_BLOCKING_EDITORIAL_QUALITY_ISSUES = (
+    "기계적 섹션 라벨 반복",
+    "기계적 문단 시작 반복",
+    "같은 연결어 문단 시작 반복",
+    "권유형 종결 과다:",
+    "기관명 문장 시작 반복:",
+)
+
+
+def draft_content_quality_blockers(markdown: str) -> list[str]:
+    """Return only defects that make the persisted article structurally unsafe.
+
+    Repetitive transitions and writing tone remain visible review warnings.
+    They must never discard an evidence-backed draft after paid images have
+    already been generated.
+    """
+    return [
+        issue for issue in draft_content_quality_issues(markdown)
+        if not any(issue.startswith(prefix) for prefix in NON_BLOCKING_EDITORIAL_QUALITY_ISSUES)
+    ]
 
 
 def repair_draft_structure_locally(markdown: str, keyword: str) -> str:
@@ -17753,7 +17782,7 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
     platform = "tistory" if str(saved.get("platform") or "").lower() == "tistory" else "naver"
     if platform == "naver":
         saved, bundle = finalize_naver_draft(
-            saved, article_id=str(saved["id"]), allow_focused_expansion=True,
+            saved, article_id=str(saved["id"]), allow_focused_expansion=False,
         )
     else:
         saved, bundle = finalize_platform_evidence_contract(saved, platform, article_id=str(saved["id"]))
@@ -17806,20 +17835,30 @@ def save_draft_record(draft: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(variant, dict):
             continue
         platform_name = "tistory" if str(variant_name).lower() == "tistory" else "naver"
-        if platform_name == "tistory":
-            synced_variant, variant_bundle = finalize_tistory_variant(
-                saved,
-                variant,
-                article_id=str(saved["id"]),
-            )
-        else:
-            synced_variant = sync_platform_variant_images(saved, variant)
-            synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
-            synced_variant, variant_bundle = finalize_naver_draft(
-                synced_variant,
-                article_id=str(saved["id"]),
-                allow_focused_expansion=False,
-            )
+        try:
+            if platform_name == "tistory":
+                synced_variant, variant_bundle = finalize_tistory_variant(
+                    saved,
+                    variant,
+                    article_id=str(saved["id"]),
+                    allow_focused_expansion=False,
+                    validate_images=bool(readiness.get("ready")),
+                )
+            else:
+                synced_variant = sync_platform_variant_images(saved, variant)
+                synced_variant["imageManifest"] = dict(saved.get("imageManifest") or {})
+                synced_variant, variant_bundle = finalize_naver_draft(
+                    synced_variant,
+                    article_id=str(saved["id"]),
+                    allow_focused_expansion=False,
+                )
+        except Exception as exc:
+            # A platform projection is independently recoverable.  Never
+            # discard the approved parent draft or its paid image assets
+            # because one renderer-specific projection needs repair.
+            saved.setdefault("platformPreparationErrors", {})[platform_name] = str(exc)
+            refreshed_variants.pop(variant_name, None)
+            continue
         append_source_review_warning(
             synced_variant,
             platform_name,
@@ -19345,6 +19384,9 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         except Exception as exc:
             tistory_preparation_error = str(exc)
             failed_variant = locals().get("tistory_variant")
+            variants = draft.get("platformVariants") if isinstance(draft.get("platformVariants"), dict) else {}
+            if isinstance(failed_variant, dict) and variants.get("tistory") is failed_variant:
+                variants.pop("tistory", None)
             checkpoint(
                 "tistory_failed",
                 {
@@ -19461,6 +19503,13 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     checkpoint("quality", {"checks": draft.get("checks"), "documentQuality": (draft.get("document") or {}).get("quality")})
     notify("saving", "작성글과 검토 대기열에 저장 중")
     saved = save_draft_record(draft)
+    persisted_platform_errors = (
+        saved.get("platformPreparationErrors")
+        if isinstance(saved.get("platformPreparationErrors"), dict)
+        else {}
+    )
+    if not tistory_preparation_error and persisted_platform_errors.get("tistory"):
+        tistory_preparation_error = str(persisted_platform_errors["tistory"])
     checkpoint("saved", {"draftId": saved.get("id"), "title": saved.get("title")})
     platforms: dict[str, Any] = {}
     queue_items: list[dict[str, Any]] = []
@@ -21164,6 +21213,12 @@ def apply_final_platform_structure_repairs(
         annotated_before,
         str(target.get("keyword") or ""),
     )
+    plan = target.get("articlePlan") if isinstance(target.get("articlePlan"), dict) else {}
+    annotated_after = sanitize_generated_draft(
+        annotated_after,
+        str(target.get("title") or ""),
+        exclude_faq="faqCount" in plan and int(plan.get("faqCount") or 0) == 0,
+    )
     target["annotatedContent"] = annotated_after
     target["content"] = strip_claim_markers(annotated_after)
     target["contentBlocks"] = parse_content_blocks(target["content"])
@@ -21327,8 +21382,9 @@ def finalize_naver_draft(
     target["content"] = normalize_generated_prose_artifacts(str(target.get("content") or ""))
     target["contentBlocks"] = parse_content_blocks(target["content"])
     structure_issues = draft_content_quality_issues(target["content"])
-    if structure_issues:
-        raise ValueError("naver_post_finalize_structure_invalid:" + ",".join(structure_issues[:6]))
+    structure_blockers = draft_content_quality_blockers(target["content"])
+    if structure_blockers:
+        raise ValueError("naver_post_finalize_structure_invalid:" + ",".join(structure_blockers[:6]))
     target, bundle = _attach_v3_contract(
         target, "naver", article_id=str(article_id or target.get("id") or ""),
     )
@@ -21370,6 +21426,7 @@ def finalize_naver_draft(
         "faqCount": actual_faq_count,
         "bodyImagePlacementCount": len(body_asset_ids),
         "representativeAssetId": representative_id,
+        "qualityWarnings": [item for item in structure_issues if item not in structure_blockers],
         "repairs": unique(repairs),
         "expansionHistory": expansion_history,
     }
@@ -21535,9 +21592,10 @@ def finalize_tistory_variant(
             f"tistory_persisted_content_too_short:{persisted_visible}/{publishable_minimum}"
         )
     structure_issues = draft_content_quality_issues(str(target.get("content") or ""))
-    if structure_issues:
+    structure_blockers = draft_content_quality_blockers(str(target.get("content") or ""))
+    if structure_blockers:
         raise ValueError(
-            "tistory_post_finalize_structure_invalid:" + ",".join(structure_issues[:6])
+            "tistory_post_finalize_structure_invalid:" + ",".join(structure_blockers[:6])
         )
     fatal_blockers = fatal_final_contract_blockers(bundle)
     if fatal_blockers:
@@ -21588,6 +21646,7 @@ def finalize_tistory_variant(
         "headingSimilarityToNaver": round(final_heading_similarity * 100, 2),
         "bodyImagePlacementCount": len(body_asset_ids),
         "representativeAssetId": representative_id,
+        "qualityWarnings": [item for item in structure_issues if item not in structure_blockers],
         "repairs": unique(repairs),
         "expansionHistory": expansion_history,
     }
@@ -21698,8 +21757,6 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
     variant["productIdentitySet"] = dict(draft.get("productIdentitySet") or {})
     variant["imageManifest"] = dict(draft.get("imageManifest") or {})
     variant = sync_platform_variant_images(draft, variant)
-    variants[platform] = variant
-    draft["platformVariants"] = variants
     return variant
 
 
@@ -23933,14 +23990,12 @@ class AppHandler(BaseHTTPRequestHandler):
                         "role": role,
                         "state": state,
                     }, HTTPStatus.SERVICE_UNAVAILABLE)
-                command = None
-                if role_config["kind"] == "editor":
-                    command = enqueue_server_browser_command(
-                        platform,
-                        "open",
-                        mode=str(payload.get("mode") or "draft"),
-                        role=role,
-                    )
+                command = enqueue_server_browser_command(
+                    platform,
+                    "open",
+                    mode=str(payload.get("mode") or "draft"),
+                    role=role,
+                )
                 return json_response(self, {
                     "ok": True,
                     "command": command,

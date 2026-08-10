@@ -2283,6 +2283,44 @@ async function positionNaverCaret(page, targetText) {
   return selectNaverParagraph(page, targetText, targetText === '__BLOGFLOW_TOP__');
 }
 
+async function processEngagementSessionCommand(command) {
+  const platform = command.platform === 'tistory' ? 'tistory' : 'naver';
+  const {page, definition} = await ensurePage(platform);
+  state.engagement[platform] = {
+    ...(state.engagement[platform] || {}),
+    state: 'opening',
+    message: `${platform === 'tistory' ? '티스토리' : '네이버'} 소통 화면을 여는 중`,
+    updatedAt: now(),
+  };
+  await saveState();
+  if (command.action === 'close') {
+    const entry = contexts.get(platform);
+    if (entry) await entry.context.close().catch(() => {});
+    contexts.delete(platform);
+    state.engagement[platform] = {
+      state: 'idle', message: '소통 화면을 닫았습니다.', updatedAt: now(),
+    };
+    await saveState();
+    return;
+  }
+  const landingUrl = definition.resetUrl || definition.url;
+  if (command.action === 'refresh' && page.url() && page.url() !== 'about:blank') {
+    await page.reload({waitUntil: 'domcontentloaded'}).catch(() => {});
+  } else {
+    await page.goto(landingUrl, {waitUntil: 'domcontentloaded'});
+  }
+  await waitForStableDocument(page);
+  await page.bringToFront();
+  state.engagement[platform] = {
+    ...(state.engagement[platform] || {}),
+    state: 'session_ready',
+    message: '소통 전용 브라우저 화면 준비 완료 · 로그인 상태를 확인해 주세요.',
+    url: page.url(),
+    updatedAt: now(),
+  };
+  await saveState();
+}
+
 async function processCommand(command) {
   const platform = command.platform === 'tistory' ? 'tistory' : 'naver';
   let {page, definition} = await ensurePage(platform);
@@ -2385,10 +2423,30 @@ async function pollCommands() {
     if (ROLE_DEFINITION && command.role !== ROLE) continue;
     state.lastCommand = {...command, startedAt: now()};
     try {
-      await processCommand(command);
+      if (ROLE_KIND === 'engage') await processEngagementSessionCommand(command);
+      else await processCommand(command);
       state.lastCommand = {...state.lastCommand, completedAt: now(), ok: true};
     } catch (error) {
       const platform = command.platform === 'tistory' ? 'tistory' : 'naver';
+      if (ROLE_KIND === 'engage') {
+        state.engagement[platform] = {
+          ...(state.engagement[platform] || {}),
+          state: 'error',
+          message: error.message,
+          updatedAt: now(),
+        };
+        state.lastCommand = {
+          ...state.lastCommand,
+          completedAt: now(),
+          ok: false,
+          error: error.message,
+        };
+        console.error(`[server-browser] ${ROLE} session:`, error);
+        processed.add(command.id);
+        state.processedIds = [...processed].slice(-100);
+        await saveState();
+        continue;
+      }
       const transfer = await readJson(TRANSFER_FILE, await readJson(join(DATA, 'editor-transfer.json'), {}));
       const classification = classifyEditorFailure(error);
       const errorCode = String(error.errorCode || classification.code);
@@ -2515,8 +2573,10 @@ function kickEngagement(platform) {
 }
 
 while (true) {
-  if (!ROLE_DEFINITION || ROLE_KIND === 'editor') {
+  if (!ROLE_DEFINITION || ROLE_KIND === 'editor' || ROLE_KIND === 'engage') {
     await pollCommands();
+  }
+  if (!ROLE_DEFINITION || ROLE_KIND === 'editor') {
     await refreshLoginStates();
   }
   if (!ROLE_DEFINITION) {
