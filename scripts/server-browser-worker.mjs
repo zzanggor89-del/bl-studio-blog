@@ -2099,6 +2099,12 @@ async function insertNaverNativeTable(page, block) {
 async function injectNaver(page, transfer) {
   await reportProgress(transfer, 'editor_body', '네이버 제목·본문 입력 중', 89);
   await dismissNaverDraftDialog(page);
+  const blocks = (Array.isArray(transfer.blocks) ? transfer.blocks : [])
+    .filter((item) => item && (String(item.text || '').trim() || item.kind === 'table') && item.kind !== 'separator');
+  const expectedLength = blocks.reduce(
+    (total, item) => total + (item.kind === 'related_links' ? 0 : String(item.text || '').replace(/\s+/g, ' ').trim().length),
+    0,
+  );
   const title = page.locator(
     '.se-section-documentTitle .se-text-paragraph, .se-documentTitle .se-text-paragraph, '
     + '.se-section-documentTitle [contenteditable="true"], .se-documentTitle [contenteditable="true"], '
@@ -2116,21 +2122,34 @@ async function injectNaver(page, transfer) {
   }
   if (!await body.count()) throw new Error('네이버 본문 입력 영역을 찾지 못했습니다.');
   const existing = await naverBodyText(page);
-  if (existing && !await clearNaverEditorBody(page)) {
+  const normalizedExisting = String(existing || '').replace(/\s+/g, ' ').trim();
+  const resumeMarkers = blocks
+    .filter((item) => !['related_links', 'table'].includes(item.kind))
+    .map((item) => String(item.text || '').replace(/\s+/g, ' ').trim())
+    .filter((value) => value.length >= 24)
+    .map((value) => value.slice(0, Math.min(54, value.length)))
+    .slice(0, 8);
+  const matchedResumeMarkers = resumeMarkers.filter((marker) => normalizedExisting.includes(marker)).length;
+  const resumeExistingDocument = Boolean(
+    normalizedExisting
+    && expectedLength > 120
+    && resumeMarkers.length > 0
+    && normalizedExisting.length >= expectedLength * 0.62
+    && matchedResumeMarkers >= Math.min(3, resumeMarkers.length),
+  );
+  if (existing && !resumeExistingDocument && !await clearNaverEditorBody(page)) {
     throw new Error('네이버 본문에 기존 내용이 있습니다.');
   }
-  if (await title.count()) {
+  if (!resumeExistingDocument && await title.count()) {
     await title.click();
     await page.keyboard.press('Control+A');
     await page.keyboard.insertText(String(transfer.title || ''));
   }
-  await body.click();
+  if (!resumeExistingDocument) await body.click();
   await page.context().grantPermissions(
     ['clipboard-read', 'clipboard-write'],
     {origin: 'https://blog.naver.com'},
   ).catch(() => {});
-  const blocks = (Array.isArray(transfer.blocks) ? transfer.blocks : [])
-    .filter((item) => item && (String(item.text || '').trim() || item.kind === 'table') && item.kind !== 'separator');
   const allRelatedUrls = blocks
     .filter((item) => item.kind === 'related_links' && Array.isArray(item.links))
     .flatMap((item) => item.links)
@@ -2144,8 +2163,10 @@ async function injectNaver(page, transfer) {
   const expectedDisclaimer = disclaimerBlockIndex >= 0
     ? String(blocks[disclaimerBlockIndex].text || '').replace(/\s+/g, ' ').trim()
     : '';
-  let nativeTables = 0;
-  for (const block of blocks) {
+  let nativeTables = resumeExistingDocument
+    ? await page.locator('.se-component.se-table').count().catch(() => 0)
+    : 0;
+  for (const block of resumeExistingDocument ? [] : blocks) {
     if (block.kind === 'table') {
       await insertNaverNativeTable(page, block);
       nativeTables += 1;
@@ -2202,10 +2223,6 @@ async function injectNaver(page, transfer) {
     disclaimerBlockIndex > relatedBlockIndex && relatedBlockIndex >= 0,
   );
   const actual = await naverBodyText(page);
-  const expectedLength = blocks.reduce(
-    (total, item) => total + (item.kind === 'related_links' ? 0 : String(item.text || '').replace(/\s+/g, ' ').trim().length),
-    0,
-  );
   const actualLength = actual.length;
   if (expectedLength > 120 && actualLength < expectedLength * 0.62) {
     throw new Error(`네이버 본문 입력 확인 실패 (${actualLength}/${expectedLength}자)`);
