@@ -1798,8 +1798,14 @@ def published_internal_link_candidates(
     current_url = _canonical_own_post_url(platform, current_url, settings)
     normalized_current_title = re.sub(r"\s+", "", str(current_title or "")).lower()
     corpus = f"{keyword} {current_title} {content}".lower()
+    topic_query = f"{keyword} {current_title}".lower()
+    current_families = internal_link_topic_families(topic_query)
     corpus_tokens = {
         token for token in re.findall(r"[가-힣A-Za-z0-9]{2,}", corpus)
+        if token not in INTERNAL_LINK_STOP_WORDS
+    }
+    title_query_tokens = {
+        token for token in re.findall(r"[가-힣A-Za-z0-9]{2,}", topic_query)
         if token not in INTERNAL_LINK_STOP_WORDS
     }
 
@@ -1845,21 +1851,32 @@ def published_internal_link_candidates(
         if not url or not title or url in seen or url == current_url or normalized_title == normalized_current_title:
             continue
         seen.add(url)
-        candidate_category = topic_category(f"{title} {str(item.get('summary') or '')[:500]}".lower())
-        if current_category and candidate_category and candidate_category != current_category:
-            continue
+        candidate_corpus = f"{title} {str(item.get('summary') or '')[:500]}".lower()
+        candidate_category = topic_category(candidate_corpus)
         candidate_text = re.sub(
             r"\s+",
             "",
-            f"{title} {str(item.get('summary') or '')[:500]}".lower(),
+            candidate_corpus,
         )
+        shared_families = current_families & internal_link_topic_families(candidate_corpus)
+        if current_category and candidate_category and candidate_category != current_category and not shared_families:
+            continue
         overlap = {token for token in corpus_tokens if token in candidate_text}
         keyword_compact = re.sub(r"\s+", "", str(keyword or "")).lower()
+        title_overlap = {
+            token for token in title_query_tokens
+            if token in normalized_title
+        }
+        keyword_title_match = bool(keyword_compact and keyword_compact in normalized_title)
+        # Body copy for health content often repeats generic words such as
+        # patient, symptom, dosage, and caution.  Those incidental overlaps
+        # must not manufacture unrelated navigation just to fill a footer.
+        if not shared_families and not keyword_title_match and not title_overlap:
+            continue
         score = sum(min(len(token), 8) for token in overlap)
-        shared_families = internal_link_topic_families(corpus) & internal_link_topic_families(candidate_text)
         if shared_families:
             score += 8 * len(shared_families)
-        if keyword_compact and keyword_compact in normalized_title:
+        if keyword_title_match:
             score += 12
         if current_category and candidate_category == current_category:
             score += 2

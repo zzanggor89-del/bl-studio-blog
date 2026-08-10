@@ -271,7 +271,13 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertEqual(rows, [])
 
     def test_internal_links_match_verified_topic_family(self) -> None:
-        settings = {"account": {"blogId": "fredby"}}
+        settings = {
+            "account": {"blogId": "fredby"},
+            "mappings": {"categories": [
+                {"id": "current-product", "keywords": ["게보린"]},
+                {"id": "published-product", "keywords": ["이지엔6"]},
+            ]},
+        }
         feed_rows = [{
             "title": "이지엔6 이브와 프로 선택 전 확인사항",
             "url": "https://blog.naver.com/fredby/224359150499",
