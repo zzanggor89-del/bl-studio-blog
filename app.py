@@ -2384,10 +2384,11 @@ def keyword_authority_matches(keyword: str, profile: dict[str, Any] | None = Non
     return unique([item for item in matches if item])
 
 
-def keyword_content_overlap(keyword: str) -> dict[str, Any]:
+def keyword_content_overlap(keyword: str, content: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     normalized = re.sub(r"\s+", "", str(keyword or "")).casefold()
     matches: list[dict[str, str]] = []
-    for item in read_json(POSTS_FILE, []) + read_json(QUEUE_FILE, []):
+    source_rows = content if content is not None else read_json(POSTS_FILE, []) + read_json(QUEUE_FILE, [])
+    for item in source_rows:
         if not isinstance(item, dict):
             continue
         existing = re.sub(r"\s+", "", str(item.get("keyword") or item.get("title") or "")).casefold()
@@ -2546,6 +2547,10 @@ def golden_keyword_insights(query: str = "", limit: int = 50) -> dict[str, Any]:
     )[:500]
     KEYWORD_INSIGHTS.snapshot(candidates)
     histories = KEYWORD_INSIGHTS.histories([str(row.get("keyword") or "") for row in candidates])
+    existing_content = [
+        item for item in read_json(POSTS_FILE, []) + read_json(QUEUE_FILE, [])
+        if isinstance(item, dict)
+    ]
     enriched = []
     for row in candidates:
         public = {key: value for key, value in row.items() if key != "normalized"}
@@ -2554,7 +2559,7 @@ def golden_keyword_insights(query: str = "", limit: int = 50) -> dict[str, Any]:
             **public,
             **golden_score(row, histories.get(keyword, [])),
             "authorityCategories": keyword_authority_matches(keyword, authority),
-            "contentOverlap": keyword_content_overlap(keyword),
+            "contentOverlap": keyword_content_overlap(keyword, existing_content),
         })
     enriched.sort(key=lambda row: (row["goldenScore"], int(row.get("total_search") or row.get("demand_signal") or 0)), reverse=True)
     return {

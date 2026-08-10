@@ -3093,6 +3093,13 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             self.assertEqual(app.keyword_authority_matches("여름철 건강관리", profile), ["건강"])
             self.assertEqual(app.keyword_authority_matches("자동차 보험료", profile), [])
 
+    def test_keyword_overlap_reuses_a_preloaded_content_snapshot(self) -> None:
+        content = [{"keyword": "여름철 건강관리", "title": "여름 건강 안내", "status": "saved"}]
+        with patch.object(app, "read_json", side_effect=AssertionError("content snapshot should be reused")):
+            overlap = app.keyword_content_overlap("여름철 건강관리", content)
+        self.assertEqual(overlap["level"], "high")
+        self.assertEqual(overlap["count"], 1)
+
     def test_keyword_search_ui_writes_the_requested_keyword_not_a_catalog_candidate(self) -> None:
         source = (Path(app.ROOT) / "static" / "app.js").read_text(encoding="utf-8")
         section = source[source.index("async function searchSingleKeyword"):source.index("async function refreshBlogCheck")]
