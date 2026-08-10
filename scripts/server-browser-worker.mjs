@@ -1969,28 +1969,53 @@ async function insertNaverNativeTable(page, block) {
   await clickTable();
   await sleep(120);
 
-  for (let rowIndex = 3; rowIndex < wantedRows; rowIndex += 1) {
-    const added = await page.evaluate((id) => {
-      const table = document.getElementById(id);
-      const button = [...(table?.querySelectorAll('.se-cell-controlbar-row .se-cell-add-button') || [])].at(-1);
-      if (!button) return false;
-      button.click();
-      return true;
-    }, tableId);
-    if (!added) throw new Error(`네이버 표 행 추가 실패 (${rowIndex + 1}행)`);
-    await sleep(120);
-  }
-  for (let columnIndex = 3; columnIndex < wantedColumns; columnIndex += 1) {
-    const added = await page.evaluate((id) => {
-      const table = document.getElementById(id);
-      const button = [...(table?.querySelectorAll('.se-cell-controlbar-column .se-cell-add-button') || [])].at(-1);
-      if (!button) return false;
-      button.click();
-      return true;
-    }, tableId);
-    if (!added) throw new Error(`네이버 표 열 추가 실패 (${columnIndex + 1}열)`);
-    await sleep(120);
-  }
+  const tableDimensions = () => page.evaluate((id) => {
+    const table = document.getElementById(id);
+    const rows = [...(table?.querySelectorAll('tr') || [])];
+    return {
+      rows: rows.length,
+      columns: rows.reduce(
+        (maximum, row) => Math.max(maximum, row.querySelectorAll('td, th').length),
+        0,
+      ),
+    };
+  }, tableId);
+  const growTable = async (axis, wanted) => {
+    let dimensions = await tableDimensions();
+    for (let attempt = 0; dimensions[axis] < wanted && attempt < 15; attempt += 1) {
+      const previous = dimensions[axis];
+      const added = await page.evaluate(({id, direction}) => {
+        const table = document.getElementById(id);
+        const rows = [...(table?.querySelectorAll('tr') || [])];
+        if (!table || !rows.length) return false;
+        const targetCell = direction === 'rows'
+          ? rows.at(-1)?.querySelector('td, th')
+          : [...rows[0].querySelectorAll('td, th')].at(-1);
+        (targetCell?.querySelector('.se-text-paragraph') || targetCell)?.click();
+        const selector = direction === 'rows'
+          ? '.se-cell-controlbar-row .se-cell-add-button'
+          : '.se-cell-controlbar-column .se-cell-add-button';
+        const button = [...table.querySelectorAll(selector)].at(-1);
+        if (!button) return false;
+        button.click();
+        return true;
+      }, {id: tableId, direction: axis});
+      if (!added) throw new Error(`네이버 표 ${axis === 'rows' ? '행' : '열'} 추가 버튼을 찾지 못했습니다.`);
+      await sleep(260);
+      dimensions = await tableDimensions();
+      if (dimensions[axis] <= previous) {
+        await clickTable();
+        await sleep(180);
+      }
+    }
+    if (dimensions[axis] < wanted) {
+      throw new Error(
+        `네이버 표 ${axis === 'rows' ? '행' : '열'} 확장 실패 (${dimensions[axis]}/${wanted})`,
+      );
+    }
+  };
+  await growTable('rows', wantedRows);
+  await growTable('columns', wantedColumns);
 
   const availableCells = await page.evaluate((id) => (
     document.getElementById(id)?.querySelectorAll('td .se-text-paragraph').length || 0

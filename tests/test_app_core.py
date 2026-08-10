@@ -2801,6 +2801,8 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("layoutAudit: result.layoutAudit || null", server_source)
         self.assertIn("paragraphSpacingViolations", server_source)
         self.assertIn("table.compareDocumentPosition(item)", server_source)
+        self.assertIn("const tableDimensions = () => page.evaluate", server_source)
+        self.assertIn("await growTable('columns', wantedColumns)", server_source)
         self.assertIn("[...new Set(document.querySelectorAll(", server_source)
         self.assertIn("async function clearNaverEditorBody", server_source)
         self.assertIn("const candidateIndex = await paragraphs.evaluateAll", server_source)
