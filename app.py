@@ -111,7 +111,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.88"
+APP_VERSION = "1.8.89"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -20189,13 +20189,38 @@ def request_tistory_platform_rewrite(
             if normalized_id and block_text and normalized_id not in claim_text_by_id:
                 claim_text_by_id[normalized_id] = block_text
     claim_alias_by_id = {claim_id: f"C{index:02d}" for index, claim_id in enumerate(claim_ids, start=1)}
-    parent_content_for_prompt = parent_content
-    for claim_id, alias in claim_alias_by_id.items():
-        parent_content_for_prompt = parent_content_for_prompt.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
     claim_contract = "\n".join(
         f"- [[{claim_alias_by_id[claim_id]}]]: {claim_text_by_id.get(claim_id) or '네이버 승인 원고의 같은 표식 문장'}"
         for claim_id in claim_ids
     ) or "- 명시 Claim ID 없음"
+    parent_headings = clean_article_outline([
+        str(item.get("text") or "").strip()
+        for item in parse_content_blocks(parent_content)
+        if item.get("type") == "heading" and int(item.get("level") or 2) == 2
+    ])
+    evidence_sources = [
+        dict(item)
+        for item in sources_for_ai(
+            draft.get("sources") or [],
+            limit=16,
+            topic_context=f"{parent_title} {' '.join(parent_headings)}".strip(),
+            primary_keyword=str(draft.get("keyword") or ""),
+        )
+        if isinstance(item, dict)
+    ]
+    if not evidence_sources:
+        evidence_sources = [
+            dict(item)
+            for item in sources_for_ai(draft.get("sources") or [], limit=12)
+            if isinstance(item, dict)
+        ]
+    evidence_brief = "\n".join(
+        f"- [S{index:02d}] {item.get('title') or '근거 자료'}\n"
+        f"  요약: {str(item.get('summary') or item.get('excerpt') or '')[:900]}\n"
+        f"  원문: {item.get('url') or ''}"
+        for index, item in enumerate(evidence_sources, start=1)
+    ) or "- 공유 가능한 근거 요약 없음"
+    prohibited_heading_text = " / ".join(parent_headings) or "없음"
     tistory_policy = platform_policy("tistory")
     article_plan = draft.get("articlePlan") if isinstance(draft.get("articlePlan"), dict) else {}
     faq_count = int(article_plan.get("faqCount") or 0) if "faqCount" in article_plan else len(parse_legacy_faq(parent_content))
@@ -20206,23 +20231,27 @@ def request_tistory_platform_rewrite(
     generation_min_chars = min(target_max_chars, max(target_min_chars + 300, minimum_chars + 500))
     policy = resolve_deepseek_policy("platform_rewrite", profile, draft.get("keyword"), parent_title)
     model = str(policy["model"])
-    prompt = f"""다음 네이버 승인 원고를 같은 근거 범위 안에서 티스토리용 독립 원고로 다시 작성하세요.
+    prompt = f"""다음 공유 근거 묶음만 사용해 티스토리용 독립 원고를 새로 작성하세요.
 
 키워드: {draft.get('keyword') or ''}
-네이버 제목: {parent_title}
+네이버 제목(검색 의도 참고용이며 문장 재사용 금지): {parent_title}
 보존해야 할 Claim ID:
 {claim_contract}
 
-네이버 승인 원고:
-{parent_content_for_prompt}
+공유 근거 자료:
+{evidence_brief}
+
+네이버에서 이미 사용한 H2 표현(동일 문구 사용 금지):
+{prohibited_heading_text}
 
 필수 규칙:
 - 새 사실, 수치, 효능, 사용법, 주의사항을 추가하지 않습니다.
-- 원문의 모든 짧은 Claim 별칭 `[[C01]]` 형식을 정확히 보존합니다. 긴 내부 ID를 직접 만들지 않습니다.
+- 제공된 모든 짧은 Claim 별칭 `[[C01]]` 형식을 정확히 보존합니다. 긴 내부 ID를 직접 만들지 않습니다.
 - 근거 링크 URL은 바꾸거나 새로 만들지 않습니다.
 - 제목은 검색 의도는 유지하되 네이버 제목과 문장 구조가 달라야 합니다.
 - 첫 H2 전에 제목 없는 도입 문단을 2개 이상 작성합니다.
 - 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
+- 네이버 본문은 입력으로 제공되지 않았습니다. 공유 근거를 바탕으로 문장을 처음부터 구성합니다.
 - 공백과 Markdown을 제외한 본문은 검증 최소 {minimum_chars}자보다 여유 있게 약 {generation_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
@@ -20455,20 +20484,28 @@ def request_tistory_platform_rewrite(
         if len(attempts) >= 3:
             break
 
-        previous_projection = json.dumps(
-            {
-                "title": str(rewrite.get("title") or ""),
-                "content": str(rewrite.get("content") or ""),
-            },
-            ensure_ascii=False,
-        )
-        for claim_id, alias in claim_alias_by_id.items():
-            previous_projection = previous_projection.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
-        repair_instructions = [
-            "아래 직전 생성 결과를 기준으로 지적된 문제만 고쳐 완전한 JSON 원고를 다시 출력하세요. "
-            "통과한 문단과 Claim은 유지하고 새 사실은 추가하지 마세요.",
-            f"직전 생성 결과:\n{previous_projection}",
-        ]
+        if "too_similar" in issue_codes:
+            repair_instructions = [
+                "직전 생성 결과는 폐기하고 공유 근거 묶음에서 완전히 새 원고를 작성하세요. "
+                "직전 문장이나 문단을 유지·수정하는 방식으로 접근하지 마세요.",
+                distinct_blueprint,
+                f"동일하게 쓰지 말아야 할 네이버 H2 표현: {prohibited_heading_text}",
+            ]
+        else:
+            previous_projection = json.dumps(
+                {
+                    "title": str(rewrite.get("title") or ""),
+                    "content": str(rewrite.get("content") or ""),
+                },
+                ensure_ascii=False,
+            )
+            for claim_id, alias in claim_alias_by_id.items():
+                previous_projection = previous_projection.replace(f"〔C:{claim_id}〕", f"[[{alias}]]")
+            repair_instructions = [
+                "아래 직전 생성 결과를 기준으로 지적된 문제만 고쳐 완전한 JSON 원고를 다시 출력하세요. "
+                "통과한 문단과 Claim은 유지하고 새 사실은 추가하지 마세요.",
+                f"직전 생성 결과:\n{previous_projection}",
+            ]
         if "missing_title" in issue_codes:
             repair_instructions.append("title 필드에 네이버 제목과 문장 구조가 다른 완전한 한국어 제목을 넣으세요.")
         if "content_too_short" in issue_codes:
@@ -20496,10 +20533,10 @@ def request_tistory_platform_rewrite(
             repair_instructions.append(
                 f"FAQ는 정확히 {faq_count}개만 남기세요. 0개이면 FAQ 제목과 모든 Q&A 문단을 제거하세요."
             )
-        if "too_similar" in issue_codes:
+        if "too_similar" in issue_codes and distinct_blueprint not in repair_instructions:
             repair_instructions.append(distinct_blueprint)
         extra_instruction = "\n".join(repair_instructions)
-        temperature = 0.7 if "too_similar" in issue_codes else 0.6
+        temperature = 0.8 if "too_similar" in issue_codes else 0.6
 
     final_validation = rewrite.get("validation") if isinstance(rewrite.get("validation"), dict) else {}
     final_issues = [str(item) for item in (final_validation.get("issueCodes") or []) if str(item)]

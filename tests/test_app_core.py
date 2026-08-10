@@ -8470,6 +8470,133 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "provider_unavailable"):
                 app.request_tistory_platform_rewrite(draft, draft["documentV3"])
 
+    def test_claimless_tistory_rewrite_uses_evidence_brief_not_naver_body(self) -> None:
+        draft = self._draft()
+        naver_only_sentence = "NAVER_ONLY_BODY_SENTINEL 문장은 티스토리 입력으로 전달하면 안 됩니다."
+        draft.update({
+            "keyword": "여름철 건강",
+            "intent": "정보형",
+            "title": "여름철 건강수칙, 에어컨과 선풍기 중 더 나은 선택은?",
+            "content": f"## 네이버에서만 쓴 소제목\n{naver_only_sentence}",
+            "annotatedContent": f"## 네이버에서만 쓴 소제목\n{naver_only_sentence}",
+            "claimSpecs": [],
+            "articlePlan": {"faqCount": 0},
+            "sources": [{
+                "title": "질병관리청 여름철 건강 안내",
+                "url": "https://example.go.kr/summer-health",
+                "summary": "여름철 에어컨과 선풍기 사용 시 실내 환경과 환기 상태를 확인하는 생활 수칙입니다.",
+                "excerpt": "여름철 에어컨과 선풍기 사용 시 실내 환경과 환기 상태를 확인하는 생활 수칙입니다.",
+                "type": "official",
+                "official": True,
+                "accessStatus": "success",
+                "freshness": "current",
+            }],
+        })
+        draft["documentV3"] = {
+            "title": draft["title"],
+            "blocks": [{
+                "type": "heading", "level": 2,
+                "text": "네이버에서만 쓴 소제목",
+            }],
+        }
+        independent_content = (
+            ("더운 밤에는 냉방 기기 하나만 고르기보다 방의 상태를 먼저 살펴볼 필요가 있습니다. " * 18)
+            + "\n\n"
+            + ("온도와 습도, 공기 흐름을 나누어 보면 자신에게 맞는 선택 기준이 또렷해집니다. " * 18)
+            + "\n\n## 실내 조건부터 나누어 보기\n"
+            + ("공식 안내에서 확인한 환기와 실내 환경 기준을 생활 조건에 맞춰 차례로 점검합니다. " * 50)
+        )
+        response = {
+            "choices": [{"message": {"content": json.dumps({
+                "title": "더운 밤의 냉방 도구를 고르는 실내 환경 기준",
+                "content": independent_content,
+            }, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 40},
+        }
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False),
+            patch.object(app, "_json_request_with_transient_retries", return_value=response) as request,
+        ):
+            rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+        request_body = json.loads(request.call_args.args[0].data.decode("utf-8"))
+        prompt = request_body["messages"][1]["content"]
+        self.assertEqual(request.call_count, 1)
+        self.assertIn("공유 근거 자료", prompt)
+        self.assertIn("질병관리청 여름철 건강 안내", prompt)
+        self.assertNotIn(naver_only_sentence, prompt)
+        self.assertNotIn("네이버 승인 원고:", prompt)
+        self.assertTrue(rewrite["validation"]["passed"])
+        self.assertLess(rewrite["similarity"], app.PLATFORM_BODY_SIMILARITY_LIMIT)
+
+    def test_tistory_similarity_retry_discards_previous_projection(self) -> None:
+        parent_sentence = "네이버 원고 전용 문장을 그대로 반복하는 첫 번째 실패 결과입니다."
+        parent_content = (
+            (parent_sentence + " " * 2) * 25
+            + "\n\n"
+            + ("두 번째 도입도 네이버 문장 구조를 유지합니다. " * 25)
+            + "\n\n## 네이버 냉방 선택 기준\n"
+            + ("온도와 공기 흐름을 같은 순서로 설명합니다. " * 45)
+        )
+        independent_content = (
+            ("잠들기 전에는 현재 방의 열기와 습도를 따로 기록해 보는 것이 출발점입니다. " * 22)
+            + "\n\n"
+            + ("기기의 이름보다 사용 시간과 환기 계획을 먼저 세우면 선택 기준이 달라집니다. " * 22)
+            + "\n\n## 밤의 환경을 먼저 기록하기\n"
+            + ("공식 생활 수칙에서 확인한 항목을 침실 조건에 맞춰 새로운 순서로 점검합니다. " * 40)
+        )
+        draft = self._draft()
+        draft.update({
+            "keyword": "여름철 건강",
+            "intent": "정보형",
+            "title": "여름철 건강수칙, 에어컨과 선풍기 중 더 나은 선택은?",
+            "content": parent_content,
+            "annotatedContent": parent_content,
+            "claimSpecs": [],
+            "articlePlan": {"faqCount": 0},
+            "sources": [{
+                "title": "여름철 냉방과 환기 공식 안내",
+                "url": "https://example.go.kr/summer-air",
+                "summary": "에어컨과 선풍기 사용 시 실내 온도와 환기 상태를 함께 확인합니다.",
+                "excerpt": "에어컨과 선풍기 사용 시 실내 온도와 환기 상태를 함께 확인합니다.",
+                "type": "official", "official": True,
+                "freshness": "current", "accessStatus": "success",
+            }],
+        })
+        draft["documentV3"] = {
+            "title": draft["title"],
+            "blocks": [{"type": "heading", "level": 2, "text": "네이버 냉방 선택 기준"}],
+        }
+        responses = [
+            {
+                "choices": [{"message": {"content": json.dumps({
+                    "title": "네이버와 같은 첫 결과",
+                    "content": parent_content,
+                }, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20},
+            },
+            {
+                "choices": [{"message": {"content": json.dumps({
+                    "title": "더운 밤의 실내 환경 기록 순서",
+                    "content": independent_content,
+                }, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 20},
+            },
+        ]
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False),
+            patch.object(app, "_json_request_with_transient_retries", side_effect=responses) as request,
+        ):
+            rewrite = app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+        second_body = json.loads(request.call_args_list[1].args[0].data.decode("utf-8"))
+        second_prompt = second_body["messages"][1]["content"]
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("직전 생성 결과는 폐기", second_prompt)
+        self.assertNotIn(parent_sentence, second_prompt)
+        self.assertTrue(rewrite["validation"]["passed"])
+        self.assertLess(rewrite["similarity"], app.PLATFORM_BODY_SIMILARITY_LIMIT)
+
     def test_tistory_rewrite_repairs_incomplete_first_projection_and_sums_usage(self) -> None:
         draft = self._draft()
         claim_id = draft["claimSpecs"][0]["claimId"]
