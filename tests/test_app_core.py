@@ -5073,6 +5073,44 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
         self.assertIn("고위험 원고의 ClaimSpec 근거 계약이 생성되지 않았습니다", blockers)
 
+    def test_general_summer_health_keeps_source_review_without_claim_contract(self) -> None:
+        draft = {
+            "keyword": "여름철 건강",
+            "intent": "정보형",
+            "title": "여름철 건강수칙, 에어컨과 선풍기 중 더 나은 선택은?",
+            "content": (
+                "## 냉방 원리 차이\n"
+                "에어컨은 실내 온도를 조절하고 선풍기는 공기 흐름을 만드는 데 활용됩니다.\n\n"
+                "## 사용 시 확인\n"
+                "건조함과 환기 상태를 확인하고 자신의 수면 환경에 맞춰 선택하세요."
+            ),
+            "annotatedContent": (
+                "## 냉방 원리 차이\n"
+                "에어컨은 실내 온도를 조절하고 선풍기는 공기 흐름을 만드는 데 활용됩니다.\n\n"
+                "## 사용 시 확인\n"
+                "건조함과 환기 상태를 확인하고 자신의 수면 환경에 맞춰 선택하세요."
+            ),
+            "claimSpecs": [],
+            "sources": [{
+                "type": "official", "official": True,
+                "collectionProvider": "KDCA",
+                "title": "질병관리청 건강정보",
+                "url": "https://health.kdca.go.kr/",
+                "summary": "여름철 건강수칙과 실내 환경 관리 정보를 안내합니다.",
+                "excerpt": "여름철 건강수칙과 실내 환경 관리 정보를 안내합니다.",
+            }],
+        }
+
+        self.assertTrue(app.is_ymyl_topic(
+            draft["keyword"], draft["intent"], draft["content"],
+        ))
+        self.assertFalse(app.requires_explicit_claim_contract(draft))
+        self.assertEqual(app.research_generation_blockers(
+            draft["keyword"], draft["intent"], draft["sources"],
+        ), [])
+        self.assertEqual(app.ymyl_claim_contract_blockers(draft), [])
+        self.assertEqual(app.draft_evidence_generation_blockers(draft), [])
+
     def test_ymyl_claim_contract_guard_allows_linked_specs(self) -> None:
         draft = {
             "keyword": "타이레놀",
@@ -8414,6 +8452,23 @@ class CanonicalPlatformRendererTests(unittest.TestCase):
         draft["annotatedContent"] = draft["content"]
         with self.assertRaisesRegex(ValueError, "claim_contract_unavailable"):
             app.request_tistory_platform_rewrite(draft, draft["documentV3"])
+
+    def test_general_summer_health_rewrite_reaches_provider_without_claim_contract(self) -> None:
+        draft = self._draft()
+        draft.update({
+            "keyword": "여름철 건강",
+            "intent": "정보형",
+            "title": "여름철 건강수칙, 에어컨과 선풍기 중 더 나은 선택은?",
+            "content": "## 냉방 선택\n실내 환경과 환기 상태를 확인해 선택합니다.",
+            "annotatedContent": "## 냉방 선택\n실내 환경과 환기 상태를 확인해 선택합니다.",
+            "claimSpecs": [],
+        })
+        with patch.dict(os.environ, {
+            "DEEPSEEK_API_KEY": "",
+            "BLOGFLOW_DEEPSEEK_API_KEY": "",
+        }, clear=False):
+            with self.assertRaisesRegex(ValueError, "provider_unavailable"):
+                app.request_tistory_platform_rewrite(draft, draft["documentV3"])
 
     def test_tistory_rewrite_repairs_incomplete_first_projection_and_sums_usage(self) -> None:
         draft = self._draft()

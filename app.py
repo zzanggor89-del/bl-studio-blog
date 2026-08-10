@@ -63,6 +63,7 @@ from pipeline_v2 import (
     repair_article_document,
     render_document_markdown,
     render_platform_document,
+    split_claim_candidates,
     stable_id,
     strip_claim_markers,
     verify_render_manifest,
@@ -110,7 +111,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.87"
+APP_VERSION = "1.8.88"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -17012,18 +17013,68 @@ def draft_generation_blockers(draft: dict[str, Any]) -> list[str]:
     return unique(issues)
 
 
+EXPLICIT_CLAIM_CONTRACT_TYPES = {
+    "diagnosis", "treatment", "eligibility", "legal_obligation",
+    "policy_deadline", "current_market_value", "return_forecast",
+}
+
+REGULATED_PRODUCT_CLAIM_TYPES = {
+    "dosage", "side_effect", "efficacy", "risk_reduction",
+}
+
+REGULATED_PRODUCT_TERMS = (
+    "의약품", "약품", "복용", "투여", "캡슐", "연고",
+    "화장품", "선크림", "선스크린", "자외선차단제", "spf",
+    "로션", "크림", "세럼", "에센스",
+)
+
+
+def requires_explicit_claim_contract(draft: dict[str, Any]) -> bool:
+    """Return whether a draft needs ClaimSpec markers before execution.
+
+    ``is_ymyl_topic`` deliberately casts a wide net so ordinary health and
+    safety articles receive stronger source review. That broad editorial flag
+    must not imply that every article containing words such as ``건강`` needs
+    a medicine-style ClaimSpec contract. Explicit contracts are reserved for
+    regulated products and concrete high-impact claims.
+    """
+    keyword = str(draft.get("keyword") or "")
+    title = str(draft.get("title") or "")
+    content = str(draft.get("annotatedContent") or draft.get("content") or "")
+    sources = [item for item in (draft.get("sources") or []) if isinstance(item, dict)]
+    topic = re.sub(r"\s+", " ", f"{keyword} {title}").strip()
+    if looks_like_drug_topic(topic) or any(is_mfds_drug_source(item) for item in sources):
+        return True
+
+    claim_candidates = split_claim_candidates(content)
+    if title:
+        claim_candidates.append(title)
+    claim_types = {
+        classify_claim(re.sub(r"〔C:[^〕]+〕", "", sentence))
+        for sentence in claim_candidates
+    }
+    if claim_types.intersection(EXPLICIT_CLAIM_CONTRACT_TYPES):
+        return True
+
+    regulated_product_topic = any(
+        term in re.sub(r"\s+", "", topic).lower()
+        for term in REGULATED_PRODUCT_TERMS
+    )
+    return bool(
+        regulated_product_topic
+        and claim_types.intersection(REGULATED_PRODUCT_CLAIM_TYPES)
+    )
+
+
 def ymyl_claim_contract_blockers(draft: dict[str, Any]) -> list[str]:
     """Return only a missing/broken high-risk ClaimSpec contract.
 
     Individual disputed claims remain reviewable. This guard is narrower: a
-    medical/financial/safety draft with no usable ClaimSpec linkage at all is
-    not a valid input for a platform rewrite or a paid image execution.
+    regulated-product or concrete high-impact draft with no usable ClaimSpec
+    linkage at all is not a valid input for a platform rewrite or a paid image
+    execution.
     """
-    keyword = str(draft.get("keyword") or "")
-    intent = str(draft.get("intent") or "")
-    content = str(draft.get("content") or "")
-    sources = [item for item in (draft.get("sources") or []) if isinstance(item, dict)]
-    if not should_repair_draft_evidence(keyword, intent, content, sources):
+    if not requires_explicit_claim_contract(draft):
         return []
     annotated = str(draft.get("annotatedContent") or "")
     claim_specs = [
@@ -17050,7 +17101,10 @@ def draft_evidence_generation_blockers(draft: dict[str, Any]) -> list[str]:
         item for item in (draft.get("sources") or [])
         if isinstance(item, dict) and not item.get("isFallback")
     ]
-    if not should_repair_draft_evidence(keyword, intent, content, sources):
+    if not (
+        should_repair_draft_evidence(keyword, intent, content, sources)
+        or requires_explicit_claim_contract(draft)
+    ):
         return []
     issues = research_generation_blockers(keyword, intent, sources)
     issues.extend(ymyl_claim_contract_blockers(draft))
@@ -20115,7 +20169,7 @@ def request_tistory_platform_rewrite(
     parent_title = str(canonical_document.get("title") or draft.get("title") or "").strip()
     parent_content = str(draft.get("annotatedContent") or draft.get("content") or "").strip()
     claim_ids = unique(re.findall(r"〔C:([^〕]+)〕", parent_content))
-    if is_ymyl_topic(str(draft.get("keyword") or ""), str(draft.get("intent") or ""), parent_content) and not claim_ids:
+    if requires_explicit_claim_contract(draft) and not claim_ids:
         raise ValueError("tistory_independent_rewrite_claim_contract_unavailable")
     api_key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
     if not api_key:
