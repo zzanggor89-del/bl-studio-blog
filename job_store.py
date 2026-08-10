@@ -358,6 +358,27 @@ class JobStore:
                     FOREIGN KEY(article_id, manifest_revision_hash)
                         REFERENCES image_manifest_revisions(article_id, manifest_revision_hash) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS publish_packages (
+                    article_id TEXT NOT NULL,
+                    platform TEXT NOT NULL CHECK(platform IN ('naver','tistory')),
+                    document_revision_hash TEXT NOT NULL,
+                    manifest_revision_hash TEXT NOT NULL,
+                    settings_hash TEXT NOT NULL,
+                    package_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(
+                        article_id, platform, document_revision_hash,
+                        manifest_revision_hash, settings_hash
+                    ),
+                    FOREIGN KEY(article_id, manifest_revision_hash)
+                        REFERENCES image_manifest_revisions(article_id, manifest_revision_hash)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_publish_package_hash
+                    ON publish_packages(package_hash);
+                CREATE INDEX IF NOT EXISTS idx_publish_packages_article
+                    ON publish_packages(article_id, platform, updated_at DESC);
                 CREATE TABLE IF NOT EXISTS outbox_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_key TEXT NOT NULL UNIQUE,
@@ -1123,6 +1144,86 @@ class JobStore:
             "assets": [_decode(row["payload_json"], {}) for row in asset_rows],
             "placements": placements,
         }
+
+    def image_assets_by_ids(self, article_id: str, asset_ids: Iterable[str]) -> list[dict[str, Any]]:
+        identifiers = list(dict.fromkeys(
+            str(item).strip() for item in asset_ids if str(item).strip()
+        ))
+        if not identifiers:
+            return []
+        placeholders = ",".join("?" for _ in identifiers)
+        with self._lock, self._session() as connection:
+            rows = connection.execute(
+                f"""SELECT asset_id, payload_json FROM image_assets
+                WHERE article_id=? AND asset_id IN ({placeholders})""",
+                [str(article_id), *identifiers],
+            ).fetchall()
+        by_id = {
+            str(row["asset_id"]): _decode(row["payload_json"], {}) for row in rows
+        }
+        return [by_id[item] for item in identifiers if item in by_id]
+
+    def save_publish_package(self, package: dict[str, Any]) -> dict[str, Any]:
+        """Persist one immutable editor hand-off package.
+
+        A package is addressed by the approved document revision, active image
+        manifest revision and normalized platform settings. Reopening an editor
+        must read this snapshot instead of rebuilding or activating manifests.
+        """
+        article_id = str(package.get("articleId") or "").strip()
+        platform = "tistory" if str(package.get("platform") or "").lower() == "tistory" else "naver"
+        document_hash = str(package.get("revisionHash") or "").strip()
+        manifest_hash = str(package.get("manifestRevisionId") or "").strip()
+        settings_hash = str(package.get("settingsHash") or "").strip()
+        package_hash = str(package.get("packageHash") or "").strip()
+        if not all((article_id, document_hash, manifest_hash, settings_hash, package_hash)):
+            raise ValueError("publish package identity is incomplete")
+        now = _now_iso()
+        payload = _json(package)
+        with self._lock, self._session() as connection:
+            existing = connection.execute(
+                """SELECT package_hash, payload_json FROM publish_packages
+                WHERE article_id=? AND platform=? AND document_revision_hash=?
+                AND manifest_revision_hash=? AND settings_hash=?""",
+                (article_id, platform, document_hash, manifest_hash, settings_hash),
+            ).fetchone()
+            if existing:
+                if str(existing["package_hash"] or "") != package_hash or str(existing["payload_json"] or "") != payload:
+                    raise ValueError("immutable publish package conflict")
+                return _decode(existing["payload_json"], {})
+            connection.execute(
+                """INSERT INTO publish_packages(
+                    article_id, platform, document_revision_hash,
+                    manifest_revision_hash, settings_hash, package_hash,
+                    payload_json, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    article_id, platform, document_hash, manifest_hash,
+                    settings_hash, package_hash, payload, now, now,
+                ),
+            )
+        return dict(package)
+
+    def publish_package(
+        self,
+        article_id: str,
+        platform: str,
+        document_revision_hash: str,
+        manifest_revision_hash: str,
+        settings_hash: str,
+    ) -> dict[str, Any]:
+        platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                """SELECT payload_json FROM publish_packages
+                WHERE article_id=? AND platform=? AND document_revision_hash=?
+                AND manifest_revision_hash=? AND settings_hash=?""",
+                (
+                    str(article_id), platform, str(document_revision_hash),
+                    str(manifest_revision_hash), str(settings_hash),
+                ),
+            ).fetchone()
+        return _decode(row["payload_json"], {}) if row else {}
 
     # ------------------------------------------------------------------
     # Immutable image revisions, active pointer, render execution, outbox

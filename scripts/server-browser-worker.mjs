@@ -25,6 +25,7 @@ const TRANSFER_FILE = ROLE_DEFINITION && ROLE_KIND === 'editor'
   : join(DATA, 'editor-transfer.json');
 const CONFIG_FILE = join(DATA, 'config.json');
 const PROFILE_ROOT = join(DATA, 'server-browser-profiles');
+const FORENSIC_ROOT = join(DATA, 'editor-forensics');
 const ENGAGE_SCRIPTS_FILE = join(ROOT, 'engage_scripts.py');
 const DISPLAY = process.env.DISPLAY || ':99';
 const API_ROOT = `http://127.0.0.1:${process.env.BLOGFLOW_PORT || '8777'}`;
@@ -109,6 +110,7 @@ async function platformDefinition(platform) {
     return {
       profileKey: `tistory-${hashIdentity('tistory', host || 'default')}${ROLE_DEFINITION ? `-${ROLE}` : ''}`,
       url: host ? `https://${host}/manage/newpost` : 'https://www.tistory.com/',
+      resetUrl: host ? `https://${host}/manage` : 'https://www.tistory.com/',
     };
   }
   const raw = String(config?.account?.blogId || config?.account?.blogUrl || '').trim();
@@ -121,6 +123,7 @@ async function platformDefinition(platform) {
     url: blogId
       ? `https://blog.naver.com/PostWriteForm.naver?blogId=${encodeURIComponent(blogId)}`
       : 'https://blog.naver.com/PostWriteForm.naver',
+    resetUrl: blogId ? `https://blog.naver.com/${encodeURIComponent(blogId)}` : 'https://blog.naver.com/',
   };
 }
 
@@ -173,7 +176,9 @@ async function ensurePage(platform) {
   });
   context.setDefaultTimeout(15_000);
   context.setDefaultNavigationTimeout(45_000);
-  context.on('page', (page) => page.on('dialog', (dialog) => dialog.dismiss().catch(() => {})));
+  context.on('page', (openedPage) => openedPage.on('dialog', (dialog) => (
+    dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+  ).catch(() => {})));
   context.on('close', () => {
     if (contexts.get(platform)?.context === context) {
       contexts.delete(platform);
@@ -188,6 +193,9 @@ async function ensurePage(platform) {
     }
   });
   const page = context.pages()[0] || await context.newPage();
+  page.on('dialog', (dialog) => (
+    dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+  ).catch(() => {}));
   contexts.set(platform, {context, profileKey: definition.profileKey, editorPage: page, engagePage: null});
   return {page, definition};
 }
@@ -770,7 +778,7 @@ async function pollEngagement(platform) {
   };
 }
 
-async function reportProgress(transfer, stage, stageLabel, progress, error = '') {
+async function reportProgress(transfer, stage, stageLabel, progress, error = '', details = {}) {
   const payload = {
     jobId: String(transfer?.jobId || ''),
     draftId: String(transfer?.draftId || ''),
@@ -784,6 +792,9 @@ async function reportProgress(transfer, stage, stageLabel, progress, error = '')
     error,
     imageCount: Array.isArray(transfer?.images) ? transfer.images.length : 0,
     revisionHash: String(transfer?.revisionHash || ''),
+    manifestRevisionId: String(transfer?.manifestRevisionId || ''),
+    publishPackageHash: String(transfer?.publishPackageHash || ''),
+    ...details,
   };
   try {
     await fetch(`${API_ROOT}/api/jobs/progress`, {
@@ -794,6 +805,68 @@ async function reportProgress(transfer, stage, stageLabel, progress, error = '')
   } catch (errorValue) {
     console.error('[server-browser] progress report failed:', errorValue.message);
   }
+}
+
+function classifyEditorFailure(errorValue) {
+  const message = String(errorValue?.message || errorValue || '');
+  if (/로그인|login_required|nid\.naver|auth\/login/i.test(message)) return {code: 'LOGIN_REQUIRED', retryable: false};
+  if (/captcha|자동입력 방지/i.test(message)) return {code: 'CAPTCHA_REQUIRED', retryable: false};
+  if (/기존 내용|existing/i.test(message)) return {code: 'EDITOR_NOT_CLEAN', retryable: true};
+  if (/입력 영역|target|editor|에디터|selector|버튼을 찾지/i.test(message)) return {code: 'EDITOR_DOM_UNAVAILABLE', retryable: true};
+  if (/업로드|이미지|사진|대표 이미지/i.test(message)) return {code: 'MEDIA_VERIFICATION_FAILED', retryable: true};
+  if (/본문 입력 확인|제목 입력 확인|계약 검증/i.test(message)) return {code: 'CONTENT_VERIFICATION_FAILED', retryable: true};
+  return {code: 'EDITOR_RUNTIME_FAILED', retryable: true};
+}
+
+async function captureEditorFailure(page, platform, transfer, stage, errorValue, attempt) {
+  const stamp = `${Date.now()}-${String(transfer?.draftId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36)}`;
+  await mkdir(FORENSIC_ROOT, {recursive: true, mode: 0o700});
+  const screenshotPath = join(FORENSIC_ROOT, `${platform}-${stamp}.png`);
+  const metadataPath = join(FORENSIC_ROOT, `${platform}-${stamp}.json`);
+  const classification = classifyEditorFailure(errorValue);
+  const snapshot = await page.evaluate((platformValue) => {
+    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    if (platformValue === 'tistory') {
+      const editor = window.tinymce?.get?.('editor-tistory') || window.tinymce?.activeEditor;
+      const body = editor?.getBody?.();
+      return {
+        titlePresent: Boolean(document.querySelector('#post-title-inp, textarea[placeholder*="제목"], input[placeholder*="제목"]')),
+        bodyPresent: Boolean(body),
+        bodyLength: normalize(body?.innerText || body?.textContent).length,
+        imageCount: body?.querySelectorAll('figure[data-ke-type="image"], figure.imageblock').length || 0,
+        markerCount: body?.querySelectorAll('.blogflow-image-marker, [data-blogflow-upload-caret]').length || 0,
+      };
+    }
+    const bodyNodes = [...document.querySelectorAll('.se-section-text .se-text-paragraph, .se-body .se-text-paragraph')]
+      .filter((item) => item.offsetParent);
+    return {
+      titlePresent: Boolean(document.querySelector('.se-section-documentTitle, .se-documentTitle')),
+      bodyPresent: bodyNodes.length > 0,
+      bodyLength: normalize(bodyNodes.map((item) => item.innerText || item.textContent).join(' ')).length,
+      imageCount: document.querySelectorAll('.se-component.se-image').length,
+      markerCount: 0,
+    };
+  }, platform).catch(() => ({}));
+  await page.screenshot({path: screenshotPath, fullPage: false}).catch(() => {});
+  const record = {
+    createdAt: now(),
+    platform,
+    role: ROLE,
+    stage,
+    attempt,
+    errorCode: classification.code,
+    error: String(errorValue?.message || errorValue || '').slice(0, 500),
+    url: String(page.url() || ''),
+    draftId: String(transfer?.draftId || ''),
+    revisionHash: String(transfer?.revisionHash || ''),
+    manifestRevisionId: String(transfer?.manifestRevisionId || ''),
+    publishPackageHash: String(transfer?.publishPackageHash || ''),
+    expected: transfer?.expected || {},
+    snapshot,
+    screenshot: basename(screenshotPath),
+  };
+  await writeJson(metadataPath, record).catch(() => {});
+  return {...classification, forensicFile: basename(metadataPath), snapshot};
 }
 
 async function editorState(page, platform) {
@@ -836,6 +909,29 @@ async function waitForEditor(page, platform) {
   return {editor: false};
 }
 
+async function resetEditorCycle(page, platform, definition) {
+  setPlatformState(platform, {
+    state: 'resetting',
+    message: '이전 편집기 상태를 정리하는 중',
+    url: page.url(),
+  });
+  await saveState();
+  await page.goto(definition.resetUrl, {waitUntil: 'domcontentloaded', timeout: 30_000}).catch(() => {});
+  await page.reload({waitUntil: 'domcontentloaded', timeout: 30_000}).catch(() => {});
+  await page.goto(definition.url, {waitUntil: 'domcontentloaded', timeout: 45_000});
+  await page.bringToFront();
+  return waitForEditor(page, platform);
+}
+
+async function recoverEditorSession(page, platform, definition) {
+  let status = await waitForEditor(page, platform);
+  if (status.editor) return status;
+  if (isLoginPage(platform, page.url())) return {...status, loginRequired: true};
+  await page.goto(definition.url, {waitUntil: 'domcontentloaded', timeout: 45_000}).catch(() => {});
+  status = await waitForEditor(page, platform);
+  return {...status, loginRequired: !status.editor && isLoginPage(platform, page.url())};
+}
+
 function isLoginPage(platform, urlValue) {
   const url = String(urlValue || '');
   return platform === 'tistory'
@@ -870,9 +966,12 @@ function transferImages(transfer) {
     .sort((left, right) => Number(right.representative) - Number(left.representative));
 }
 
-async function injectTistory(page, transfer) {
-  await reportProgress(transfer, 'editor_body', '티스토리 제목·본문 입력 중', 89);
-  const result = await page.evaluate(({titleValue, htmlValue, tags}) => {
+async function setTistoryEditorContent(page, transfer) {
+  return page.evaluate(({titleValue, htmlValue, tags, minimumBodyLength}) => {
+    const normalize = (value) => String(value || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     const title = document.querySelector('#post-title-inp, textarea[placeholder*="제목"], input[placeholder*="제목"]');
     const frame = [...document.querySelectorAll('iframe')].find((item) => {
       try {
@@ -884,34 +983,89 @@ async function injectTistory(page, transfer) {
     const body = frame?.contentDocument?.body
       || document.querySelector('[contenteditable="true"][role="textbox"], .ProseMirror[contenteditable="true"]');
     if (!title || !body) return {ok: false, reason: 'target'};
-    if (String(body.innerText || body.textContent || '').replace(/\s+/g, ' ').trim()) {
-      return {ok: false, reason: 'existing'};
+    const existingLength = normalize(body.innerText || body.textContent).length;
+    if (existingLength) {
+      const existingEditor = window.tinymce?.get?.('editor-tistory') || window.tinymce?.activeEditor;
+      if (existingEditor?.getBody?.() === body) existingEditor.setContent('');
+      body.innerHTML = '';
+      body.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'deleteContent'}));
+      body.dispatchEvent(new Event('change', {bubbles: true}));
     }
     const parsed = new DOMParser().parseFromString(htmlValue, 'text/html');
     parsed.querySelector('h1')?.remove();
     parsed.querySelectorAll('.blogflow-image-marker').forEach((marker) => {
       marker.setAttribute('data-blogflow-tistory-anchor', '1');
-      // Empty spans are normalized away after each upload.
       marker.textContent = '\u200B';
     });
     const article = parsed.querySelector('article');
     const cleanHtml = article ? article.innerHTML : parsed.body.innerHTML;
-    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(title), 'value')?.set;
-    if (setter) setter.call(title, titleValue);
+    const expectedTextLength = normalize(parsed.body.innerText || parsed.body.textContent).length;
+    const requiredLength = Math.max(
+      120,
+      Number(minimumBodyLength || 0),
+      Math.floor(expectedTextLength * 0.72),
+    );
+    const titleSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(title), 'value')?.set;
+    if (titleSetter) titleSetter.call(title, titleValue);
     else title.value = titleValue;
     title.dispatchEvent(new Event('input', {bubbles: true}));
     title.dispatchEvent(new Event('change', {bubbles: true}));
-    const tiny = window.tinymce?.activeEditor;
-    if (tiny && tiny.getBody?.() === body) {
-      tiny.setContent(cleanHtml);
-      tiny.fire('input');
-      tiny.fire('change');
-      tiny.save?.();
-    } else {
-      body.innerHTML = cleanHtml;
+
+    const dispatchChanges = () => {
       body.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'}));
       body.dispatchEvent(new Event('change', {bubbles: true}));
+    };
+    const verify = (method) => {
+      const bodyLength = normalize(body.innerText || body.textContent).length;
+      return {
+        ok: normalize(title.value) === normalize(titleValue) && bodyLength >= requiredLength,
+        method,
+        bodyLength,
+        expectedTextLength,
+        requiredLength,
+      };
+    };
+    const attempts = [
+      ['tinymce_api', () => {
+        const tiny = window.tinymce?.get?.('editor-tistory') || window.tinymce?.activeEditor;
+        if (!tiny || tiny.getBody?.() !== body) return false;
+        tiny.setContent(cleanHtml);
+        tiny.fire('input');
+        tiny.fire('change');
+        tiny.save?.();
+        return true;
+      }],
+      ['dom_innerhtml', () => {
+        body.innerHTML = cleanHtml;
+        dispatchChanges();
+        return true;
+      }],
+      ['exec_command_html', () => {
+        body.innerHTML = '';
+        body.focus();
+        const selection = frame?.contentWindow?.getSelection?.() || window.getSelection();
+        const range = (frame?.contentDocument || document).createRange();
+        range.selectNodeContents(body);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const inserted = (frame?.contentDocument || document).execCommand?.('insertHTML', false, cleanHtml);
+        dispatchChanges();
+        return inserted !== false;
+      }],
+    ];
+    let outcome = {ok: false, reason: 'content_verification'};
+    for (const [method, apply] of attempts) {
+      try {
+        body.innerHTML = '';
+        if (!apply()) continue;
+        outcome = verify(method);
+        if (outcome.ok) break;
+      } catch (error) {
+        outcome = {ok: false, method, reason: String(error?.message || error)};
+      }
     }
+    if (!outcome.ok) return outcome;
     const tagInput = document.querySelector('#tagText, input[placeholder*="태그"], input[name*="tag" i], .tagText input, [class*="tag"] input');
     let tagsAdded = 0;
     if (tagInput) {
@@ -925,41 +1079,157 @@ async function injectTistory(page, transfer) {
         tagsAdded += 1;
       }
     }
-    return {
-      ok: true,
-      bodyLength: String(body.innerText || body.textContent || '').replace(/\s+/g, ' ').trim().length,
-      tagsAdded,
-    };
+    return {...outcome, tagsAdded, clearedExistingLength: existingLength};
   }, {
     titleValue: String(transfer.title || ''),
     htmlValue: String(transfer.html || ''),
     tags: Array.isArray(transfer.tags) ? transfer.tags.map(String) : [],
+    minimumBodyLength: Number(transfer?.expected?.minimumBodyTextLength || 0),
   });
-  if (!result.ok) throw new Error(result.reason === 'existing' ? '티스토리 본문에 기존 내용이 있습니다.' : '티스토리 입력 영역을 찾지 못했습니다.');
-  await reportProgress(transfer, 'editor_content', '티스토리 제목·본문 입력 확인 완료', 92);
+}
+
+async function verifyEditorPackageDom(page, platform, transfer) {
+  const observed = await page.evaluate((platformValue) => {
+    const normalize = (value) => String(value || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (platformValue === 'tistory') {
+      const editor = window.tinymce?.get?.('editor-tistory') || window.tinymce?.activeEditor;
+      const body = editor?.getBody?.();
+      const title = document.querySelector('#post-title-inp, textarea[placeholder*="제목"], input[placeholder*="제목"]');
+      return {
+        title: normalize(title?.value),
+        bodyLength: normalize(body?.innerText || body?.textContent).length,
+        imageCount: body?.querySelectorAll('figure[data-ke-type="image"], figure.imageblock').length || 0,
+        relatedLinkCount: body?.querySelectorAll('a[href]').length || 0,
+        relatedLinkUrls: [...(body?.querySelectorAll('a[href]') || [])].map((item) => String(item.href || '')).filter(Boolean),
+        faqQuestionCount: (normalize(body?.innerText || body?.textContent).match(/Q\d+\./g) || []).length,
+        markerCount: body?.querySelectorAll('.blogflow-image-marker, [data-blogflow-upload-caret]').length || 0,
+      };
+    }
+    const title = document.querySelector(
+      '.se-section-documentTitle .se-text-paragraph, .se-documentTitle .se-text-paragraph, '
+      + '.se-section-documentTitle [contenteditable="true"], .se-documentTitle [contenteditable="true"]',
+    );
+    const bodyNodes = [...document.querySelectorAll('.se-section-text .se-text-paragraph, .se-body .se-text-paragraph')]
+      .filter((item) => item.offsetParent);
+    const bodyText = normalize(bodyNodes.map((item) => item.innerText || item.textContent).join(' '));
+    return {
+      title: normalize(title?.innerText || title?.textContent),
+      bodyLength: bodyText.length,
+      imageCount: document.querySelectorAll('.se-component.se-image').length,
+      relatedLinkCount: document.querySelectorAll('.se-component.se-oglink').length,
+      relatedLinkUrls: [...document.querySelectorAll('.se-component.se-oglink a[href]')].map((item) => String(item.href || '')).filter(Boolean),
+      faqQuestionCount: (bodyText.match(/Q\d+\./g) || []).length,
+      markerCount: 0,
+    };
+  }, platform);
+  const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const expected = transfer?.expected || {};
+  const failures = [];
+  if (normalize(observed.title) !== normalize(transfer.title)) failures.push('title_mismatch');
+  if (Number(observed.bodyLength || 0) < Number(expected.minimumBodyTextLength || 0)) failures.push('body_too_short');
+  if (Number(observed.imageCount || 0) < Number(expected.totalImageCount || 0)) failures.push('images_missing');
+  if (Number(observed.relatedLinkCount || 0) < Number(expected.relatedLinkCount || 0)) failures.push('related_links_missing');
+  const canonicalUrl = (value) => {
+    try {
+      const parsed = new URL(String(value || ''));
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'blog.naver.com') {
+        const parts = parsed.pathname.split('/').filter(Boolean);
+        const blogId = parsed.searchParams.get('blogId') || parts[0] || '';
+        const logNo = parsed.searchParams.get('logNo') || parts.find((item) => /^\d+$/.test(item)) || '';
+        if (blogId && logNo) return `${host}/${blogId}/${logNo}`;
+      }
+      return `${host}${parsed.pathname.replace(/\/$/, '')}`;
+    } catch {
+      return String(value || '').replace(/\/$/, '');
+    }
+  };
+  const observedUrls = new Set((observed.relatedLinkUrls || []).map(canonicalUrl));
+  if ((expected.relatedLinkUrls || []).some((value) => !observedUrls.has(canonicalUrl(value)))) {
+    failures.push('related_link_identity_mismatch');
+  }
+  if (Number(observed.faqQuestionCount || 0) < Number(expected.faqQuestionCount || 0)) failures.push('faq_missing');
+  if (Number(observed.markerCount || 0) > 0) failures.push('image_markers_remaining');
+  return {passed: failures.length === 0, failures, observed, expected};
+}
+
+async function ensureTistoryCategory(page, categoryValue) {
+  const wanted = String(categoryValue || '').replace(/\s+/g, ' ').trim();
+  if (!wanted) return {required: false, selected: true, value: ''};
+  const opened = await page.evaluate((category) => {
+    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const button = document.querySelector('#category-btn, [role="combobox"]');
+    const current = normalize(button?.innerText || button?.textContent);
+    if (!button) return {found: false, selected: false, value: current};
+    if (current === category || current.startsWith(`${category} `)) {
+      return {found: true, selected: true, value: current};
+    }
+    button.click();
+    return {found: true, selected: false, value: current};
+  }, wanted);
+  if (!opened.found || opened.selected) return {required: true, ...opened};
+  await sleep(350);
+  return page.evaluate((category) => {
+    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const option = [...document.querySelectorAll('[role="option"], [id^="category-item-"]')]
+      .find((item) => normalize(item.innerText || item.textContent) === category && item.getClientRects().length);
+    if (!option) return {required: true, found: true, selected: false, value: ''};
+    option.click();
+    const button = document.querySelector('#category-btn, [role="combobox"]');
+    return {required: true, found: true, selected: true, value: normalize(button?.innerText || button?.textContent)};
+  }, wanted);
+}
+
+async function injectTistory(page, transfer) {
+  await reportProgress(transfer, 'editor_body', '티스토리 제목·본문 입력 중', 89);
+  const result = await setTistoryEditorContent(page, transfer);
+  if (!result.ok) {
+    if (result.reason === 'existing') throw new Error('티스토리 본문에 기존 내용이 있습니다.');
+    if (result.reason === 'target') throw new Error('티스토리 입력 영역을 찾지 못했습니다.');
+    throw new Error(
+      `티스토리 본문 입력 확인 실패 (${Number(result.bodyLength || 0)}/${Number(result.requiredLength || 0)}자 · ${result.method || 'all_methods'})`,
+    );
+  }
+  await reportProgress(
+    transfer,
+    'editor_content',
+    `티스토리 제목·본문 입력 확인 완료 · ${result.method}`,
+    92,
+    '',
+    {inputMethod: result.method, bodyLength: result.bodyLength},
+  );
   const images = transferImages(transfer);
   let uploaded = 0;
   for (const image of images) {
     const baseline = await tistoryImageCount(page);
-    const positioned = await positionTistoryCaret(page, image);
-    if (!positioned) throw new Error(`티스토리 이미지 위치를 찾지 못했습니다: ${basename(image.path)}`);
-    let chooser;
-    try {
-      await page.locator('#mceu_0-open').click();
-      const chooserPromise = page.waitForEvent('filechooser', {timeout: 5_000});
-      await page.locator('#attach-image').click();
-      chooser = await chooserPromise;
-    } catch {
-      const button = page.locator('button, [role="button"], label').filter({hasText: /사진|이미지|첨부/}).first();
-      const chooserPromise = page.waitForEvent('filechooser', {timeout: 5_000});
-      await button.click();
-      chooser = await chooserPromise;
-    }
-    await chooser.setFiles(image.path);
     let count = baseline;
-    for (let attempt = 0; attempt < 30 && count <= baseline; attempt += 1) {
-      await sleep(500);
-      count = await tistoryImageCount(page);
+    for (let uploadAttempt = 1; uploadAttempt <= 3 && count <= baseline; uploadAttempt += 1) {
+      const positioned = await positionTistoryCaret(page, image);
+      if (!positioned) throw new Error(`티스토리 이미지 위치를 찾지 못했습니다: ${basename(image.path)}`);
+      let chooser;
+      try {
+        await page.locator('#mceu_0-open').click();
+        const chooserPromise = page.waitForEvent('filechooser', {timeout: 5_000});
+        await page.locator('#attach-image').click();
+        chooser = await chooserPromise;
+      } catch {
+        const button = page.locator('button, [role="button"], label').filter({hasText: /사진|이미지|첨부/}).first();
+        const chooserPromise = page.waitForEvent('filechooser', {timeout: 5_000});
+        await button.click();
+        chooser = await chooserPromise;
+      }
+      await chooser.setFiles(image.path);
+      for (let verifyAttempt = 0; verifyAttempt < 30 && count <= baseline; verifyAttempt += 1) {
+        await sleep(500);
+        count = await tistoryImageCount(page);
+      }
+      if (count <= baseline && uploadAttempt < 3) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await sleep(700);
+      }
     }
     if (count <= baseline) throw new Error(`티스토리 이미지 업로드를 확인하지 못했습니다: ${basename(image.path)}`);
     uploaded += 1;
@@ -1017,6 +1287,14 @@ async function injectTistory(page, transfer) {
     if (!placement.anchored) {
       throw new Error(`티스토리 사진을 지정한 본문 위치로 배치하지 못했습니다: ${basename(image.path)}`);
     }
+    await reportProgress(
+      transfer,
+      'editor_images',
+      `티스토리 이미지 ${uploaded}/${images.length}장 업로드·위치 확인`,
+      92 + Math.min(3, Math.round((uploaded / Math.max(1, images.length)) * 3)),
+      '',
+      {uploadedImageCount: uploaded, expectedImageCount: images.length},
+    );
   }
   const representativeSelected = images.length
     ? await ensureTistoryRepresentative(page)
@@ -1189,13 +1467,43 @@ async function injectTistory(page, transfer) {
   if (crowdedImages.length) {
     throw new Error('티스토리 본문 이미지 사이에 문단이 없어 배치를 중단했습니다.');
   }
+  if (uploaded !== images.length || Number(layoutAudit?.imageCount || 0) < images.length) {
+    throw new Error(`티스토리 이미지 계약 검증 실패 (${uploaded}/${images.length}장 업로드)`);
+  }
+  if (images.some((item) => item.representative) && !representativeSelected) {
+    throw new Error('티스토리 대표 이미지 계약 검증 실패');
+  }
+  const category = await ensureTistoryCategory(page, transfer.category);
+  if (category.required && !category.selected) {
+    throw new Error(`티스토리 카테고리 '${String(transfer.category || '')}' 선택을 확인하지 못했습니다.`);
+  }
+  await reportProgress(
+    transfer,
+    'editor_media',
+    `티스토리 이미지 ${uploaded}장·대표사진 확인 완료`,
+    97,
+    '',
+    {uploadedImageCount: uploaded, representativeSelected, category},
+  );
+  const packageAudit = await verifyEditorPackageDom(page, 'tistory', transfer);
+  if (!packageAudit.passed) {
+    throw new Error(`티스토리 에디터 계약 검증 실패: ${packageAudit.failures.join(', ')}`);
+  }
+  await reportProgress(
+    transfer,
+    'metadata_ready',
+    '티스토리 제목·본문·이미지·FAQ·관련 글 계약 확인 완료',
+    99,
+    '',
+    {packageAudit},
+  );
   await reportProgress(
     transfer,
     'review_ready',
     `티스토리 입력 완료 · 이미지 ${uploaded}장 · 대표사진 ${representativeSelected ? '확인' : '없음'} · 사용자 검토 대기`,
     100,
   );
-  return {uploaded, bodyLength: result.bodyLength, layoutAudit, representativeSelected};
+  return {uploaded, bodyLength: result.bodyLength, layoutAudit, representativeSelected, packageAudit};
 }
 
 async function ensureTistoryRepresentative(page) {
@@ -1296,6 +1604,7 @@ async function positionTistoryCaret(page, image) {
     const onlyName = (value) => String(value || '').split(/[\\/]/).pop();
     const marker = [...body.querySelectorAll('.blogflow-image-marker')]
       .find((item) => onlyName(item.getAttribute('data-blogflow-file')) === fileName);
+    body.querySelectorAll(`[data-blogflow-upload-caret="${CSS.escape(fileName)}"]`).forEach((item) => item.remove());
     const heading = [...body.querySelectorAll('h2,h3,h4')]
       .find((item) => normalize(item.textContent) === normalize(targetText));
     const target = marker || (targetText === '__BLOGFLOW_TOP__' ? body.firstElementChild : null) || heading || body.lastElementChild;
@@ -1687,9 +1996,45 @@ async function injectNaver(page, transfer) {
     }
     imagePlacements.push({imageId, targetText: image.targetText});
     uploaded += 1;
+    await reportProgress(
+      transfer,
+      'editor_images',
+      `네이버 이미지 ${uploaded}/${images.length}장 업로드 확인`,
+      94 + Math.min(2, Math.round((uploaded / Math.max(1, images.length)) * 2)),
+      '',
+      {uploadedImageCount: uploaded, expectedImageCount: images.length},
+    );
     await sleep(1_000);
   }
   const layout = await inspectNaverImageLayout(page, imagePlacements);
+  if (uploaded !== images.length || Number(layout.anchored || 0) !== Number(layout.requested || 0)) {
+    throw new Error(
+      `네이버 이미지 위치 계약 검증 실패 (${layout.anchored || 0}/${layout.requested || images.length})`,
+    );
+  }
+  if (images.some((item) => item.representative) && !representativeSelected) {
+    throw new Error('네이버 대표 이미지 계약 검증 실패');
+  }
+  await reportProgress(
+    transfer,
+    'editor_media',
+    `네이버 이미지 ${uploaded}장·대표사진·AI 활용 표시 확인 완료`,
+    97,
+    '',
+    {uploadedImageCount: uploaded, representativeSelected, aiDisclosures},
+  );
+  const packageAudit = await verifyEditorPackageDom(page, 'naver', transfer);
+  if (!packageAudit.passed) {
+    throw new Error(`네이버 에디터 계약 검증 실패: ${packageAudit.failures.join(', ')}`);
+  }
+  await reportProgress(
+    transfer,
+    'metadata_ready',
+    '네이버 제목·본문·이미지·FAQ·관련 글 계약 확인 완료',
+    99,
+    '',
+    {packageAudit},
+  );
   await reportProgress(
     transfer,
     'review_ready',
@@ -1704,6 +2049,7 @@ async function injectNaver(page, transfer) {
     representativeSelected,
     ...formatting,
     ...layout,
+    packageAudit,
   };
 }
 
@@ -1939,16 +2285,22 @@ async function positionNaverCaret(page, targetText) {
 
 async function processCommand(command) {
   const platform = command.platform === 'tistory' ? 'tistory' : 'naver';
-  const {page, definition} = await ensurePage(platform);
+  let {page, definition} = await ensurePage(platform);
   setPlatformState(platform, {state: 'opening', message: '플랫폼 편집기를 여는 중', loggedIn: false});
   await saveState();
-  if (!page.url().includes(platform === 'tistory' ? '/manage/newpost' : 'blog.naver.com/PostWriteForm')) {
-    await page.goto(definition.url, {waitUntil: 'domcontentloaded'});
+  let status;
+  if (command.mode === 'session') {
+    if (!page.url().includes(platform === 'tistory' ? '/manage/newpost' : 'blog.naver.com/PostWriteForm')) {
+      await page.goto(definition.url, {waitUntil: 'domcontentloaded'});
+    } else {
+      await page.reload({waitUntil: 'domcontentloaded'}).catch(() => {});
+    }
+    await page.bringToFront();
+    status = await recoverEditorSession(page, platform, definition);
   } else {
-    await page.reload({waitUntil: 'domcontentloaded'}).catch(() => {});
+    status = await resetEditorCycle(page, platform, definition);
+    if (!status.editor) status = await recoverEditorSession(page, platform, definition);
   }
-  await page.bringToFront();
-  const status = await waitForEditor(page, platform);
   if (!status.editor) {
     setPlatformState(platform, {
       state: 'login_required',
@@ -1971,9 +2323,45 @@ async function processCommand(command) {
   if (!transfer || transfer.platform !== platform || !transfer.html) {
     throw new Error('현재 플랫폼에 전달할 초안 패키지가 없습니다.');
   }
-  const result = platform === 'tistory'
-    ? await injectTistory(page, transfer)
-    : await injectNaver(page, transfer);
+  let result;
+  let lastFailure = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      result = platform === 'tistory'
+        ? await injectTistory(page, transfer)
+        : await injectNaver(page, transfer);
+      lastFailure = null;
+      break;
+    } catch (error) {
+      lastFailure = error;
+      const diagnostics = await captureEditorFailure(
+        page, platform, transfer, 'editor_injection', error, attempt,
+      );
+      if (!diagnostics.retryable || attempt >= 2) {
+        error.errorCode = diagnostics.code;
+        error.forensicFile = diagnostics.forensicFile;
+        throw error;
+      }
+      await reportProgress(
+        transfer,
+        'editor_retrying',
+        `${platform === 'tistory' ? '티스토리' : '네이버'} 편집기 상태를 초기화하고 1회 재시도합니다.`,
+        93,
+        '',
+        {errorCode: diagnostics.code, forensicFile: diagnostics.forensicFile, retryAttempt: attempt},
+      );
+      if (page.isClosed()) {
+        ({page, definition} = await ensurePage(platform));
+      }
+      const recovered = await resetEditorCycle(page, platform, definition);
+      if (!recovered.editor) {
+        const recoveryError = new Error('편집기 초기화 후 입력 영역을 다시 열지 못했습니다.');
+        recoveryError.errorCode = isLoginPage(platform, page.url()) ? 'LOGIN_REQUIRED' : 'EDITOR_RECOVERY_FAILED';
+        throw recoveryError;
+      }
+    }
+  }
+  if (!result && lastFailure) throw lastFailure;
   setPlatformState(platform, {
     state: 'review_ready',
     loggedIn: true,
@@ -2002,12 +2390,30 @@ async function pollCommands() {
     } catch (error) {
       const platform = command.platform === 'tistory' ? 'tistory' : 'naver';
       const transfer = await readJson(TRANSFER_FILE, await readJson(join(DATA, 'editor-transfer.json'), {}));
+      const classification = classifyEditorFailure(error);
+      const errorCode = String(error.errorCode || classification.code);
       setPlatformState(platform, {
         state: 'error',
         message: error.message,
+        errorCode,
+        forensicFile: String(error.forensicFile || ''),
       });
-      await reportProgress(transfer, 'editor_failed', `서버 에디터 입력 실패: ${error.message}`, 100, error.message);
-      state.lastCommand = {...state.lastCommand, completedAt: now(), ok: false, error: error.message};
+      await reportProgress(
+        transfer,
+        'editor_failed',
+        `서버 에디터 입력 실패: ${error.message}`,
+        100,
+        error.message,
+        {errorCode, forensicFile: String(error.forensicFile || '')},
+      );
+      state.lastCommand = {
+        ...state.lastCommand,
+        completedAt: now(),
+        ok: false,
+        error: error.message,
+        errorCode,
+        forensicFile: String(error.forensicFile || ''),
+      };
       console.error(`[server-browser] ${platform}:`, error);
     }
     processed.add(command.id);

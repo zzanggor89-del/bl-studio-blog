@@ -1,7 +1,7 @@
 # Build information
 
 - 제품명: BL Studio
-- 빌드: 1.8.12
+- 빌드: 1.8.91
 - 서버: Python 표준 HTTP 서버, 포트 8777
 - 데스크톱 메인 UI: pywebview 6 / Microsoft Edge WebView2
 - 플랫폼 편집기: 데스크톱은 별도 PyQt6 WebEngine, VPS는 Xvfb·Playwright Chromium·인증된 noVNC를 사용하며 네이버·티스토리 계정별 영구 프로필 유지
@@ -17,9 +17,10 @@
 - 품질 게이트: 시의성·YMYL 주제의 날짜/본문이 확인된 공식 근거를 발행 전 검사하고, FAQ·원자 주장·이미지 sectionId를 구조화해 추적
 - 수치 검증: 공식자료 존재 여부가 아니라 주장별 허용 수치 토큰과 원문 일치 여부를 확인하고, 불일치 수치는 발행 전 제외
 - 문서 계약: ArticleDocument schema v3, 구조화 FAQ·표·인용·references, 주장별 evidenceIds/허용 수치/경고, 최신성 감사(freshnessAudit), 플랫폼별 독립 outline
-- 에디터 전송: sectionId 이미지 배치 매니페스트를 기준으로 적합도 미달·재생성 필요 이미지는 실전송에서 제외
+- 에디터 전송: 승인 문서 revision·활성 이미지 manifest·플랫폼 설정별 불변 PublishPackage를 저장하고, 에디터를 다시 열 때 문서나 manifest를 재생성·재활성화하지 않음
+- 에디터 복구: 플랫폼별 영구 프로필, 깨끗한 편집기 재진입 1회, 티스토리 전체 HTML 다단계 입력, 이미지별 업로드 재시도, 제목·본문·이미지·FAQ·관련 글 DOM 사후검증과 실패 포렌식 보존
 - 발행 복구: 제출 결과를 확인하지 못하면 `SUBMITTED_UNCONFIRMED`로 보존하고, 동일 revision의 중복 재발행을 차단. 공개 URL·제목·가시성·구조 매니페스트·대표 이미지 증명 전에는 `PUBLISHED` 금지
 - 승인 무결성: 사용자 승인 시점의 revision hash를 저장하고, 승인 후 원고가 바뀌면 재검토 전 발행을 막음
 - 데이터 보강: 기존 게시물 4건·플랫폼 변형 4건을 문서 계약 v3/콘텐츠 계약 v6로 마이그레이션. 기존 원고는 새 근거·이미지 검수에서 모두 정확히 차단되어 재검토 필요
-- 회귀 검증: 전체 346개 테스트 통과
+- 회귀 검증: 전체 Python 단위 테스트와 Node 구문 검사를 배포 전 수행
 - 서비스 로그인: 공개 VPS 관리 화면은 서명된 12시간 세션과 로그인 시도 제한으로 보호

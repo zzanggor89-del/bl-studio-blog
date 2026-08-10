@@ -985,6 +985,8 @@ true;
             "imageCount": image_count,
             "error": error,
             "revisionHash": str(transfer.get("revisionHash") or ""),
+            "manifestRevisionId": str(transfer.get("manifestRevisionId") or ""),
+            "publishPackageHash": str(transfer.get("publishPackageHash") or ""),
             "renderManifest": transfer.get("renderManifest") if isinstance(transfer.get("renderManifest"), dict) else {},
             "inputManifestAudit": transfer.get("inputManifestAudit") if isinstance(transfer.get("inputManifestAudit"), dict) else {},
         }

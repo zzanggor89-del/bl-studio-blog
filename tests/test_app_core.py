@@ -31,6 +31,19 @@ from pipeline_v2 import (
 
 
 class LocalApplicationTests(unittest.TestCase):
+    def test_server_browser_uses_full_tistory_fallbacks_and_one_clean_retry(self) -> None:
+        source = (app.ROOT / "scripts" / "server-browser-worker.mjs").read_text(encoding="utf-8")
+        content = source[source.index("async function setTistoryEditorContent"):source.index("async function verifyEditorPackageDom")]
+        self.assertIn("tinymce_api", content)
+        self.assertIn("dom_innerhtml", content)
+        self.assertIn("exec_command_html", content)
+        self.assertIn("expectedTextLength * 0.72", content)
+        self.assertNotIn("slice(0, 500)", content)
+        command = source[source.index("async function processCommand"):source.index("async function pollCommands")]
+        self.assertIn("attempt <= 2", command)
+        self.assertIn("resetEditorCycle", command)
+        self.assertIn("captureEditorFailure", command)
+
     def test_platform_editor_reserves_popup_before_async_packaging_and_restores_button(self) -> None:
         source = (app.ROOT / "static" / "app.js").read_text(encoding="utf-8")
         open_editor = source[source.index("async function openEditor("):source.index("function previewHtml(")]
@@ -7393,18 +7406,69 @@ class ImageManifestRevisionTests(unittest.TestCase):
         self.assertIn("활성 이미지 manifest가 없어 에디터 패키지를 만들 수 없습니다", source)
         self.assertIn("이미지 manifest sectionId가 현재 문서에 없습니다", source)
 
-    def test_editor_transfer_injects_sqlite_active_manifest_before_platform_finalize(self) -> None:
+    def test_editor_transfer_reads_frozen_package_without_refinalizing_or_reactivating(self) -> None:
         source = (app.ROOT / "app.py").read_text(encoding="utf-8")
         segment = source.split('if parsed.path == "/api/editor-transfer":', 1)[1]
         segment = segment.split('if parsed.path == "/api/server-browser/open":', 1)[0]
         inject = segment.index('current_post["imageManifest"] = active_manifest')
-        self.assertLess(inject, segment.index("finalize_tistory_variant("))
-        self.assertLess(inject, segment.index("finalize_naver_draft("))
-        self.assertIn("SQLite's active pointer is authoritative", segment)
-        revalidate = segment.index("build_final_document_image_manifest(")
-        self.assertLess(revalidate, segment.index("canonical_bundle = {", revalidate))
-        self.assertIn('JOB_STORE.article_bundle(draft_id, platform="naver")', segment)
-        self.assertIn('"code": "active_image_manifest_revalidation_failed"', segment)
+        freeze = segment.index("build_frozen_publish_package(")
+        self.assertLess(inject, freeze)
+        self.assertNotIn("finalize_tistory_variant(", segment)
+        self.assertNotIn("finalize_naver_draft(", segment)
+        self.assertNotIn("build_final_document_image_manifest(", segment)
+        self.assertNotIn("activate_ready_manifest_from_lineage(", segment)
+        self.assertIn('JOB_STORE.article_bundle(draft_id, platform=platform)', segment)
+        self.assertIn('"code": "publish_package_freeze_failed"', segment)
+
+    def test_frozen_publish_package_integrity_detects_mutation_and_missing_coverage(self) -> None:
+        package = {
+            "schemaVersion": 1,
+            "articleId": "article-1",
+            "platform": "naver",
+            "revisionHash": "doc-1",
+            "manifestRevisionId": "manifest-1",
+            "settingsHash": "settings-1",
+            "title": "확정 제목",
+            "html": "<article><p>본문</p></article>",
+            "images": [
+                {"assetId": "hero"}, {"assetId": "body-1"},
+                {"assetId": "body-2"}, {"assetId": "body-3"},
+            ],
+            "expected": {
+                "totalImageCount": 4,
+                "bodyImageCount": 3,
+                "representativeAssetId": "hero",
+            },
+        }
+        package["packageHash"] = app.publish_package_hash(package)
+        self.assertEqual(app.verify_frozen_publish_package(
+            package,
+            article_id="article-1",
+            platform="naver",
+            revision_hash="doc-1",
+            manifest_revision_id="manifest-1",
+            settings_hash="settings-1",
+        ), [])
+        package["title"] = "변조된 제목"
+        self.assertIn("publish_package_hash_mismatch", app.verify_frozen_publish_package(
+            package,
+            article_id="article-1",
+            platform="naver",
+            revision_hash="doc-1",
+            manifest_revision_id="manifest-1",
+            settings_hash="settings-1",
+        ))
+
+    def test_frozen_publish_package_treats_ready_manifest_binding_as_authoritative(self) -> None:
+        source = inspect.getsource(app.build_frozen_publish_package)
+        self.assertIn('"sourceDecision": str(placement.get("decision") or "")', source)
+        self.assertIn('"decision": "include"', source)
+        self.assertIn("A READY active manifest is the authoritative image selection", source)
+
+    def test_publish_settings_hash_is_stable_across_input_key_order(self) -> None:
+        left = {"visibility": "public", "categoryId": "7", "commentsAllowed": True}
+        right = {"commentsAllowed": True, "categoryId": "7", "visibility": "public"}
+        self.assertEqual(app.publish_settings_hash(left), app.publish_settings_hash(right))
 
     def test_provider_prompt_applies_manifest_negative_constraints(self) -> None:
         source = inspect.getsource(app.laozhang_image_asset)
@@ -7615,6 +7679,29 @@ class ImageRevisionStoreTests(unittest.TestCase):
 
         self.assertEqual(latest["manifestRevisionId"], "manifest-partial")
         self.assertEqual(latest["persistedReadiness"], "partial")
+
+    def test_publish_package_is_immutable_for_document_manifest_and_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = self._store(Path(temporary) / "store.db")
+            manifest = self._manifest("manifest-ready")
+            store.persist_image_revision("article", self._identity(), manifest)
+            package = {
+                "articleId": "article",
+                "platform": "naver",
+                "revisionHash": "doc-1",
+                "manifestRevisionId": "manifest-ready",
+                "settingsHash": "settings-1",
+                "packageHash": "package-1",
+                "title": "확정 제목",
+            }
+            self.assertEqual(store.save_publish_package(package)["title"], "확정 제목")
+            self.assertEqual(store.save_publish_package(dict(package))["packageHash"], "package-1")
+            with self.assertRaisesRegex(ValueError, "immutable publish package conflict"):
+                store.save_publish_package({**package, "title": "뒤에서 덮어쓴 제목"})
+            loaded = store.publish_package(
+                "article", "naver", "doc-1", "manifest-ready", "settings-1",
+            )
+        self.assertEqual(loaded["title"], "확정 제목")
 
     def test_incomplete_package_resume_reuses_only_contract_identical_validated_slots(self) -> None:
         slot_base = {

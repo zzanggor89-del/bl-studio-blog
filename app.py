@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.90"
+APP_VERSION = "1.8.91"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10156,6 +10156,336 @@ def build_server_editor_package(
         "sourceBlockTypeCounts": source_type_counts,
         "document": document,
     }
+
+
+def publish_settings_contract(
+    platform: str,
+    desired_settings: dict[str, Any] | None,
+    *,
+    representative_asset_id: str = "",
+) -> dict[str, Any]:
+    """Return the stable settings subset that affects an editor package."""
+    source = desired_settings if isinstance(desired_settings, dict) else {}
+    result = {
+        "visibility": str(source.get("visibility") or "public"),
+        "categoryId": str(source.get("categoryId") or source.get("category") or ""),
+        "tags": normalize_tags(source.get("tags") or []),
+        "representativeAssetId": str(
+            representative_asset_id or source.get("representativeAssetId") or ""
+        ),
+        "commentsAllowed": bool(source.get("commentsAllowed", True)),
+    }
+    if str(platform).lower() == "naver":
+        result["aiDisclosureRequired"] = bool(source.get("aiDisclosureRequired", True))
+    return result
+
+
+def publish_settings_hash(settings: dict[str, Any]) -> str:
+    encoded = json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
+
+
+def publish_package_hash(package: dict[str, Any]) -> str:
+    payload = {key: value for key, value in package.items() if key != "packageHash"}
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def verify_frozen_publish_package(
+    package: dict[str, Any],
+    *,
+    article_id: str,
+    platform: str,
+    revision_hash: str,
+    manifest_revision_id: str,
+    settings_hash: str,
+) -> list[str]:
+    """Verify identity and coverage without mutating document or manifest state."""
+    issues: list[str] = []
+    expected_identity = {
+        "articleId": str(article_id),
+        "platform": "tistory" if str(platform).lower() == "tistory" else "naver",
+        "revisionHash": str(revision_hash),
+        "manifestRevisionId": str(manifest_revision_id),
+        "settingsHash": str(settings_hash),
+    }
+    for key, expected in expected_identity.items():
+        if str(package.get(key) or "") != expected:
+            issues.append(f"publish_package_{key}_mismatch")
+    if not str(package.get("html") or "").strip():
+        issues.append("publish_package_html_missing")
+    if not str(package.get("title") or "").strip():
+        issues.append("publish_package_title_missing")
+    expected = package.get("expected") if isinstance(package.get("expected"), dict) else {}
+    images = [item for item in (package.get("images") or []) if isinstance(item, dict)]
+    representative = str(expected.get("representativeAssetId") or "")
+    image_ids = [str(item.get("assetId") or item.get("id") or "") for item in images]
+    if len(images) != int(expected.get("totalImageCount") or 0):
+        issues.append("publish_package_image_count_mismatch")
+    actual_body_count = sum(1 for asset_id in image_ids if asset_id != representative)
+    if int(expected.get("bodyImageCount") or 0) < 3 or actual_body_count < 3:
+        issues.append("publish_package_body_images_missing")
+    if not representative or representative not in image_ids:
+        issues.append("publish_package_representative_missing")
+    if str(package.get("packageHash") or "") != publish_package_hash(package):
+        issues.append("publish_package_hash_mismatch")
+    return unique(issues)
+
+
+def build_frozen_publish_package(
+    article_id: str,
+    platform: str,
+    draft: dict[str, Any],
+    bundle: dict[str, Any],
+    active_manifest: dict[str, Any],
+    *,
+    desired_settings: dict[str, Any] | None = None,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Render and freeze one platform hand-off without rebuilding a manifest.
+
+    This function is deliberately read-only with respect to document and image
+    revisions. A missing or stale input is reported to the preparation stage;
+    the editor-open path must never repair it by activating another revision.
+    """
+    platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+    document = bundle.get("document") if isinstance(bundle.get("document"), dict) else {}
+    revision_hash = str(bundle.get("revisionHash") or document.get("revisionHash") or "")
+    manifest_revision_id = str(active_manifest.get("manifestRevisionId") or "")
+    if not document or not revision_hash:
+        raise ValueError("플랫폼 문서 revision이 없어 PublishPackage를 만들 수 없습니다.")
+    readiness = image_manifest_readiness(active_manifest) if active_manifest else {"ready": False}
+    if not manifest_revision_id or not readiness.get("ready"):
+        raise ValueError("READY 활성 이미지 manifest가 없어 PublishPackage를 만들 수 없습니다.")
+
+    representative_asset_id = str(
+        image_manifest_representative_asset_id(active_manifest)
+        or draft.get("representativeAssetId")
+        or ""
+    )
+    package_settings = {
+        **(desired_settings if isinstance(desired_settings, dict) else {}),
+        "categoryId": str(
+            (desired_settings or {}).get("categoryId")
+            or (desired_settings or {}).get("category")
+            or draft.get("category")
+            or ""
+        ),
+        "tags": (desired_settings or {}).get("tags") or draft.get("tags") or [],
+    }
+    settings = publish_settings_contract(
+        platform,
+        package_settings,
+        representative_asset_id=representative_asset_id,
+    )
+    settings_id = publish_settings_hash(settings)
+    cached = JOB_STORE.publish_package(
+        article_id, platform, revision_hash, manifest_revision_id, settings_id,
+    )
+    if cached:
+        cached_issues = verify_frozen_publish_package(
+            cached,
+            article_id=article_id,
+            platform=platform,
+            revision_hash=revision_hash,
+            manifest_revision_id=manifest_revision_id,
+            settings_hash=settings_id,
+        )
+        if cached_issues:
+            raise ValueError("저장된 PublishPackage 무결성 검증 실패: " + ", ".join(cached_issues))
+        return cached
+
+    image_contract = JOB_STORE.image_contract(article_id, platform=platform)
+    bound_asset_id_list = image_manifest_bound_asset_ids(active_manifest)
+    bound_asset_ids = set(bound_asset_id_list)
+    assets = (
+        JOB_STORE.image_assets_by_ids(article_id, bound_asset_id_list)
+        if bound_asset_id_list
+        else list(image_contract.get("assets") or [])
+    )
+    placements = [
+        item for item in (image_contract.get("placements") or [])
+        if not bound_asset_ids or str(item.get("assetId") or "") in bound_asset_ids
+    ]
+    placed_asset_ids = {str(item.get("assetId") or "") for item in placements}
+    # Early immutable manifests did not persist a placement row for every
+    # validated body slot (the hero intentionally has none). Project missing
+    # body bindings read-only from the active manifest; the platform renderer
+    # deterministically remaps stale section IDs across current visible
+    # sections without changing the document or active manifest revision.
+    for slot in (active_manifest.get("slots") or []):
+        if not isinstance(slot, dict) or str(slot.get("layoutRole") or "") != "body":
+            continue
+        selected = slot.get("selectedBinding") if isinstance(slot.get("selectedBinding"), dict) else {}
+        asset_id = str(selected.get("assetId") or slot.get("selectedAssetId") or "")
+        if not asset_id or asset_id in placed_asset_ids:
+            continue
+        placements.append({
+            "assetId": asset_id,
+            "targetSectionId": str(slot.get("sectionId") or slot.get("targetSectionId") or ""),
+            "afterBlockId": "",
+            "decision": "include",
+            "fitScore": 1.0,
+            "projectionSource": "active_manifest_slot",
+        })
+        placed_asset_ids.add(asset_id)
+    placement_by_asset_id = {
+        str(item.get("assetId") or ""): item for item in placements
+        if str(item.get("assetId") or "")
+    }
+    manifest_body_asset_ids = [
+        str((slot.get("selectedBinding") or {}).get("assetId") or slot.get("selectedAssetId") or "")
+        for slot in (active_manifest.get("slots") or []) if isinstance(slot, dict)
+        and str(slot.get("layoutRole") or "") == "body"
+    ]
+    placements = [
+        placement_by_asset_id[asset_id]
+        for asset_id in manifest_body_asset_ids if asset_id in placement_by_asset_id
+    ]
+    sources = [item for item in (draft.get("sources") or []) if isinstance(item, dict)]
+    tags = [str(item) for item in (settings.get("tags") or []) if str(item).strip()]
+    public_document = _sanitize_nonpublic_document(document, sources)
+    eligible_section_ids = [
+        str(item.get("sectionId") or "")
+        for item in sorted(public_document.get("blocks") or [], key=lambda row: int((row or {}).get("order") or 0))
+        if isinstance(item, dict)
+        and item.get("type") == "heading"
+        and item.get("render") is not False
+        and str(item.get("sectionId") or "")
+        and not is_auxiliary_section_heading(item.get("text") or "")
+    ]
+    used_section_ids: set[str] = set()
+    projected_placements: list[dict[str, Any]] = []
+    for index, placement in enumerate(placements):
+        target = str(placement.get("targetSectionId") or "")
+        if target not in eligible_section_ids or target in used_section_ids:
+            if eligible_section_ids:
+                preferred = min(
+                    len(eligible_section_ids) - 1,
+                    max(0, round((index + 1) * len(eligible_section_ids) / (len(placements) + 1)) - 1),
+                )
+                target = next(
+                    (
+                        eligible_section_ids[(preferred + offset) % len(eligible_section_ids)]
+                        for offset in range(len(eligible_section_ids))
+                        if eligible_section_ids[(preferred + offset) % len(eligible_section_ids)] not in used_section_ids
+                    ),
+                    eligible_section_ids[preferred],
+                )
+        if target:
+            used_section_ids.add(target)
+        projected_placements.append({
+            **placement,
+            # A READY active manifest is the authoritative image selection.
+            # Older placement rows can still carry a pre-activation repair
+            # decision such as exclude_or_regenerate; carrying that stale
+            # decision into the renderer silently drops a validated slot.
+            "sourceDecision": str(placement.get("decision") or ""),
+            "decision": "include",
+            "targetSectionId": target,
+            "projectionSource": (
+                placement.get("projectionSource")
+                if target == str(placement.get("targetSectionId") or "")
+                else "publish_package_visible_section_projection"
+            ),
+        })
+    placements = projected_placements
+    rendered = render_platform_document(
+        public_document,
+        platform=platform,
+        assets=assets,
+        placements=placements,
+        tags=tags,
+        desired_settings=settings,
+    )
+    editor_package = build_server_editor_package(
+        rendered.get("document") or public_document,
+        sources=sources,
+    )
+    package_images = [item for item in (editor_package.get("images") or []) if isinstance(item, dict)]
+    body_image_count = sum(
+        1
+        for item in package_images
+        if str(item.get("assetId") or item.get("id") or "") != representative_asset_id
+    )
+    package_issues = platform_package_issues(
+        platform,
+        category=draft.get("category"),
+        representative_asset_id=representative_asset_id,
+        body_image_count=body_image_count,
+    )
+    if package_issues:
+        raise ValueError("플랫폼 PublishPackage 필수 조건 실패: " + ", ".join(package_issues))
+    observed = {
+        "title": str(editor_package.get("title") or ""),
+        "blockCount": len(editor_package.get("sourceBlockIds") or []),
+        "blockIds": editor_package.get("sourceBlockIds") or [],
+        "blockTypeCounts": editor_package.get("sourceBlockTypeCounts") or {},
+        "contentDigest": str((rendered.get("manifest") or {}).get("contentDigest") or ""),
+        "imageAssetIds": [
+            str(item.get("assetId") or item.get("id") or "") for item in package_images
+        ],
+        "tags": tags,
+        "visibility": str(settings.get("visibility") or "public"),
+        "representativeAssetId": representative_asset_id,
+    }
+    manifest_audit = verify_render_manifest(rendered.get("manifest") or {}, observed)
+    if not manifest_audit.get("passed"):
+        raise ValueError("PublishPackage 렌더 검증 실패: " + ", ".join(manifest_audit.get("issues") or ["render_manifest_mismatch"]))
+
+    blocks = [item for item in (editor_package.get("blocks") or []) if isinstance(item, dict)]
+    related_link_urls = unique([
+        str(link.get("url") or "").strip()
+        for item in blocks if item.get("kind") == "related_links"
+        for link in (item.get("links") or []) if isinstance(link, dict) and str(link.get("url") or "").strip()
+    ])
+    expected = {
+        "totalImageCount": len(package_images),
+        "bodyImageCount": body_image_count,
+        "representativeAssetId": representative_asset_id,
+        "relatedLinkCount": len(related_link_urls),
+        "relatedLinkUrls": related_link_urls,
+        "faqQuestionCount": sum(
+            1 for item in blocks
+            if item.get("kind") == "heading" and re.match(r"^Q\d+\.", str(item.get("text") or "").strip())
+        ),
+        "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
+    }
+    package = {
+        "schemaVersion": 1,
+        "articleId": str(article_id),
+        "platform": platform,
+        "revisionHash": revision_hash,
+        "manifestRevisionId": manifest_revision_id,
+        "settingsHash": settings_id,
+        "title": str(editor_package.get("title") or draft.get("title") or ""),
+        "html": str(editor_package.get("html") or ""),
+        "text": str(editor_package.get("text") or ""),
+        "blocks": blocks,
+        "images": package_images,
+        "imageAnchors": editor_package.get("imageAnchors") or [],
+        "sourceBlockIds": editor_package.get("sourceBlockIds") or [],
+        "sourceBlockTypeCounts": editor_package.get("sourceBlockTypeCounts") or {},
+        "document": editor_package.get("document") or rendered.get("document") or public_document,
+        "desiredSettings": settings,
+        "renderManifest": rendered.get("manifest") or {},
+        "inputManifestAudit": manifest_audit,
+        "platformIssues": [],
+        "expected": expected,
+        "createdAt": now_iso(),
+    }
+    package["packageHash"] = publish_package_hash(package)
+    integrity_issues = verify_frozen_publish_package(
+        package,
+        article_id=article_id,
+        platform=platform,
+        revision_hash=revision_hash,
+        manifest_revision_id=manifest_revision_id,
+        settings_hash=settings_id,
+    )
+    if integrity_issues:
+        raise ValueError("PublishPackage 무결성 검증 실패: " + ", ".join(integrity_issues))
+    return JOB_STORE.save_publish_package(package) if persist else package
 
 
 def normalize_evidence_links(markdown: str, sources: list[dict[str, Any]]) -> str:
@@ -22442,6 +22772,8 @@ def advance_publish_progress(queue_id: str, stage: str, payload: dict[str, Any] 
             "stage": normalized_stage,
             "imageCount": int(details.get("imageCount") or 0),
             "revisionHash": str(details.get("revisionHash") or ""),
+            "manifestRevisionId": str(details.get("manifestRevisionId") or ""),
+            "publishPackageHash": str(details.get("publishPackageHash") or ""),
             "inputManifestAudit": details.get("inputManifestAudit") if isinstance(details.get("inputManifestAudit"), dict) else {},
         },
     )
@@ -23393,10 +23725,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 canonical_draft: dict[str, Any] = {}
                 image_contract = {"assets": [], "placements": []}
                 active_manifest: dict[str, Any] = {}
-                # Rebuild from the current JSON draft before validating.  This
-                # self-heals stale SQLite image placements left by retries or
-                # image regeneration, while keeping SQLite authoritative after
-                # the refreshed contract is persisted.
+                # Resolve the persisted draft only to identify the approved
+                # platform document and active image manifest.  Editor-open
+                # must not rebuild either revision or mutate their bindings.
                 current_post = next(
                     (
                         item for item in read_json(POSTS_FILE, [])
@@ -23404,6 +23735,13 @@ class AppHandler(BaseHTTPRequestHandler):
                     ),
                     None,
                 ) if draft_id else None
+                rendered: dict[str, Any] = {}
+                editor_package: dict[str, Any] = {}
+                input_manifest_audit: dict[str, Any] = {}
+                package_issues: list[str] = []
+                frozen_package: dict[str, Any] = {}
+                active_manifest_hash = ""
+                render_outbox_event: dict[str, Any] = {}
                 if current_post:
                     active_manifest = JOB_STORE.active_image_revision(draft_id)
                     if not active_manifest:
@@ -23411,14 +23749,10 @@ class AppHandler(BaseHTTPRequestHandler):
                             "error": "활성 이미지 manifest가 없어 에디터 전송을 중단했습니다.",
                             "code": "active_image_manifest_missing",
                         }, 409)
-                    # SQLite's active pointer is authoritative.  Inject it
-                    # before either platform finalizer builds placements so a
-                    # stale compatibility JSON snapshot cannot produce a
-                    # different Naver/Tistory image package.
+                    active_manifest_hash = str(active_manifest.get("manifestRevisionId") or "")
                     current_post = dict(current_post)
                     current_post["imageManifest"] = active_manifest
                     current_post["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
-                    current_post = sanitize_nonpublic_citations_in_draft(current_post)
                     current_draft = dict(current_post)
                     if platform == "tistory":
                         variant = (current_post.get("platformVariants") or {}).get("tistory")
@@ -23431,205 +23765,88 @@ class AppHandler(BaseHTTPRequestHandler):
                                 "imageManifest": active_manifest,
                                 "imageManifestReadiness": image_manifest_readiness(active_manifest),
                             }
-                    current_draft = sanitize_nonpublic_citations_in_draft(current_draft)
-                    current_draft = ensure_draft_internal_links(current_draft, platform)
-                    if platform == "tistory" and isinstance((current_post.get("platformVariants") or {}).get("tistory"), dict):
-                        refreshed_draft, refreshed_bundle = finalize_tistory_variant(
-                            current_post,
-                            current_draft,
-                            article_id=draft_id,
-                            allow_focused_expansion=False,
-                        )
-                    else:
-                        refreshed_draft, refreshed_bundle = finalize_naver_draft(
-                            current_draft,
-                            article_id=draft_id,
-                            allow_focused_expansion=False,
-                        )
-                    _persist_v3_revision(
-                        draft_id,
-                        refreshed_draft,
-                        refreshed_bundle,
-                        platform,
-                        shared_ledger=platform == "naver",
-                    )
-                    manifest_draft = refreshed_draft if platform == "naver" else current_post
-                    manifest_bundle = (
-                        refreshed_bundle
-                        if platform == "naver"
-                        else JOB_STORE.article_bundle(draft_id, platform="naver")
-                    )
-                    identity_set, revalidated_manifest, revalidated_readiness = build_final_document_image_manifest(
-                        manifest_draft,
-                        manifest_bundle,
-                        article_id=draft_id,
-                        previous_manifest=active_manifest,
-                    )
-                    JOB_STORE.persist_image_revision(draft_id, identity_set, revalidated_manifest)
-                    if not revalidated_readiness.get("ready"):
+                    canonical_draft = sanitize_nonpublic_citations_in_draft(current_draft)
+                    canonical_bundle = JOB_STORE.article_bundle(draft_id, platform=platform)
+                    if not canonical_bundle.get("document"):
                         return json_response(self, {
-                            "error": "활성 이미지 manifest의 현재 자산 상태가 READY 검증을 통과하지 못했습니다.",
-                            "code": "active_image_manifest_revalidation_failed",
-                            "manifestRevisionId": revalidated_manifest.get("manifestRevisionId"),
-                            "manifestReadiness": revalidated_readiness,
+                            "error": "확정된 플랫폼 문서 revision이 없어 에디터 전송을 중단했습니다.",
+                            "code": "platform_document_revision_missing",
                         }, 409)
-                    active_manifest = activate_ready_manifest_from_lineage(
-                        draft_id,
-                        revalidated_manifest,
-                        platforms=("naver", "tistory"),
-                    )
-                    JOB_STORE.update_image_projection(draft_id, identity_set, active_manifest)
-                    current_post["imageManifest"] = active_manifest
-                    current_post["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
-                    refreshed_draft["imageManifest"] = active_manifest
-                    refreshed_draft["imageManifestReadiness"] = image_manifest_readiness(active_manifest)
-                    canonical_bundle = {
-                        "document": refreshed_bundle.get("document") or {},
-                        "revisionHash": refreshed_bundle.get("revisionHash") or "",
-                    }
-                    canonical_draft = refreshed_draft
-                    image_contract = {
-                        "assets": refreshed_bundle.get("imageAssets") or [],
-                        "placements": refreshed_bundle.get("imagePlacements") or [],
-                    }
-                    canonical_draft["imageManifest"] = active_manifest
-                    bound_asset_ids = set(image_manifest_bound_asset_ids(active_manifest))
-                    if bound_asset_ids:
-                        image_contract = {
-                            "assets": [
-                                item for item in (image_contract.get("assets") or [])
-                                if str(item.get("assetId") or item.get("id") or "") in bound_asset_ids
-                            ],
-                            "placements": [
-                                item for item in (image_contract.get("placements") or [])
-                                if str(item.get("assetId") or "") in bound_asset_ids
-                            ],
-                        }
                     canonical_representative = str(
                         image_manifest_representative_asset_id(active_manifest)
-                        or refreshed_bundle.get("representativeAssetId")
-                        or refreshed_draft.get("representativeAssetId")
+                        or canonical_draft.get("representativeAssetId")
                         or ""
                     )
-                    if canonical_representative:
-                        desired_settings = {
-                            **desired_settings,
-                            # The server's current shared-image contract wins
-                            # over a stale id sent by an already-open browser.
-                            "representativeAssetId": canonical_representative,
-                        }
-                elif draft_id:
-                    canonical_bundle = JOB_STORE.article_bundle(draft_id, platform=platform)
-                    if canonical_bundle:
-                        image_contract = JOB_STORE.image_contract(draft_id, platform=platform)
-                rendered = {}
-                editor_package: dict[str, Any] = {}
-                input_manifest_audit = {}
-                active_manifest_hash = str((active_manifest if current_post else {}).get("manifestRevisionId") or "")
-                render_outbox_event: dict[str, Any] = {}
-                if canonical_bundle.get("document"):
-                    if active_manifest_hash:
-                        render_worker_id = f"editor-transfer:{uuid.uuid4()}"
-                        render_event_key = f"render:{draft_id}:{active_manifest_hash}:{platform}"
+                    desired_settings = {
+                        **desired_settings,
+                        "representativeAssetId": canonical_representative,
+                    }
+                    render_worker_id = f"editor-transfer:{uuid.uuid4()}"
+                    render_event_key = f"render:{draft_id}:{active_manifest_hash}:{platform}"
+                    render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
+                        render_event_key, render_worker_id,
+                    )
+                    if (
+                        render_outbox_event.get("state") == "dead_letter"
+                        and mode == "session"
+                        and not bool(payload.get("autoPublish"))
+                        and JOB_STORE.requeue_dead_letter_event(
+                            render_event_key,
+                            reason=f"manual_editor_transfer:{platform}",
+                        )
+                    ):
+                        JOB_STORE.transition_platform_render(
+                            draft_id, active_manifest_hash, platform, "queued",
+                        )
                         render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
                             render_event_key, render_worker_id,
                         )
-                        # A manual editor hand-off is also an explicit operator
-                        # retry.  Let it re-run a formerly terminal validation
-                        # after the renderer/configuration has been repaired,
-                        # but never let an automatic publish silently revive it.
-                        if (
-                            render_outbox_event.get("state") == "dead_letter"
-                            and mode == "session"
-                            and not bool(payload.get("autoPublish"))
-                            and JOB_STORE.requeue_dead_letter_event(
-                                render_event_key,
-                                reason=f"manual_editor_transfer:{platform}",
+                    if render_outbox_event.get("state") == "processing" and str(render_outbox_event.get("locked_by") or "") != render_worker_id:
+                        return json_response(self, {"error": "같은 manifest의 플랫폼 렌더가 이미 진행 중입니다."}, 409)
+                    if render_outbox_event.get("state") == "dead_letter":
+                        return json_response(self, {"error": "플랫폼 렌더가 수동 재처리 대기 상태입니다."}, 409)
+                    JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "running")
+                    try:
+                        frozen_package = build_frozen_publish_package(
+                            draft_id,
+                            platform,
+                            canonical_draft,
+                            canonical_bundle,
+                            active_manifest,
+                            desired_settings=desired_settings,
+                        )
+                    except ValueError as exc:
+                        JOB_STORE.transition_platform_render(
+                            draft_id,
+                            active_manifest_hash,
+                            platform,
+                            "failed",
+                            error={"code": "publish_package_freeze_failed", "message": str(exc)},
+                        )
+                        if render_outbox_event.get("event_id"):
+                            JOB_STORE.finish_outbox_event(
+                                int(render_outbox_event["event_id"]),
+                                success=False,
+                                error="publish package freeze failed",
+                                retryable=False,
                             )
-                        ):
-                            JOB_STORE.transition_platform_render(
-                                draft_id, active_manifest_hash, platform, "queued",
-                            )
-                            render_outbox_event = JOB_STORE.claim_outbox_event_by_key(
-                                render_event_key, render_worker_id,
-                            )
-                        if render_outbox_event.get("state") == "processing" and str(render_outbox_event.get("locked_by") or "") != render_worker_id:
-                            return json_response(self, {"error": "같은 manifest의 플랫폼 렌더가 이미 진행 중입니다."}, 409)
-                        if render_outbox_event.get("state") == "dead_letter":
-                            return json_response(self, {"error": "플랫폼 렌더가 수동 재처리 대기 상태입니다."}, 409)
-                        JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "running")
-                    canonical_tags = canonical_draft.get("tags") if isinstance(canonical_draft.get("tags"), list) else []
-                    canonical_sources = canonical_draft.get("sources") if isinstance(canonical_draft.get("sources"), list) else []
-                    # Build the manifest from the exact public document that will
-                    # be handed to the editor.  Internal-only evidence links can
-                    # remove a references block; rendering before that cleanup
-                    # produced a 30-block manifest for a 29-block package and
-                    # falsely stopped Tistory even when every DOM block matched.
-                    public_document = _sanitize_nonpublic_document(
-                        canonical_bundle["document"],
-                        canonical_sources,
-                    )
-                    rendered = render_platform_document(
-                        public_document,
-                        platform=platform,
-                        assets=image_contract.get("assets") or [],
-                        placements=image_contract.get("placements") or [],
-                        tags=canonical_tags,
-                        desired_settings=desired_settings,
-                    )
-                    editor_package = build_server_editor_package(
-                        rendered.get("document") or public_document,
-                        sources=canonical_sources,
-                    )
-                    package_images = [
-                        item for item in (editor_package.get("images") or [])
-                        if isinstance(item, dict)
-                    ]
-                    representative_asset_id = str(desired_settings.get("representativeAssetId") or "")
-                    body_image_count = sum(
-                        1
-                        for item in package_images
-                        if str(item.get("assetId") or item.get("id") or "") != representative_asset_id
-                    )
-                    package_issues = platform_package_issues(
-                        platform,
-                        category=canonical_draft.get("category"),
-                        representative_asset_id=representative_asset_id,
-                        body_image_count=body_image_count,
-                    )
-                    if package_issues:
-                        if active_manifest_hash:
-                            JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error={"issues": package_issues})
-                            if render_outbox_event.get("event_id"):
-                                JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=False, error="platform package contract failed", retryable=False)
                         return json_response(self, {
-                            "error": "플랫폼 준비 필수 조건을 충족하지 못했습니다.",
-                            "platformIssues": package_issues,
+                            "error": str(exc),
+                            "code": "publish_package_freeze_failed",
                         }, 409)
-                    observed = {
-                        "title": str(editor_package.get("title") or ""),
-                        "blockCount": len(editor_package.get("sourceBlockIds") or []),
-                        "blockIds": editor_package.get("sourceBlockIds") or [],
-                        "blockTypeCounts": editor_package.get("sourceBlockTypeCounts") or {},
-                        "contentDigest": str((rendered.get("manifest") or {}).get("contentDigest") or ""),
-                        "imageAssetIds": [
-                            str(item.get("assetId") or item.get("id") or "")
-                            for item in (editor_package.get("images") or []) if isinstance(item, dict)
-                        ],
-                        "tags": canonical_tags,
-                        "visibility": str(desired_settings.get("visibility") or "public"),
-                        "representativeAssetId": str(desired_settings.get("representativeAssetId") or ""),
+                    desired_settings = dict(frozen_package.get("desiredSettings") or desired_settings)
+                    editor_package = frozen_package
+                    rendered = {
+                        "document": frozen_package.get("document") or {},
+                        "manifest": frozen_package.get("renderManifest") or {},
                     }
-                    input_manifest_audit = verify_render_manifest(rendered.get("manifest") or {}, observed)
-                    if not input_manifest_audit.get("passed") and bool(payload.get("autoPublish")):
-                        if active_manifest_hash:
-                            JOB_STORE.transition_platform_render(draft_id, active_manifest_hash, platform, "failed", error=input_manifest_audit)
-                            if render_outbox_event.get("event_id"):
-                                JOB_STORE.finish_outbox_event(int(render_outbox_event["event_id"]), success=False, error="render manifest verification failed", retryable=False)
-                        return json_response(self, {
-                            "error": "승인된 구조 문서와 에디터 전송 자료가 일치하지 않습니다.",
-                            "manifestAudit": input_manifest_audit,
-                        }, 409)
+                    input_manifest_audit = frozen_package.get("inputManifestAudit") or {}
+                    package_issues = list(frozen_package.get("platformIssues") or [])
+                elif draft_id:
+                    return json_response(self, {
+                        "error": "에디터로 전달할 저장 글을 찾지 못했습니다.",
+                        "code": "saved_draft_missing",
+                    }, 404)
                 transfer = {
                     "platform": platform,
                     "mode": mode,
@@ -23642,7 +23859,11 @@ class AppHandler(BaseHTTPRequestHandler):
                     "title": str(editor_package.get("title") or canonical_draft.get("title") or ""),
                     "metaDescription": str(canonical_draft.get("metaDescription") or ""),
                     "category": str(canonical_draft.get("category") or ""),
-                    "tags": canonical_draft.get("tags") if isinstance(canonical_draft.get("tags"), list) else [],
+                    "tags": (
+                        desired_settings.get("tags")
+                        if isinstance(desired_settings.get("tags"), list)
+                        else canonical_draft.get("tags") if isinstance(canonical_draft.get("tags"), list) else []
+                    ),
                     "blocks": editor_package.get("blocks") if isinstance(editor_package.get("blocks"), list) else [],
                     "images": editor_package.get("images") if isinstance(editor_package.get("images"), list) else [],
                     "imageAnchors": editor_package.get("imageAnchors") if isinstance(editor_package.get("imageAnchors"), list) else [],
@@ -23651,6 +23872,10 @@ class AppHandler(BaseHTTPRequestHandler):
                     "document": (editor_package.get("document") or rendered.get("document") or canonical_bundle.get("document") or {}) if isinstance((editor_package.get("document") or rendered.get("document") or canonical_bundle.get("document") or {}), dict) else {},
                     "documentSchemaVersion": int(((rendered.get("document") or canonical_bundle.get("document") or {}).get("schemaVersion")) or payload.get("documentSchemaVersion") or 3),
                     "revisionHash": str(canonical_bundle.get("revisionHash") or payload.get("revisionHash") or ""),
+                    "manifestRevisionId": str(frozen_package.get("manifestRevisionId") or active_manifest_hash),
+                    "publishPackageHash": str(frozen_package.get("packageHash") or ""),
+                    "publishSettingsHash": str(frozen_package.get("settingsHash") or ""),
+                    "expected": frozen_package.get("expected") if isinstance(frozen_package.get("expected"), dict) else {},
                     "desiredSettings": desired_settings,
                     "renderManifest": rendered.get("manifest") or {},
                     "inputManifestAudit": input_manifest_audit,
