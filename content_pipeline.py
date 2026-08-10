@@ -882,12 +882,16 @@ def enrich_draft(draft: dict[str, Any]) -> dict[str, Any]:
         if isinstance(item, dict) and _clean(item.get("assetId"))
     }
     target_section_by_role: dict[str, str] = {}
+    target_section_by_slot: dict[str, str] = {}
     for asset in manifest_assets:
         asset_id = _clean(asset.get("assetId") or asset.get("id"))
         placement = placement_by_asset.get(asset_id) or {}
         target_section_id = _clean(placement.get("targetSectionId"))
         if target_section_id:
             asset["sectionId"] = target_section_id
+            slot_id = _clean(asset.get("manifestSlotId") or asset.get("slotId"))
+            if slot_id:
+                target_section_by_slot[slot_id] = target_section_id
             role = _clean(asset.get("role") or asset.get("assetRole"))
             if role:
                 target_section_by_role[role] = target_section_id
@@ -896,8 +900,11 @@ def enrich_draft(draft: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(item, dict):
             continue
         prompt = dict(item)
+        slot_id = _clean(prompt.get("manifestSlotId") or prompt.get("slotId"))
         role = _clean(prompt.get("role") or prompt.get("assetRole"))
-        if role in target_section_by_role:
+        if slot_id in target_section_by_slot:
+            prompt["sectionId"] = target_section_by_slot[slot_id]
+        elif role in target_section_by_role:
             prompt["sectionId"] = target_section_by_role[role]
         manifest_prompts.append(prompt)
     result["imageManifest"] = build_image_manifest_revision(

@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.8.92"
+APP_VERSION = "1.8.93"
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10259,6 +10259,44 @@ def verify_frozen_publish_package(
     if str(package.get("packageHash") or "") != publish_package_hash(package):
         issues.append("publish_package_hash_mismatch")
     return unique(issues)
+
+
+def editor_manifest_not_ready_payload(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    readiness = image_manifest_readiness(manifest) if isinstance(manifest, dict) and manifest else {
+        "state": "incomplete",
+        "ready": False,
+        "requiredHeroCount": 1,
+        "requiredBodyCount": 3,
+        "heroCount": 0,
+        "bodyCount": 0,
+        "boundCount": 0,
+        "slotCount": 0,
+        "rejectedSlotIds": [],
+        "humanHoldSlotIds": [],
+        "placementFailureSlotIds": [],
+    }
+    state = str(readiness.get("state") or "incomplete")
+    if state == "human_hold":
+        error = "이미지 세트는 완성됐지만 사람 확인이 필요한 이미지가 있어 에디터 준비를 중단했습니다."
+        next_action = "원고 검토에서 보류 이미지를 승인하거나 해당 이미지만 다시 생성해 주세요."
+    elif readiness.get("placementFailureSlotIds"):
+        error = "생성된 이미지의 문단 위치 연결이 확정되지 않아 에디터 준비를 중단했습니다."
+        next_action = "원고 검토에서 표시된 이미지 위치를 보완한 뒤 다시 준비해 주세요."
+    elif readiness.get("rejectedSlotIds"):
+        error = "검증에 실패한 이미지가 있어 에디터 준비를 중단했습니다."
+        next_action = "원고 검토에서 실패한 이미지만 다시 생성해 주세요."
+    else:
+        error = (
+            "대표 이미지 1장과 본문 이미지 3장이 모두 검증되기 전에는 "
+            "에디터를 준비할 수 없습니다."
+        )
+        next_action = "원고 검토에서 누락된 이미지를 보완한 뒤 다시 준비해 주세요."
+    return {
+        "error": error,
+        "code": "image_manifest_not_ready",
+        "readiness": readiness,
+        "nextAction": next_action,
+    }
 
 
 def build_frozen_publish_package(
@@ -23802,9 +23840,17 @@ class AppHandler(BaseHTTPRequestHandler):
                 if current_post:
                     active_manifest = JOB_STORE.active_image_revision(draft_id)
                     if not active_manifest:
+                        incomplete_manifest = JOB_STORE.latest_incomplete_image_revision(draft_id)
+                        if incomplete_manifest:
+                            return json_response(
+                                self,
+                                editor_manifest_not_ready_payload(incomplete_manifest),
+                                409,
+                            )
                         return json_response(self, {
-                            "error": "활성 이미지 manifest가 없어 에디터 전송을 중단했습니다.",
+                            "error": "저장된 이미지 검증 기록이 없어 에디터 준비를 중단했습니다.",
                             "code": "active_image_manifest_missing",
+                            "nextAction": "원고 검토에서 이미지 세트를 준비한 뒤 다시 시도해 주세요.",
                         }, 409)
                     active_manifest_hash = str(active_manifest.get("manifestRevisionId") or "")
                     current_post = dict(current_post)

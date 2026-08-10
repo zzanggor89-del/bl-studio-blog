@@ -66,6 +66,8 @@ class LocalApplicationTests(unittest.TestCase):
         open_editor = source[source.index("async function openEditor("):source.index("function previewHtml(")]
         self.assertLess(open_editor.index("window.open('about:blank'"), open_editor.index("await getDraft(id)"))
         self.assertIn("reservedEditorWindow", open_editor)
+        self.assertIn("renderReservedEditorStatus", open_editor)
+        self.assertNotIn("reservedEditorWindow.close()", open_editor)
         self.assertIn("} finally {", open_editor)
         self.assertIn("triggerButton.disabled = false", open_editor)
 
@@ -5800,8 +5802,15 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         canonical_ids = {section["sectionId"] for section in draft["documentV3"]["sections"]}
         legacy_ids = {section["id"] for section in draft["document"]["sections"]}
         image_ids = {item["sectionId"] for item in draft["generatedImages"]}
+        prompt_ids = {item["sectionId"] for item in draft["imagePrompts"]}
+        manifest_ids = {
+            item["sectionId"] for item in draft["imageManifest"]["slots"]
+            if item.get("layoutRole") == "body"
+        }
         self.assertEqual(legacy_ids, canonical_ids)
         self.assertEqual(image_ids, canonical_ids)
+        self.assertEqual(prompt_ids, canonical_ids)
+        self.assertEqual(manifest_ids, canonical_ids)
 
     def test_long_content_profile_uses_real_visible_character_floor(self) -> None:
         profile = app.content_length_profile("long")
@@ -6942,6 +6951,58 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
 
 
 class ImageManifestRevisionTests(unittest.TestCase):
+    def test_same_slot_exact_heading_migrates_canonical_section_without_regeneration(self) -> None:
+        prompts = [{
+            "role": "context",
+            "slotId": "evidence_detail",
+            "section": "Q4. 냉방병과 열사병은 서로 이어질 수 있나요?",
+            "sectionId": "legacy-section",
+            "prompt": "두 상황 비교",
+        }]
+        assets = [{
+            "id": "existing-paid-asset",
+            "role": "context",
+            "slotId": "evidence_detail",
+            "section": "Q4. 냉방병과 열사병은 서로 이어질 수 있나요?",
+            "sectionId": "canonical-section",
+            "status": "generated",
+            "actualAuditStatus": "inspected",
+        }]
+
+        manifest = app.build_image_manifest_revision(
+            article_id="section-migration",
+            document_revision_id="document-revision",
+            identity_set=app.build_product_identity_set("여름 건강", "여름 건강", []),
+            prompts=prompts,
+            assets=assets,
+            required_body_count=3,
+        )
+
+        slot = manifest["slots"][0]
+        self.assertEqual(slot["sectionId"], "canonical-section")
+        self.assertEqual(slot["validation"]["placement"], "passed")
+        self.assertEqual(slot["validation"]["placementMigration"], "exact_heading_same_slot")
+
+    def test_editor_manifest_not_ready_payload_reports_counts_and_next_action(self) -> None:
+        manifest = {
+            "coveragePolicy": {"requiredHeroCount": 1, "requiredBodyCount": 3},
+            "slots": [{
+                "slotId": "hero",
+                "layoutRole": "hero",
+                "executionState": "validated",
+                "selectedBinding": {"assetId": "hero-asset"},
+                "validation": {"visual": "passed", "placement": "passed"},
+            }],
+        }
+
+        payload = app.editor_manifest_not_ready_payload(manifest)
+
+        self.assertEqual(payload["code"], "image_manifest_not_ready")
+        self.assertEqual(payload["readiness"]["heroCount"], 1)
+        self.assertEqual(payload["readiness"]["bodyCount"], 0)
+        self.assertIn("본문 이미지 3장", payload["error"])
+        self.assertTrue(payload["nextAction"])
+
     def test_ready_manifest_is_the_single_legacy_placement_approval_source(self) -> None:
         identity = app.build_product_identity_set("생활정보", "생활정보 확인", [])
         prompts = [

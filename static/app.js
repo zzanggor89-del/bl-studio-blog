@@ -55,7 +55,13 @@ async function api(path, body = null, method = null) {
   const response = await fetch(path, options);
   let payload = {};
   try { payload = await response.json(); } catch (_error) { payload = {}; }
-  if (!response.ok || payload?.error) throw new Error(payload?.error || `요청 실패 (${response.status})`);
+  if (!response.ok || payload?.error) {
+    const error = new Error(payload?.error || `요청 실패 (${response.status})`);
+    error.code = String(payload?.code || '');
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
+  }
   return payload;
 }
 
@@ -1895,6 +1901,28 @@ function naverBlogSlug(value) {
   }
 }
 
+function renderReservedEditorStatus(targetWindow, platform, stateName, message, payload = {}) {
+  if (!targetWindow || targetWindow.closed) return;
+  const platformLabel = platform === 'tistory' ? '티스토리' : '네이버';
+  const failed = stateName === 'failed';
+  const readiness = payload?.readiness || {};
+  const counts = readiness.slotCount
+    ? `대표 이미지 ${Number(readiness.heroCount || 0)}/${Number(readiness.requiredHeroCount || 1)} · 본문 이미지 ${Number(readiness.bodyCount || 0)}/${Number(readiness.requiredBodyCount || 3)} · 검증 완료 ${Number(readiness.boundCount || 0)}/${Number(readiness.slotCount || 0)}`
+    : '';
+  const nextAction = String(payload?.nextAction || (failed ? 'BL Studio 원고 검토 화면에서 표시된 항목을 보완한 뒤 다시 준비해 주세요.' : '글과 이미지의 최종 상태를 확인하고 있습니다.'));
+  const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(platformLabel)} 에디터 준비</title><style>
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1018;color:#f6f7fb;font-family:Pretendard,"Noto Sans KR","Malgun Gothic",sans-serif}.card{width:min(560px,calc(100vw - 40px));padding:32px;border:1px solid #2b3040;border-radius:22px;background:#171a25;box-shadow:0 24px 70px rgba(0,0,0,.38)}.eyebrow{margin:0 0 10px;color:${failed ? '#ff8f88' : '#76e4d2'};font-size:12px;font-weight:800;letter-spacing:.14em}.card h1{margin:0 0 14px;font-size:26px}.message{margin:0;color:#d9ddea;font-size:16px;line-height:1.65}.counts{margin:18px 0 0;padding:14px 16px;border-radius:13px;background:#10131c;color:#bfc8dd;line-height:1.55}.next{margin:14px 0 0;color:#98a4bd;font-size:14px;line-height:1.55}.actions{display:flex;gap:10px;margin-top:24px}.actions button{border:0;border-radius:11px;padding:11px 16px;font:inherit;font-weight:750;cursor:pointer}.primary{background:#5c7cfa;color:#fff}.secondary{background:#272c3b;color:#dbe0ee}
+  </style></head><body><main class="card"><p class="eyebrow">${failed ? 'PREPARATION STOPPED' : 'EDITOR PREPARATION'}</p><h1>${escapeHtml(platformLabel)} 에디터 ${failed ? '준비 중단' : '준비 중'}</h1><p class="message">${escapeHtml(message)}</p>${counts ? `<p class="counts">${escapeHtml(counts)}</p>` : ''}<p class="next">${escapeHtml(nextAction)}</p>${failed ? '<div class="actions"><button class="primary" onclick="window.opener&&window.opener.focus()">BL Studio로 돌아가기</button><button class="secondary" onclick="window.close()">창 닫기</button></div>' : ''}</main></body></html>`;
+  try {
+    targetWindow.document.open();
+    targetWindow.document.write(html);
+    targetWindow.document.close();
+  } catch (_error) {
+    // The window may already have navigated cross-origin; never interrupt the
+    // platform editor merely because its status page can no longer be updated.
+  }
+}
+
 async function openEditor(id, platform, automation = {}, triggerButton = null) {
   const originalLabel = triggerButton?.textContent || '';
   // Reserve the remote browser tab while this call still belongs to the
@@ -1902,6 +1930,7 @@ async function openEditor(id, platform, automation = {}, triggerButton = null) {
   // blockers discard the later window.open call.
   const nativeEditorAvailable = Boolean(window.pywebview?.api?.open_platform_editor);
   const reservedEditorWindow = nativeEditorAvailable ? null : window.open('about:blank', '_blank');
+  renderReservedEditorStatus(reservedEditorWindow, platform, 'loading', '저장된 글, 이미지 4장, 플랫폼별 문서를 확인하고 있습니다.');
   let editorLaunchAttempted = false;
   if (triggerButton) {
     triggerButton.disabled = true;
@@ -1938,7 +1967,15 @@ async function openEditor(id, platform, automation = {}, triggerButton = null) {
     }
     toast(automation.autoPublish ? `${platform === 'naver' ? '네이버' : '티스토리'} 예약 발행 에디터를 열었습니다. 로그인 세션과 발행 결과를 확인합니다.` : `${platform === 'naver' ? '네이버' : '티스토리'} 에디터 탭을 열었습니다. 내용 확인 후 최종 발행을 직접 클릭하세요.`);
   } catch (error) {
-    if (!editorLaunchAttempted && reservedEditorWindow && !reservedEditorWindow.closed) reservedEditorWindow.close();
+    if (!editorLaunchAttempted) {
+      renderReservedEditorStatus(
+        reservedEditorWindow,
+        platform,
+        'failed',
+        error.message,
+        error.payload || {},
+      );
+    }
     toast(error.message, true);
   } finally {
     if (triggerButton) {

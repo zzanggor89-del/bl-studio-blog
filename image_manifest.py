@@ -406,7 +406,27 @@ def build_image_manifest_revision(
             production_mode = "deterministic_composite"
         elif missing_identity_asset:
             fallback_reason = "verified_product_asset_missing_context_fallback"
-        candidate = asset_by_slot.get(slot_id) or asset_by_role.get(legacy_role)
+        slot_candidate = asset_by_slot.get(slot_id)
+        candidate = slot_candidate or asset_by_role.get(legacy_role)
+        resolved_section_id = _clean(raw.get("sectionId"))
+        placement_migration = ""
+        if candidate and not hero:
+            candidate_section_id = _clean(candidate.get("sectionId"))
+            planned_heading = _clean(raw.get("section")).casefold()
+            candidate_heading = _clean(candidate.get("section")).casefold()
+            if (
+                slot_candidate is candidate
+                and candidate_section_id
+                and candidate_section_id != resolved_section_id
+                and planned_heading
+                and planned_heading == candidate_heading
+            ):
+                # Canonical document compilation may replace a legacy section
+                # id while retaining the exact heading. The immutable slot id
+                # plus an exact heading match is sufficient to migrate that
+                # placement without fuzzy remapping or another paid image call.
+                resolved_section_id = candidate_section_id
+                placement_migration = "exact_heading_same_slot"
         selected_binding = None
         execution_state = "pending"
         validation = {
@@ -496,7 +516,9 @@ def build_image_manifest_revision(
             )
             validation["generation"] = "failed" if hard_reject else "complete" if completed_status else candidate_status
             validation["visual"] = "human_hold" if human_hold else "passed" if not hard_reject else "failed"
-            validation["placement"] = "passed" if hero or _clean(candidate.get("sectionId")) == _clean(raw.get("sectionId")) else "failed"
+            validation["placement"] = "passed" if hero or _clean(candidate.get("sectionId")) == resolved_section_id else "failed"
+            if placement_migration:
+                validation["placementMigration"] = placement_migration
             if source_policy_mismatch:
                 validation["source"] = "failed"
                 validation["issues"].append("source_asset_policy_mismatch")
@@ -529,7 +551,7 @@ def build_image_manifest_revision(
             "layoutRole": layout_role,
             "semanticIntent": semantic_intent,
             "requestedSemanticIntent": requested_semantic_intent,
-            "sectionId": "" if hero else _clean(raw.get("sectionId")),
+            "sectionId": "" if hero else resolved_section_id,
             "subjectRefs": [item.get("subjectId") for item in subjects if item.get("subjectId")],
             "productType": physical_form,
             "sourceAssetMode": source_mode,
