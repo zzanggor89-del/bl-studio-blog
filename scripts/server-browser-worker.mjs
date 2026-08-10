@@ -1680,6 +1680,8 @@ async function dismissNaverDraftDialog(page) {
 
 async function naverBodyText(page) {
   return page.evaluate(() => {
+    const isComposerHint = (item) => /^나를 돌아보는 회고,?\s*뜻밖의 발견을 기다립니다\.?\s*#모두의회고$/
+      .test(String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim());
     const paragraphs = [...new Set(document.querySelectorAll(
       '.se-section-text .se-text-paragraph, .se-body .se-text-paragraph',
     ))].filter((item) => (
@@ -1687,6 +1689,7 @@ async function naverBodyText(page) {
       && !item.closest('.se-section-documentTitle, .se-documentTitle')
       && !item.closest('.se-placeholder, .__se_placeholder, [class*="placeholder"], [data-placeholder]')
       && !item.closest('[aria-hidden="true"]')
+      && !isComposerHint(item)
     ));
     return paragraphs
       .map((item) => String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim())
@@ -1712,11 +1715,13 @@ async function clearNaverEditorBody(page) {
     const candidateIndex = await paragraphs.evaluateAll((items) => {
       for (let index = items.length - 1; index >= 0; index -= 1) {
         const item = items[index];
+        const normalizedText = String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
         if (!item.getClientRects().length) continue;
         if (item.closest('.se-section-documentTitle, .se-documentTitle')) continue;
         if (item.closest('.se-placeholder, .__se_placeholder, [class*="placeholder"], [data-placeholder]')) continue;
         if (item.closest('[aria-hidden="true"]')) continue;
-        if (!String(item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim()) continue;
+        if (/^나를 돌아보는 회고,?\s*뜻밖의 발견을 기다립니다\.?\s*#모두의회고$/.test(normalizedText)) continue;
+        if (!normalizedText) continue;
         return index;
       }
       return -1;

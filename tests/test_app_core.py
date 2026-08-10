@@ -2808,6 +2808,7 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
         self.assertIn("const candidateIndex = await paragraphs.evaluateAll", server_source)
         self.assertIn("for (let attempt = 0; attempt < 120; attempt += 1)", server_source)
         self.assertIn("item.closest('.se-placeholder, .__se_placeholder, [class*=\"placeholder\"], [data-placeholder]')", server_source)
+        self.assertIn("const isComposerHint = (item)", server_source)
         self.assertIn("const resumeExistingDocument = Boolean(", server_source)
         self.assertIn("for (const block of resumeExistingDocument ? [] : blocks)", server_source)
         self.assertIn("await page.keyboard.press('Control+A')", server_source)
