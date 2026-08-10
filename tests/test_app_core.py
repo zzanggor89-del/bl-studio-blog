@@ -5265,6 +5265,26 @@ A. 증상과 생활 기록을 정리해 의료진과 상담합니다.
             source.index("generate_image_assets"),
         )
 
+    def test_tistory_missing_claim_markers_are_restored_from_claim_specs(self) -> None:
+        content = (
+            "도입 문단입니다.\n\n또 다른 도입 문단입니다.\n\n"
+            "## 복용 전 살펴볼 점\n\n공복을 피하고 정해진 간격을 확인하는 것이 중요합니다.\n\n"
+            "## 함께 보면 좋은 글\n\n관련 글을 확인합니다."
+        )
+        repaired, reasons = app.restore_missing_claim_markers_from_specs(
+            content,
+            ["clm_meal", "clm_interval"],
+            [
+                {"claimId": "clm_meal", "canonicalStatement": "공복을 피해 복용합니다."},
+                {"claimId": "clm_interval", "canonicalStatement": "복용 간격은 4시간 이상으로 합니다."},
+            ],
+        )
+        self.assertIn("〔C:clm_meal〕", repaired)
+        self.assertIn("〔C:clm_interval〕", repaired)
+        self.assertIn("missing_claim_marker_rebound_to_existing_paragraph", reasons)
+        self.assertIn("missing_claim_block_regenerated_from_spec", reasons)
+        self.assertLess(repaired.index("공식 자료에서 다시 확인할 점"), repaired.index("함께 보면 좋은 글"))
+
     def test_image_regeneration_rebases_ready_manifest_after_document_finalize(self) -> None:
         source = inspect.getsource(app.regenerate_draft_images)
 

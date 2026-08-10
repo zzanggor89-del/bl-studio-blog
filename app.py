@@ -117,7 +117,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.02"
+APP_VERSION = "1.9.03"
 PUBLISH_PACKAGE_RENDERER_VERSION = 3
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -20957,6 +20957,81 @@ def platform_body_similarity(left: str, right: str) -> float:
     )
 
 
+def restore_missing_claim_markers_from_specs(
+    annotated_markdown: str,
+    missing_claim_ids: list[str],
+    claim_specs: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """Restore dropped ClaimSpec bindings without asking the model again."""
+    value = normalize_draft_markdown(annotated_markdown)
+    specs = {
+        str(item.get("claimId") or ""): item
+        for item in claim_specs
+        if isinstance(item, dict) and str(item.get("claimId") or "")
+    }
+    stop_words = {"그리고", "그러나", "경우", "대한", "따라", "통해", "위해", "제품", "확인"}
+
+    def terms(text: str) -> set[str]:
+        return {
+            token.casefold() for token in re.findall(r"[0-9A-Za-z가-힣]{2,}", str(text or ""))
+            if token.casefold() not in stop_words
+        }
+
+    blocks = re.split(r"(\n\s*\n)", value)
+    additions: list[str] = []
+    repairs: list[str] = []
+    inside_auxiliary = False
+    eligible_indexes: list[int] = []
+    for index, block in enumerate(blocks):
+        stripped = block.strip()
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*$", stripped)
+        if heading:
+            inside_auxiliary = is_auxiliary_section_heading(heading.group(1))
+            continue
+        if stripped and not inside_auxiliary and not stripped.startswith("|"):
+            eligible_indexes.append(index)
+
+    for claim_id in unique([str(item) for item in missing_claim_ids if str(item)]):
+        if f"〔C:{claim_id}〕" in value:
+            continue
+        statement = str((specs.get(claim_id) or {}).get("canonicalStatement") or "").strip()
+        if not statement:
+            continue
+        statement_terms = terms(statement)
+        best_index = -1
+        best_score = 0.0
+        for index in eligible_indexes:
+            plain = strip_claim_markers(blocks[index])
+            plain_terms = terms(plain)
+            overlap = len(statement_terms & plain_terms) / max(1, len(statement_terms))
+            sequence = difflib.SequenceMatcher(None, plain[:500], statement[:500]).ratio()
+            score = overlap * 0.8 + sequence * 0.2
+            if score > best_score:
+                best_index, best_score = index, score
+        if best_index >= 0 and best_score >= 0.24:
+            blocks[best_index] = blocks[best_index].rstrip() + f" 〔C:{claim_id}〕"
+            repairs.append("missing_claim_marker_rebound_to_existing_paragraph")
+        else:
+            additions.append(f"{statement} 〔C:{claim_id}〕")
+            repairs.append("missing_claim_block_regenerated_from_spec")
+
+    repaired = normalize_draft_markdown("".join(blocks))
+    if additions:
+        auxiliary = re.search(
+            r"(?m)^##\s+(?:FAQ|자주\s*묻|참고\s*자료|출처|태그|관련\s*글|함께\s*보면).*$",
+            repaired,
+            re.I,
+        )
+        grounded_section = "## 공식 자료에서 다시 확인할 점\n\n" + "\n\n".join(additions)
+        if auxiliary:
+            repaired = normalize_draft_markdown(
+                repaired[:auxiliary.start()].rstrip() + "\n\n" + grounded_section + "\n\n" + repaired[auxiliary.start():]
+            )
+        else:
+            repaired = normalize_draft_markdown(repaired + "\n\n" + grounded_section)
+    return repaired, unique(repairs)
+
+
 def request_tistory_platform_rewrite(
     draft: dict[str, Any],
     canonical_document: dict[str, Any],
@@ -21974,7 +22049,25 @@ def finalize_tistory_variant(
     final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
     missing_claim_ids = sorted(required_claim_ids.difference(final_claim_ids))
     if missing_claim_ids:
-        raise ValueError("tistory_post_finalize_missing_claim_ids:" + ",".join(missing_claim_ids))
+        restored, marker_repairs = restore_missing_claim_markers_from_specs(
+            str(target.get("annotatedContent") or target.get("content") or ""),
+            missing_claim_ids,
+            list(parent.get("claimSpecs") or target.get("claimSpecs") or []),
+        )
+        if marker_repairs:
+            target["annotatedContent"] = restored
+            target["content"] = strip_claim_markers(restored)
+            target["contentBlocks"] = parse_content_blocks(target["content"])
+            repairs.extend(marker_repairs)
+            target, bundle = finalize_platform_evidence_contract(
+                target,
+                "tistory",
+                article_id=str(article_id or parent.get("id") or target.get("parentId") or ""),
+            )
+            final_claim_ids = set(re.findall(r"〔C:([^〕]+)〕", str(target.get("annotatedContent") or "")))
+            missing_claim_ids = sorted(required_claim_ids.difference(final_claim_ids))
+        if missing_claim_ids:
+            raise ValueError("tistory_post_finalize_missing_claim_ids:" + ",".join(missing_claim_ids))
     actual_faq_count = len(parse_legacy_faq(str(target.get("annotatedContent") or target.get("content") or "")))
     if actual_faq_count != faq_count:
         raise ValueError(f"tistory_post_finalize_faq_count_mismatch:{actual_faq_count}/{faq_count}")
