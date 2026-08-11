@@ -242,5 +242,59 @@ class PublishPackageAuditTests(unittest.TestCase):
         self.assertEqual(audit["repairScope"], "renderer")
 
 
+class PostPublicationAuditTests(unittest.TestCase):
+    def test_tistory_public_markup_is_compared_with_frozen_package(self) -> None:
+        import app
+
+        html = """<article class="entry-content">
+        <p style="margin:0 auto 28px !important">본문입니다.</p>
+        <figure data-ke-type="image"><img src="1.jpg"></figure>
+        <figure data-ke-type="image"><img src="2.jpg"></figure>
+        <figure data-ke-type="image"><img src="3.jpg"></figure>
+        <figure data-ke-type="image"><img src="4.jpg"></figure>
+        <table><tr><td>값</td></tr></table>
+        <h2>자주 묻는 질문</h2><h3>Q1. 하나</h3><h3>Q2. 둘</h3><h3>Q3. 셋</h3>
+        <h2>함께 보면 좋은 글</h2><a href="https://example.test/related">관련 글</a>
+        </article>"""
+        audit = app.audit_public_post_markup(html, "tistory", {
+            "totalImageCount": 4, "nativeTableCount": 1,
+            "faqQuestionCount": 3, "faqGroupCount": 1,
+            "relatedSectionCount": 1, "relatedLinkCount": 1,
+            "paragraphCount": 1,
+        })
+        self.assertTrue(audit["passed"], audit)
+        self.assertEqual(audit["metrics"]["imageCount"], 4)
+
+    def test_due_publication_audit_updates_state_without_republishing(self) -> None:
+        import app
+        from job_store import JobStore
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            queue_file = root / "queue.json"
+            row = {
+                "id": "publish-1", "draftId": "draft-1", "platform": "naver",
+                "title": "공개 글", "status": "published",
+                "publishedUrl": "https://blog.naver.com/example/123",
+                "postPublishAuditDueAt": "2020-01-01T00:00:00+00:00",
+            }
+            app.write_json(queue_file, [row])
+            store = JobStore(root / "jobs.sqlite3")
+            with (
+                patch.object(app, "QUEUE_FILE", queue_file),
+                patch.object(app, "JOB_STORE", store),
+                patch.object(app, "audit_public_post_url", return_value={
+                    "passed": True, "state": "passed", "blockingIssues": [],
+                    "indexCheck": {"status": "platform_managed"},
+                }),
+            ):
+                result = app.run_due_post_publish_audits()
+                saved = app.read_json(queue_file, [])[0]
+            self.assertEqual(result["checked"], 1)
+            self.assertEqual(saved["status"], "published")
+            self.assertEqual(saved["postPublishAuditState"], "completed")
+            self.assertNotIn("postPublishAuditDueAt", saved)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1065,9 +1065,9 @@ async function openJobDiagnostics(jobId) {
     const checkpoints = diagnostics.checkpoints || {};
     const usage = diagnostics.usage || {};
     const events = (job.events || []).slice(0, 8);
-    const packageAudit = job.metadata?.editorPackageAudit || job.metadata?.preflightPackageAudit || {};
+    const packageAudit = job.metadata?.editorPackageAudit || job.metadata?.preflightPackageAudit || job.metadata?.postPublishAudit || {};
     const packageAuditChecks = Array.isArray(packageAudit.checks) ? packageAudit.checks : [];
-    const packageAuditMarkup = packageAuditChecks.length ? `<section class="inspector-panel ${packageAudit.passed === true ? '' : 'warn'}"><div class="inspector-head"><span class="card-kicker">PUBLISH PACKAGE</span><strong>${packageAudit.passed === true ? '검사 통과' : '확인 필요'}</strong></div><p>${escapeHtml(packageAudit.stage === 'pre_editor' ? '에디터 입력 전 패키지' : '에디터 입력 결과')} · ${escapeHtml(packageAudit.platform === 'tistory' ? '티스토리' : '네이버')}</p>${packageAuditChecks.map((item) => `<small class="${item.passed ? '' : 'warn-text'}">${item.passed ? '✓' : '!'} ${escapeHtml(item.label || item.code)} · ${escapeHtml(item.message || '')}</small>`).join('')}</section>` : '';
+    const packageAuditMarkup = packageAuditChecks.length ? `<section class="inspector-panel ${packageAudit.passed === true ? '' : 'warn'}"><div class="inspector-head"><span class="card-kicker">PUBLISH PACKAGE</span><strong>${packageAudit.passed === true ? '검사 통과' : '확인 필요'}</strong></div><p>${escapeHtml(packageAudit.stage === 'pre_editor' ? '에디터 입력 전 패키지' : packageAudit.url ? '실제 공개 글 재점검' : '에디터 입력 결과')} · ${escapeHtml(packageAudit.platform === 'tistory' ? '티스토리' : '네이버')}</p>${packageAuditChecks.map((item) => `<small class="${item.passed ? '' : 'warn-text'}">${item.passed ? '✓' : '!'} ${escapeHtml(item.label || item.code)} · ${escapeHtml(item.message || `${item.observed ?? '-'} / ${item.expected ?? '-'}`)}</small>`).join('')}</section>` : '';
     const root = $('#modal-root');
     root.classList.remove('hidden');
     root.innerHTML = `<section class="modal-card job-diagnostics"><header class="modal-head"><div><span class="card-kicker">JOB DIAGNOSTICS</span><h2>${escapeHtml(job.title || job.keyword || '작업 상세')}</h2><p>실패 단계와 보존된 결과, 재개 시 추가 호출 범위를 확인합니다.</p></div><button class="modal-close" aria-label="닫기">×</button></header><div class="diagnostic-grid"><section class="inspector-panel ${failure.code ? 'warn' : ''}"><div class="inspector-head"><span class="card-kicker">FAILURE</span><strong>${escapeHtml(failure.code || statusLabel(job.status))}</strong></div><p>${escapeHtml(failure.message || job.error || job.stageLabel || '오류 정보가 없습니다.')}</p><small>실패 단계 ${escapeHtml(failure.stage || job.metadata?.failedStage || job.stage || '-')}</small>${failure.action ? `<small class="warn-text">조치: ${escapeHtml(failure.action)}</small>` : ''}</section><section class="inspector-panel"><div class="inspector-head"><span class="card-kicker">CHECKPOINTS</span><strong>${number((checkpoints.stages || []).length)}개 보존</strong></div><p>${escapeHtml((checkpoints.stages || []).join(' → ') || '저장된 체크포인트 없음')}</p><small>유료 결과 보존: ${escapeHtml((checkpoints.preservedPaidStages || []).join(', ') || '없음')}</small></section>${packageAuditMarkup}<section class="inspector-panel"><div class="inspector-head"><span class="card-kicker">COST LEDGER</span><strong>$${Number(usage.estimatedCostUsd || 0).toFixed(4)} 추정</strong></div><p>호출 ${number(usage.requests || 0)}회 · 계산 가능 실제 비용 $${Number(usage.actualCostUsd || 0).toFixed(4)}</p><small>이미지 판매처 단가는 범위 추정이며 정확 비용으로 표시하지 않습니다.</small></section><section class="inspector-panel diagnostic-events"><div class="inspector-head"><span class="card-kicker">TIMELINE</span><strong>최근 단계</strong></div>${events.map((item) => `<div><span>${escapeHtml(item.stage || '-')}</span><small>${escapeHtml(item.message || item.status || '')}</small></div>`).join('') || '<p>기록된 이벤트가 없습니다.</p>'}</section></div><div class="modal-actions">${diagnostics.retryAvailable ? `<button class="btn btn-primary" type="button" data-diagnostic-resume="${escapeAttr(job.id)}">실패 단계부터 이어하기</button>` : ''}<button class="btn" type="button" data-diagnostic-close>닫기</button></div></section>`;
@@ -1086,7 +1086,7 @@ function platformStatusMarkup(job) {
   return `<div class="platform-status-list">${job.platformJobs.map((item) => {
     const label = item.platform === 'tistory' ? '티스토리' : '네이버';
     const warning = ['failed','blocked','interrupted','waiting_review','submitted_unconfirmed'].includes(item.status);
-    const hasAudit = Boolean(item.metadata?.editorPackageAudit || item.metadata?.preflightPackageAudit);
+    const hasAudit = Boolean(item.metadata?.editorPackageAudit || item.metadata?.preflightPackageAudit || item.metadata?.postPublishAudit);
     return hasAudit
       ? `<button type="button" class="platform-status ${warning ? 'warn' : ''}" data-platform-audit-job="${escapeAttr(item.id)}" title="발행 패키지 검사 결과 보기">${label} · ${escapeHtml(statusLabel(item.status))}</button>`
       : `<span class="platform-status ${warning ? 'warn' : ''}" title="${escapeAttr(item.metadata?.blockReason || item.stageLabel || '')}">${label} · ${escapeHtml(statusLabel(item.status))}</span>`;
@@ -1101,6 +1101,17 @@ function scheduleStatusMarkup(job) {
   const metadata = source.metadata || {};
   const scheduleAt = String(metadata.scheduleAt || '');
   const blockReason = String(metadata.blockReason || '');
+  const postAuditState = String(metadata.postPublishAuditState || '');
+  if (postAuditState === 'needs_review') {
+    const issues = metadata.postPublishAudit?.blockingIssues || [];
+    return `<div class="queue-schedule blocked" title="${escapeAttr(issues.join(', '))}"><span>공개 글 확인 필요</span><strong>${escapeHtml(issues.join(' · ') || '발행 후 구조 검사에서 확인할 항목이 있습니다.')}</strong></div>`;
+  }
+  if (postAuditState === 'pending') {
+    return `<div class="queue-schedule"><span>공개 글 재점검 예약</span><strong>${escapeHtml(metadata.postPublishAuditDueAt ? formatScheduleDate(metadata.postPublishAuditDueAt) : '대기 중')}</strong></div>`;
+  }
+  if (postAuditState === 'completed') {
+    return '<div class="queue-schedule"><span>공개 글 점검 완료</span><strong>이미지·표·FAQ·관련 글 확인</strong></div>';
+  }
   if (source.status === 'blocked') {
     const reason = blockReason || '근거 자료 검수에서 차단되어 자동발행하지 않습니다.';
     return `<div class="queue-schedule blocked" title="${escapeAttr(reason)}"><span>자동발행 중지</span><strong>${escapeHtml(reason)}</strong></div>`;

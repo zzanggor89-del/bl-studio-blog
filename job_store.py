@@ -1398,6 +1398,17 @@ class JobStore:
             ).fetchone()
         return _decode(row["payload_json"], {}) if row else {}
 
+    def latest_publish_package(self, article_id: str, platform: str) -> dict[str, Any]:
+        """Return the newest immutable package for post-publication comparison."""
+        platform = "tistory" if str(platform).lower() == "tistory" else "naver"
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                """SELECT payload_json FROM publish_packages
+                WHERE article_id=? AND platform=? ORDER BY updated_at DESC, rowid DESC LIMIT 1""",
+                (str(article_id), platform),
+            ).fetchone()
+        return _decode(row["payload_json"], {}) if row else {}
+
     # ------------------------------------------------------------------
     # Immutable image revisions, active pointer, render execution, outbox
     # ------------------------------------------------------------------

@@ -123,7 +123,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.13.0"
 PUBLISH_PACKAGE_RENDERER_VERSION = 6
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -181,6 +181,8 @@ DATA_LOCK = threading.RLock()
 SERVER_BROWSER_LOCK = threading.RLock()
 BATCH_JOB_LOCK = threading.RLock()
 PIPELINE_DISPATCH_LOCK = threading.RLock()
+POST_PUBLISH_AUDIT_LOCK = threading.RLock()
+POST_PUBLISH_AUDIT_STOP = threading.Event()
 BATCH_JOB_THREADS: dict[str, threading.Thread] = {}
 JOB_THREADS: dict[str, threading.Thread] = {}
 KEYWORD_CATALOG = KeywordCatalog(DATA)
@@ -1462,6 +1464,7 @@ class PublicArticleTextParser(HTMLParser):
     REGION_MARKERS = (
         "article-body", "article__body", "article-content", "article_content",
         "entry-content", "post-content", "main-content", "maincontent",
+        "tt_article_useless_p_margin", "contents_style", "article-view",
         "sf-detail-body-wrapper", "nhsuk-main-wrapper", "rich-text",
         # Naver's mobile public document has no mainFrame wrapper and may not
         # close the SmartEditor region with one of the legacy footer markers.
@@ -11237,6 +11240,7 @@ def build_frozen_publish_package(
             if item.get("kind") == "related_links" and str(item.get("sourceBlockId") or "")
         }),
         "imageAnchorCount": len(editor_package.get("imageAnchors") or []),
+        "paragraphCount": sum(1 for item in blocks if item.get("kind") == "paragraph"),
         "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
     }
     source_link_count = sum(
@@ -24642,6 +24646,193 @@ def verify_remote_public_post(url: str, expected_title: str = "") -> dict[str, A
         return {"confirmed": False, "reason": type(exc).__name__, "error": str(exc)[:300], "checkedAt": now_iso()}
 
 
+def _balanced_public_article_region(page: str) -> str:
+    """Extract a known article container while respecting nested same-name tags."""
+    source = str(page or "")
+    start = re.search(
+        r'<(article|main|div)\b[^>]*(?:class|id)=["\'][^"\']*(?:se-main-container|tt_article_useless_p_margin|contents_style|article-view|entry-content|post-content)[^"\']*["\'][^>]*>',
+        source,
+        flags=re.I,
+    )
+    if not start:
+        return source
+    tag = str(start.group(1) or "div").lower()
+    depth = 1
+    for token in re.finditer(rf'</?{re.escape(tag)}\b[^>]*>', source[start.end():], flags=re.I):
+        value = token.group(0)
+        if value.startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return source[start.start():start.end() + token.end()]
+        elif not value.rstrip().endswith("/>"):
+            depth += 1
+    return source[start.start():]
+
+
+def audit_public_post_markup(
+    page: str,
+    platform: str,
+    expected: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare public article markup with the frozen PublishPackage contract."""
+    kind = "tistory" if str(platform).lower() == "tistory" else "naver"
+    contract = expected if isinstance(expected, dict) else {}
+    article_html = extract_naver_article_html(page) if kind == "naver" else _balanced_public_article_region(page)
+    article_html = article_html or str(page or "")
+    visible_text = extract_public_article_text(article_html) or strip_html(article_html)
+    if kind == "naver":
+        image_count = len(re.findall(r'class=["\'][^"\']*\bse-component\b[^"\']*\bse-image\b', article_html, flags=re.I))
+        table_count = len(re.findall(r'class=["\'][^"\']*\bse-component\b[^"\']*\bse-table\b', article_html, flags=re.I))
+        related_card_count = len(re.findall(r'class=["\'][^"\']*\bse-component\b[^"\']*\bse-oglink\b', article_html, flags=re.I))
+    else:
+        image_count = len(re.findall(r'<figure\b[^>]*(?:data-ke-type=["\']image["\']|class=["\'][^"\']*imageblock)', article_html, flags=re.I))
+        if not image_count:
+            image_count = len(re.findall(r'<img\b', article_html, flags=re.I))
+        table_count = len(re.findall(r'<table\b', article_html, flags=re.I))
+        related_card_count = len(re.findall(r'<a\b[^>]+href=["\']https?://', article_html, flags=re.I))
+    faq_question_count = len(re.findall(r'(?<![0-9A-Za-z가-힣])Q\s*\d+\s*[.:：)]', visible_text, flags=re.I))
+    faq_group_count = visible_text.count("자주 묻는 질문")
+    related_section_count = visible_text.count("함께 보면 좋은 글")
+    paragraph_count = len(re.findall(r'<p\b', article_html, flags=re.I))
+    spaced_paragraph_count = len(re.findall(r'<p\b[^>]+style=["\'][^"\']*margin\s*:\s*0\s+auto\s+28px', article_html, flags=re.I))
+    raw_markdown_table_count = len(re.findall(r'(?m)^\s*\|?\s*:?-{3,}', visible_text))
+    related_urls = [str(item) for item in (contract.get("relatedLinkUrls") or []) if str(item).strip()]
+    leaked_related_urls = [url for url in related_urls if url in visible_text]
+    expected_images = int(contract.get("totalImageCount") or 0)
+    expected_tables = int(contract.get("nativeTableCount") or 0)
+    expected_faq = int(contract.get("faqQuestionCount") or 0)
+    expected_faq_groups = int(contract.get("faqGroupCount") or (1 if expected_faq else 0))
+    expected_related_groups = int(contract.get("relatedSectionCount") or (1 if contract.get("relatedLinkCount") else 0))
+    expected_paragraphs = int(contract.get("paragraphCount") or 0)
+    checks: list[dict[str, Any]] = []
+
+    def add(code: str, passed: bool, label: str, observed: Any, wanted: Any, *, severity: str = "blocking") -> None:
+        checks.append({"code": code, "passed": bool(passed), "label": label, "observed": observed, "expected": wanted, "severity": severity})
+
+    add("public_images_complete", not expected_images or image_count >= expected_images, "공개 이미지", image_count, expected_images)
+    add("public_tables_preserved", table_count == expected_tables, "공개 표", table_count, expected_tables)
+    add("public_faq_count", faq_question_count == expected_faq, "공개 FAQ", faq_question_count, expected_faq)
+    add("public_faq_single_group", faq_group_count == expected_faq_groups, "FAQ 묶음", faq_group_count, expected_faq_groups)
+    add("public_related_single_group", related_section_count == expected_related_groups, "함께 보면 좋은 글", related_section_count, expected_related_groups)
+    add("public_related_cards", not contract.get("relatedLinkCount") or related_card_count >= int(contract.get("relatedLinkCount") or 0), "관련 글 카드", related_card_count, int(contract.get("relatedLinkCount") or 0))
+    add("public_raw_table_absent", raw_markdown_table_count == 0, "깨진 표 문법", raw_markdown_table_count, 0)
+    add("public_related_raw_url_absent", kind != "naver" or not leaked_related_urls, "네이버 원문 URL 제거", len(leaked_related_urls), 0)
+    add("public_paragraph_spacing", kind != "tistory" or not expected_paragraphs or spaced_paragraph_count >= expected_paragraphs, "티스토리 문단 간격", spaced_paragraph_count, expected_paragraphs)
+    blocking = [item["code"] for item in checks if not item["passed"] and item["severity"] == "blocking"]
+    return {
+        "schemaVersion": 1,
+        "platform": kind,
+        "state": "passed" if not blocking else "needs_review",
+        "passed": not blocking,
+        "checks": checks,
+        "blockingIssues": blocking,
+        "metrics": {
+            "imageCount": image_count, "tableCount": table_count,
+            "faqQuestionCount": faq_question_count, "faqGroupCount": faq_group_count,
+            "relatedSectionCount": related_section_count, "relatedCardCount": related_card_count,
+            "paragraphCount": paragraph_count, "spacedParagraphCount": spaced_paragraph_count,
+        },
+        "checkedAt": now_iso(),
+    }
+
+
+def audit_public_post_url(
+    url: str,
+    platform: str,
+    expected: dict[str, Any] | None = None,
+    *,
+    include_index: bool = False,
+) -> dict[str, Any]:
+    """Fetch one public post and record structural and optional index checks."""
+    kind = "tistory" if str(platform).lower() == "tistory" else "naver"
+    try:
+        page = fetch_public_naver_post_page(url, timeout=10) if kind == "naver" else fetch_text(url, timeout=10)
+        structure = audit_public_post_markup(page, kind, expected)
+    except Exception as exc:
+        structure = {
+            "schemaVersion": 1, "platform": kind, "state": "inconclusive", "passed": False,
+            "checks": [], "blockingIssues": ["public_page_fetch_failed"],
+            "error": f"{type(exc).__name__}: {str(exc)[:240]}", "checkedAt": now_iso(),
+        }
+    if include_index and kind == "tistory":
+        index = inspect_search_console_url(url)
+    elif include_index:
+        index = {"ok": True, "status": "platform_managed", "note": "네이버 블로그 색인은 네이버 플랫폼에서 관리합니다."}
+    else:
+        index = {"ok": False, "status": "scheduled", "note": "지연 재점검 때 확인합니다."}
+    state = str(structure.get("state") or "inconclusive")
+    if include_index and kind == "tistory" and index.get("status") == "indexed" and structure.get("passed"):
+        state = "passed"
+    elif include_index and kind == "tistory" and index.get("status") not in {"indexed", "not_configured", "not_connected"}:
+        state = "pending_index" if structure.get("passed") else state
+    return {**structure, "state": state, "indexCheck": index, "url": str(url or ""), "checkedAt": now_iso()}
+
+
+def run_due_post_publish_audits(*, force_id: str = "", limit: int = 5) -> dict[str, Any]:
+    """Recheck published rows without ever resubmitting their editor package."""
+    now = datetime.now(timezone.utc)
+    with POST_PUBLISH_AUDIT_LOCK:
+        queue_snapshot = [dict(item) for item in read_json(QUEUE_FILE, []) if isinstance(item, dict)]
+        targets = []
+        for item in queue_snapshot:
+            if item.get("status") != "published" or not str(item.get("publishedUrl") or "").startswith(("http://", "https://")):
+                continue
+            if force_id and str(item.get("id") or "") != str(force_id):
+                continue
+            due = parsed_source_datetime(item.get("postPublishAuditDueAt"))
+            if not force_id and (not due or due.astimezone(timezone.utc) > now):
+                continue
+            targets.append(item)
+            if len(targets) >= max(1, min(20, int(limit or 5))):
+                break
+    results: list[dict[str, Any]] = []
+    for target in targets:
+        platform = "tistory" if str(target.get("platform") or "").lower() == "tistory" else "naver"
+        package = JOB_STORE.latest_publish_package(str(target.get("draftId") or ""), platform)
+        expected = package.get("expected") if isinstance(package.get("expected"), dict) else {}
+        audit = audit_public_post_url(str(target.get("publishedUrl") or ""), platform, expected, include_index=True)
+        attempts = int(target.get("postPublishAuditAttempts") or 0) + 1
+        complete = bool(audit.get("passed")) and str((audit.get("indexCheck") or {}).get("status") or "") in {"indexed", "not_configured", "not_connected", "platform_managed"}
+        exhausted = attempts >= 3
+        state = "completed" if complete else ("needs_review" if exhausted else "pending")
+        next_due = ""
+        if state == "pending":
+            delay = timedelta(hours=12) if audit.get("state") == "pending_index" else timedelta(minutes=30)
+            next_due = (now + delay).astimezone().isoformat(timespec="seconds")
+        with POST_PUBLISH_AUDIT_LOCK:
+            queue = read_json(QUEUE_FILE, [])
+            current = next((item for item in queue if isinstance(item, dict) and str(item.get("id") or "") == str(target.get("id") or "")), None)
+            if not current or current.get("status") != "published":
+                continue
+            current["postPublishAudit"] = audit
+            current["postPublishAuditAttempts"] = attempts
+            current["postPublishAuditState"] = state
+            if next_due:
+                current["postPublishAuditDueAt"] = next_due
+            else:
+                current.pop("postPublishAuditDueAt", None)
+            write_json(QUEUE_FILE, queue)
+        JOB_STORE.update_job(
+            str(target.get("id") or ""),
+            metadata={
+                "postPublishAudit": audit,
+                "postPublishAuditState": state,
+                "postPublishAuditDueAt": next_due,
+            },
+        )
+        results.append({"id": str(target.get("id") or ""), "state": state, "audit": audit})
+    return {"checked": len(results), "results": results, "checkedAt": now_iso()}
+
+
+def post_publish_audit_loop() -> None:
+    """Run delayed public verification independently from generation and publishing."""
+    while not POST_PUBLISH_AUDIT_STOP.wait(60):
+        try:
+            run_due_post_publish_audits()
+        except Exception as exc:
+            print(f"post publish audit loop failed: {type(exc).__name__}: {exc}")
+
+
 def remote_post_id_from_url(url: str) -> str:
     value = str(url or "")
     for pattern in (r"[?&]logNo=(\d+)", r"/entry/([^/?#]+)$", r"/(\d+)(?:[/?#]|$)"):
@@ -25219,6 +25410,22 @@ class AppHandler(BaseHTTPRequestHandler):
             return json_response(self, post or {"error": "작성글을 찾지 못했습니다."}, 200 if post else 404)
         if parsed.path == "/api/queue":
             return json_response(self, read_json(QUEUE_FILE, []))
+        if parsed.path == "/api/publication-audits":
+            rows = [
+                {
+                    "id": str(item.get("id") or ""),
+                    "draftId": str(item.get("draftId") or ""),
+                    "platform": str(item.get("platform") or "naver"),
+                    "title": str(item.get("title") or ""),
+                    "publishedUrl": str(item.get("publishedUrl") or ""),
+                    "state": str(item.get("postPublishAuditState") or "not_scheduled"),
+                    "attempts": int(item.get("postPublishAuditAttempts") or 0),
+                    "nextCheckAt": str(item.get("postPublishAuditDueAt") or ""),
+                    "audit": item.get("postPublishAudit") if isinstance(item.get("postPublishAudit"), dict) else {},
+                }
+                for item in read_json(QUEUE_FILE, []) if isinstance(item, dict) and item.get("status") == "published"
+            ]
+            return json_response(self, {"audits": rows, "pending": sum(1 for item in rows if item["state"] == "pending")})
         if parsed.path == "/api/sources":
             return json_response(self, read_json(SOURCES_FILE, []))
         if parsed.path == "/api/assets":
@@ -26208,6 +26415,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     JOB_STORE.transition_publish_job(item_id, "QUEUED", event="user_retry_requested")
                 record_publish_event(updated, "retry_queued")
                 return json_response(self, {"ok": True, "item": updated})
+            if parsed.path == "/api/publication-audits/run":
+                return json_response(self, {"ok": True, **run_due_post_publish_audits(force_id=str(payload.get("id") or ""), limit=int(payload.get("limit") or 5))})
             if parsed.path == "/api/queue/published":
                 item_id = str(payload.get("id", ""))
                 queue = read_json(QUEUE_FILE, [])
@@ -26267,6 +26476,15 @@ class AppHandler(BaseHTTPRequestHandler):
                     JOB_STORE.update_job(item_id, status="submitted_unconfirmed", stage="publish_unconfirmed", stageLabel="발행 제출됨 · 원격 후속 검증 필요", progress=100, recoverable=True, error=updated["error"])
                     record_publish_event(updated, "submitted_unconfirmed", updated["error"])
                     return json_response(self, {"ok": True, "confirmed": False, "item": updated, "publishJob": durable}, 202)
+                package = JOB_STORE.latest_publish_package(str(updated.get("draftId") or ""), str(updated.get("platform") or "naver"))
+                expected_package = package.get("expected") if isinstance(package.get("expected"), dict) else {}
+                post_publish_audit = audit_public_post_url(
+                    published_url,
+                    str(updated.get("platform") or "naver"),
+                    expected_package,
+                    include_index=False,
+                )
+                proof["postPublishAudit"] = post_publish_audit
                 durable = JOB_STORE.transition_publish_job(
                     item_id,
                     "PUBLISHED",
@@ -26281,10 +26499,21 @@ class AppHandler(BaseHTTPRequestHandler):
                 updated["publishedUrl"] = published_url
                 updated["remotePostId"] = remote_post_id
                 updated["verification"] = proof
+                updated["postPublishAudit"] = post_publish_audit
+                updated["postPublishAuditAttempts"] = 0
+                updated["postPublishAuditState"] = "pending"
+                updated["postPublishAuditDueAt"] = (datetime.now(timezone.utc) + timedelta(minutes=15)).astimezone().isoformat(timespec="seconds")
                 for stale_key in ("failedAt", "error", "lastDispatchError"):
                     updated.pop(stale_key, None)
                 write_json(QUEUE_FILE, queue)
-                JOB_STORE.update_job(item_id, status="completed", stage="completed", stageLabel="사용자가 발행 완료를 기록함", progress=100)
+                JOB_STORE.update_job(
+                    item_id, status="completed", stage="completed", stageLabel="발행 완료 · 공개 결과 재점검 예약", progress=100,
+                    metadata={
+                        "postPublishAudit": post_publish_audit,
+                        "postPublishAuditState": "pending",
+                        "postPublishAuditDueAt": updated["postPublishAuditDueAt"],
+                    },
+                )
                 for editor_job in JOB_STORE.list_jobs(limit=500):
                     if editor_job.get("kind") != "editor_transfer":
                         continue
@@ -26668,6 +26897,8 @@ def main() -> None:
     port = int(os.environ.get("BLOGFLOW_PORT", "8765"))
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
     threading.Timer(1.0, resume_auto_engage_if_enabled).start()
+    POST_PUBLISH_AUDIT_STOP.clear()
+    threading.Thread(target=post_publish_audit_loop, name="blogflow-post-publish-audit", daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
     print(f"BL Studio running at {url}")
     if os.environ.get("BLOGFLOW_NO_BROWSER") != "1":
@@ -26677,6 +26908,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nStopping BL Studio")
     finally:
+        POST_PUBLISH_AUDIT_STOP.set()
         server.server_close()
 
 
