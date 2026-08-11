@@ -801,6 +801,7 @@ async function reportProgress(transfer, stage, stageLabel, progress, error = '',
     revisionHash: String(transfer?.revisionHash || ''),
     manifestRevisionId: String(transfer?.manifestRevisionId || ''),
     publishPackageHash: String(transfer?.publishPackageHash || ''),
+    preflightPackageAudit: transfer?.packageAudit || {},
     ...details,
   };
   try {
@@ -1113,6 +1114,9 @@ async function verifyEditorPackageDom(page, platform, transfer) {
         relatedLinkCount: body?.querySelectorAll('a[href]').length || 0,
         relatedLinkUrls: [...(body?.querySelectorAll('a[href]') || [])].map((item) => String(item.href || '')).filter(Boolean),
         faqQuestionCount: (normalize(body?.innerText || body?.textContent).match(/Q\d+\./g) || []).length,
+        faqGroupCount: [...(body?.querySelectorAll('h2,h3,h4') || [])].filter((item) => normalize(item.innerText || item.textContent) === '자주 묻는 질문').length,
+        relatedSectionCount: [...(body?.querySelectorAll('h2,h3,h4') || [])].filter((item) => normalize(item.innerText || item.textContent) === '함께 보면 좋은 글').length,
+        rawMarkdownTableCount: (normalize(body?.innerText || body?.textContent).match(/\|\s*:?-{3,}/g) || []).length,
         markerCount: body?.querySelectorAll('.blogflow-image-marker, [data-blogflow-upload-caret]').length || 0,
       };
     }
@@ -1145,6 +1149,9 @@ async function verifyEditorPackageDom(page, platform, transfer) {
       relatedLinkCount: relatedCards.length,
       relatedLinkUrls,
       faqQuestionCount: (bodyText.match(/Q\d+\./g) || []).length,
+      faqGroupCount: bodyNodes.filter((item) => normalize(item.innerText || item.textContent) === '자주 묻는 질문').length,
+      relatedSectionCount: bodyNodes.filter((item) => normalize(item.innerText || item.textContent) === '함께 보면 좋은 글').length,
+      rawMarkdownTableCount: (bodyText.match(/\|\s*:?-{3,}/g) || []).length,
       markerCount: 0,
     };
   }, platform);
@@ -1154,8 +1161,12 @@ async function verifyEditorPackageDom(page, platform, transfer) {
   if (normalize(observed.title) !== normalize(transfer.title)) failures.push('title_mismatch');
   if (Number(observed.bodyLength || 0) < Number(expected.minimumBodyTextLength || 0)) failures.push('body_too_short');
   if (Number(observed.imageCount || 0) < Number(expected.totalImageCount || 0)) failures.push('images_missing');
+  if (Number(observed.imageCount || 0) > Number(expected.totalImageCount || 0)) failures.push('images_extra');
   if (Number(observed.nativeTableCount || 0) < Number(expected.nativeTableCount || 0)) failures.push('native_tables_missing');
+  if (Number(observed.nativeTableCount || 0) > Number(expected.nativeTableCount || 0)) failures.push('native_tables_extra');
   if (Number(observed.relatedLinkCount || 0) < Number(expected.relatedLinkCount || 0)) failures.push('related_links_missing');
+  if (Number(observed.relatedSectionCount || 0) !== Number(expected.relatedSectionCount || 0)) failures.push('related_section_count_mismatch');
+  if (Number(observed.faqGroupCount || 0) !== Number(expected.faqGroupCount || 0)) failures.push('faq_group_count_mismatch');
   const canonicalUrl = (value) => {
     try {
       const parsed = new URL(String(value || ''));
@@ -1181,6 +1192,7 @@ async function verifyEditorPackageDom(page, platform, transfer) {
   }
   if (Number(observed.faqQuestionCount || 0) < Number(expected.faqQuestionCount || 0)) failures.push('faq_missing');
   if (Number(observed.faqQuestionCount || 0) > Number(expected.faqQuestionCount || 0)) failures.push('faq_duplicate');
+  if (Number(observed.rawMarkdownTableCount || 0) > 0) failures.push('raw_markdown_table_remaining');
   if (Number(observed.markerCount || 0) > 0) failures.push('image_markers_remaining');
   return {passed: failures.length === 0, failures, observed, expected};
 }

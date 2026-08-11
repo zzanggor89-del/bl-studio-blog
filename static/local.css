@@ -498,7 +498,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .queue-schedule.blocked { color: #fb9b61; }
 .queue-schedule.blocked strong { color: rgba(255,190,145,.76); }
 .platform-status-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
-.platform-status { padding: 3px 7px; border-radius: 999px; background: rgba(54,211,153,.10); color: #8fe1c2; font-size: 9px; font-weight: 750; line-height: 1.2; }
+.platform-status { padding: 3px 7px; border:0; border-radius: 999px; background: rgba(54,211,153,.10); color: #8fe1c2; font:inherit; font-size: 9px; font-weight: 750; line-height: 1.2; }
+button.platform-status { cursor:pointer; }
 .platform-status.warn { background: rgba(251,146,96,.11); color: #f6a170; }
 .queue-progress-line { display: flex; align-items: center; gap: 8px; }
 .queue-progress-line .mini-progress { flex: 1; min-width: 0; }

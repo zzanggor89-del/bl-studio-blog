@@ -123,8 +123,8 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.11.0"
-PUBLISH_PACKAGE_RENDERER_VERSION = 5
+APP_VERSION = "1.12.0"
+PUBLISH_PACKAGE_RENDERER_VERSION = 6
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
 SERVICE_AUTH_MODE = "password_session" if SERVICE_AUTH_PASSWORD else "disabled"
@@ -10808,6 +10808,84 @@ def publish_package_hash(package: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def publish_package_preflight_audit(
+    package: dict[str, Any],
+    *,
+    related_posts_available: bool = False,
+) -> dict[str, Any]:
+    """Audit the frozen renderer output before a live editor can consume it."""
+    platform = "tistory" if str(package.get("platform") or "").lower() == "tistory" else "naver"
+    expected = package.get("expected") if isinstance(package.get("expected"), dict) else {}
+    blocks = [item for item in (package.get("blocks") or []) if isinstance(item, dict)]
+    images = [item for item in (package.get("images") or []) if isinstance(item, dict)]
+    anchors = [item for item in (package.get("imageAnchors") or []) if isinstance(item, dict)]
+    source_counts = package.get("sourceBlockTypeCounts") if isinstance(package.get("sourceBlockTypeCounts"), dict) else {}
+    representative = str(expected.get("representativeAssetId") or "")
+    image_ids = [str(item.get("assetId") or item.get("id") or "") for item in images]
+    anchor_ids = [str(item.get("assetId") or "") for item in anchors]
+    body_count = sum(1 for identifier in image_ids if identifier and identifier != representative)
+    table_count = sum(1 for item in blocks if item.get("kind") == "table")
+    related_blocks = [item for item in blocks if item.get("kind") == "related_links"]
+    related_urls = unique([
+        str(link.get("url") or "").strip()
+        for item in related_blocks
+        for link in (item.get("links") or []) if isinstance(link, dict) and str(link.get("url") or "").strip()
+    ])
+    faq = editor_faq_diagnostics(blocks)
+    faq_source_ids = {
+        str(item.get("sourceBlockId") or "") for item in blocks
+        if str(item.get("sourceType") or "") == "faq_group" and str(item.get("sourceBlockId") or "")
+    }
+    related_source_ids = {
+        str(item.get("sourceBlockId") or "") for item in related_blocks
+        if str(item.get("sourceBlockId") or "")
+    }
+    plain_text = str(package.get("text") or "")
+    raw_table_artifacts = len(re.findall(r"(?m)^\s*\|?\s*:?-{3,}", plain_text))
+    paragraph_blocks = sum(1 for item in blocks if item.get("kind") == "paragraph")
+    paragraph_spacing_count = str(package.get("html") or "").count("margin:0 auto 28px !important")
+
+    checks: list[dict[str, Any]] = []
+
+    def add(code: str, passed: bool, *, severity: str, label: str, message: str, repair_scope: str) -> None:
+        checks.append({
+            "code": code,
+            "passed": bool(passed),
+            "severity": severity,
+            "label": label,
+            "message": message,
+            "repairScope": repair_scope,
+        })
+
+    add("title_present", bool(str(package.get("title") or "").strip()), severity="blocking", label="제목", message="확정 제목이 필요합니다.", repair_scope="renderer")
+    add("representative_exactly_one", bool(representative) and image_ids.count(representative) == 1, severity="blocking", label="대표 이미지", message="대표 이미지가 정확히 1장이어야 합니다.", repair_scope="image_manifest")
+    add("body_images_complete", body_count >= 3, severity="blocking", label="본문 이미지", message=f"본문 이미지 {body_count}/3장", repair_scope="image_manifest")
+    add("image_identity_unique", bool(image_ids) and all(image_ids) and len(set(image_ids)) == len(image_ids), severity="blocking", label="이미지 중복", message="같은 이미지가 중복 배치되면 안 됩니다.", repair_scope="image_manifest")
+    add("image_anchors_complete", len(anchor_ids) == len(image_ids) and set(anchor_ids) == set(image_ids), severity="blocking", label="이미지 위치", message=f"위치 연결 {len(set(anchor_ids))}/{len(set(image_ids))}장", repair_scope="renderer")
+    add("faq_single_group", len(faq_source_ids) == 1, severity="advisory", label="FAQ 묶음", message=f"FAQ 묶음 {len(faq_source_ids)}개", repair_scope="canonical_document")
+    add("faq_count_3_to_4", 3 <= int(faq.get("questionCount") or 0) <= 4, severity="advisory", label="FAQ 개수", message=f"FAQ {int(faq.get('questionCount') or 0)}개/권장 3~4개", repair_scope="canonical_document")
+    add("faq_questions_unique", int(faq.get("duplicateQuestionCount") or 0) == 0, severity="blocking", label="FAQ 중복", message="같은 FAQ 질문이 반복되면 안 됩니다.", repair_scope="canonical_document")
+    related_required = bool(related_posts_available or related_urls)
+    add("related_posts_single_group", (len(related_source_ids) == 1 and bool(related_urls)) if related_required else True, severity="advisory", label="함께 보면 좋은 글", message=f"관련 글 묶음 {len(related_source_ids)}개·링크 {len(related_urls)}개", repair_scope="renderer")
+    add("native_tables_preserved", table_count == int(source_counts.get("table") or 0), severity="blocking", label="표 변환", message=f"원문 표 {int(source_counts.get('table') or 0)}개·발행 표 {table_count}개", repair_scope="renderer")
+    add("raw_markdown_table_absent", raw_table_artifacts == 0, severity="blocking", label="깨진 표 문법", message=f"남은 Markdown 표 구문 {raw_table_artifacts}개", repair_scope="renderer")
+    add("paragraph_spacing_contract", paragraph_blocks == 0 or paragraph_spacing_count >= paragraph_blocks, severity="blocking", label="문단 간격", message=f"간격 적용 문단 {paragraph_spacing_count}/{paragraph_blocks}개", repair_scope="renderer")
+
+    blocking_issues = [item["code"] for item in checks if not item["passed"] and item["severity"] == "blocking"]
+    advisories = [item["code"] for item in checks if not item["passed"] and item["severity"] == "advisory"]
+    return {
+        "schemaVersion": 1,
+        "stage": "pre_editor",
+        "platform": platform,
+        "passed": not blocking_issues,
+        "checks": checks,
+        "blockingIssues": blocking_issues,
+        "advisories": advisories,
+        "repairScope": "none" if not blocking_issues else checks[next(index for index, item in enumerate(checks) if item["code"] == blocking_issues[0])]["repairScope"],
+        "createdAt": now_iso(),
+    }
+
+
 def verify_frozen_publish_package(
     package: dict[str, Any],
     *,
@@ -10849,6 +10927,9 @@ def verify_frozen_publish_package(
         issues.append("publish_package_representative_missing")
     if int(expected.get("faqDuplicateQuestionCount") or 0) > 0:
         issues.append("publish_package_duplicate_faq_questions")
+    package_audit = package.get("packageAudit") if isinstance(package.get("packageAudit"), dict) else {}
+    if int(package.get("schemaVersion") or 0) >= 6 and (not package_audit or package_audit.get("passed") is not True):
+        issues.append("publish_package_preflight_audit_failed")
     if str(package.get("packageHash") or "") != publish_package_hash(package):
         issues.append("publish_package_hash_mismatch")
     return unique(issues)
@@ -11147,6 +11228,15 @@ def build_frozen_publish_package(
         "nativeTableCount": sum(1 for item in blocks if item.get("kind") == "table"),
         "faqQuestionCount": int(faq_diagnostics["questionCount"]),
         "faqDuplicateQuestionCount": duplicate_faq_question_count,
+        "faqGroupCount": len({
+            str(item.get("sourceBlockId") or "") for item in blocks
+            if str(item.get("sourceType") or "") == "faq_group" and str(item.get("sourceBlockId") or "")
+        }),
+        "relatedSectionCount": len({
+            str(item.get("sourceBlockId") or "") for item in blocks
+            if item.get("kind") == "related_links" and str(item.get("sourceBlockId") or "")
+        }),
+        "imageAnchorCount": len(editor_package.get("imageAnchors") or []),
         "minimumBodyTextLength": max(200, int(len(str(editor_package.get("text") or "")) * 0.72)),
     }
     source_link_count = sum(
@@ -11157,10 +11247,6 @@ def build_frozen_publish_package(
         1 for item in package_images if not str(item.get("alt") or item.get("altText") or "").strip()
     )
     editorial_advisories: list[str] = []
-    if expected["faqQuestionCount"] < 3:
-        editorial_advisories.append(f"faq_short:{expected['faqQuestionCount']}/3")
-    if read_json(POSTS_FILE, []) and expected["relatedLinkCount"] < 1:
-        editorial_advisories.append("related_posts_missing")
     if sources and source_link_count < 1:
         editorial_advisories.append("official_sources_missing_from_render")
     if missing_alt_count:
@@ -11193,6 +11279,18 @@ def build_frozen_publish_package(
         "expected": expected,
         "createdAt": now_iso(),
     }
+    package_audit = publish_package_preflight_audit(
+        package,
+        related_posts_available=bool(read_json(POSTS_FILE, [])),
+    )
+    package["packageAudit"] = package_audit
+    editorial_advisories.extend(package_audit.get("advisories") or [])
+    package["platformIssues"] = unique(editorial_advisories)
+    if not package_audit.get("passed"):
+        raise ValueError(
+            "PublishPackage 사전 검사 실패: "
+            + ", ".join(package_audit.get("blockingIssues") or ["unknown_package_audit_failure"])
+        )
     package["packageHash"] = publish_package_hash(package)
     integrity_issues = verify_frozen_publish_package(
         package,
@@ -25513,6 +25611,12 @@ class AppHandler(BaseHTTPRequestHandler):
                         "imageCount": int(payload.get("imageCount") or 0),
                         "queueId": queue_id,
                         "revisionHash": str(payload.get("revisionHash") or ""),
+                        "manifestRevisionId": str(payload.get("manifestRevisionId") or ""),
+                        "publishPackageHash": str(payload.get("publishPackageHash") or ""),
+                        **({"preflightPackageAudit": payload.get("preflightPackageAudit")} if isinstance(payload.get("preflightPackageAudit"), dict) else {}),
+                        **({"editorPackageAudit": payload.get("packageAudit")} if isinstance(payload.get("packageAudit"), dict) else {}),
+                        **({"editorLayoutAudit": payload.get("layoutAudit")} if isinstance(payload.get("layoutAudit"), dict) else {}),
+                        **({"representativeSelected": bool(payload.get("representativeSelected"))} if "representativeSelected" in payload else {}),
                     },
                 )
                 publish_job = {}
@@ -25707,6 +25811,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "renderManifest": rendered.get("manifest") or {},
                     "inputManifestAudit": input_manifest_audit,
                     "platformIssues": package_issues if canonical_bundle.get("document") else [],
+                    "packageAudit": frozen_package.get("packageAudit") if isinstance(frozen_package.get("packageAudit"), dict) else {},
                     "queueId": str(payload.get("queueId") or ""),
                     "autoPublish": bool(payload.get("autoPublish")),
                     "createdAt": now_iso(),
@@ -25716,7 +25821,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     complete_platform_render_handoff(
                         draft_id, active_manifest_hash, platform, render_outbox_event,
                     )
-                    return json_response(self, {"ok": True, "mode": "session", "platform": platform, "profileKey": transfer["profileKey"]})
+                    return json_response(self, {"ok": True, "mode": "session", "platform": platform, "profileKey": transfer["profileKey"], "packageAudit": transfer["packageAudit"]})
                 if not transfer["html"]:
                     return json_response(self, {"error": "에디터로 전달할 초안이 없습니다."}, 400)
                 editor_job = JOB_STORE.create_job(
@@ -25728,7 +25833,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     stage_label=f"{platform} 에디터 자동입력 대기",
                     draft_id=transfer["draftId"],
                     title=transfer["title"],
-                    metadata={"imageCount": len(transfer["images"]), "createdAt": transfer["createdAt"], "profileKey": transfer["profileKey"], "queueId": transfer["queueId"], "autoPublish": transfer["autoPublish"], "revisionHash": transfer["revisionHash"], "documentSchemaVersion": transfer["documentSchemaVersion"], "sectionCount": len(transfer["document"].get("sections") or []), "claimCount": len(transfer["document"].get("claims") or [])},
+                    metadata={"imageCount": len(transfer["images"]), "createdAt": transfer["createdAt"], "profileKey": transfer["profileKey"], "queueId": transfer["queueId"], "autoPublish": transfer["autoPublish"], "revisionHash": transfer["revisionHash"], "documentSchemaVersion": transfer["documentSchemaVersion"], "sectionCount": len(transfer["document"].get("sections") or []), "claimCount": len(transfer["document"].get("claims") or []), "preflightPackageAudit": transfer["packageAudit"]},
                 )
                 JOB_STORE.update_job(editor_job["id"], progress=82)
                 transfer["jobId"] = editor_job["id"]
@@ -25736,7 +25841,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 complete_platform_render_handoff(
                     draft_id, active_manifest_hash, platform, render_outbox_event,
                 )
-                return json_response(self, {"ok": True, "createdAt": transfer["createdAt"], "jobId": editor_job["id"]})
+                return json_response(self, {"ok": True, "createdAt": transfer["createdAt"], "jobId": editor_job["id"], "packageAudit": transfer["packageAudit"]})
             if parsed.path == "/api/server-browser/open":
                 state = server_browser_status()
                 if not state.get("online"):

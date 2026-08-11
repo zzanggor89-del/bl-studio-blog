@@ -195,5 +195,52 @@ class ProductAssetVaultTests(unittest.TestCase):
                 self.assertTrue(second_file.exists(), "archive must remain recoverable and keep the original file")
 
 
+class PublishPackageAuditTests(unittest.TestCase):
+    def package(self) -> dict:
+        image_ids = ["hero", "body-1", "body-2", "body-3"]
+        blocks = [
+            {"kind": "paragraph", "sourceBlockId": "p1", "sourceType": "paragraph"},
+            {"kind": "table", "sourceBlockId": "t1", "sourceType": "table"},
+            {"kind": "heading", "sourceBlockId": "faq1", "sourceType": "faq_group", "text": "Q1. 질문 하나"},
+            {"kind": "heading", "sourceBlockId": "faq1", "sourceType": "faq_group", "text": "Q2. 질문 둘"},
+            {"kind": "heading", "sourceBlockId": "faq1", "sourceType": "faq_group", "text": "Q3. 질문 셋"},
+            {"kind": "related_links", "sourceBlockId": "related1", "sourceType": "list", "links": [{"title": "관련 글", "url": "https://example.test/post"}]},
+        ]
+        return {
+            "platform": "naver",
+            "title": "검증할 제목",
+            "text": "읽기 쉬운 본문과 표입니다.",
+            "html": '<p style="margin:0 auto 28px !important">본문</p><table></table>',
+            "blocks": blocks,
+            "images": [{"assetId": identifier} for identifier in image_ids],
+            "imageAnchors": [{"assetId": identifier} for identifier in image_ids],
+            "sourceBlockTypeCounts": {"paragraph": 1, "table": 1, "faq_group": 1},
+            "expected": {"representativeAssetId": "hero"},
+        }
+
+    def test_complete_publish_package_passes_one_audit_contract(self) -> None:
+        import app
+
+        audit = app.publish_package_preflight_audit(self.package(), related_posts_available=True)
+        self.assertTrue(audit["passed"], audit)
+        self.assertEqual(audit["blockingIssues"], [])
+        self.assertEqual(audit["advisories"], [])
+
+    def test_broken_table_and_duplicate_related_section_are_reported_by_scope(self) -> None:
+        import app
+
+        package = self.package()
+        package["text"] += "\n| 항목 | 값 |\n| --- | --- |"
+        package["blocks"].append({
+            "kind": "related_links", "sourceBlockId": "related2", "sourceType": "list",
+            "links": [{"title": "다른 글", "url": "https://example.test/other"}],
+        })
+        audit = app.publish_package_preflight_audit(package, related_posts_available=True)
+        self.assertFalse(audit["passed"])
+        self.assertIn("raw_markdown_table_absent", audit["blockingIssues"])
+        self.assertIn("related_posts_single_group", audit["advisories"])
+        self.assertEqual(audit["repairScope"], "renderer")
+
+
 if __name__ == "__main__":
     unittest.main()
