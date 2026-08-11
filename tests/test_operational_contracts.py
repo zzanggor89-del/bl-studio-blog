@@ -296,5 +296,39 @@ class PostPublicationAuditTests(unittest.TestCase):
             self.assertNotIn("postPublishAuditDueAt", saved)
 
 
+class SchedulePauseResumeTests(unittest.TestCase):
+    def test_pause_preserves_queue_and_resume_restores_previous_mode(self) -> None:
+        import app
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_file = root / "config.json"
+            queue_file = root / "queue.json"
+            app.write_json(config_file, {
+                "schedule": {"enabled": True, "autoPublish": True, "minIntervalMinutes": 60, "maxIntervalMinutes": 120},
+                "publishing": {"mode": "scheduled_auto", "autoPublish": True, "requireUserClick": False},
+            })
+            rows = [
+                {"id": "active", "status": "editor_opening", "autoPublish": True},
+                {"id": "next", "status": "scheduled", "autoPublish": True, "scheduleAt": "2099-01-01T10:00:00+09:00", "title": "다음 글"},
+            ]
+            app.write_json(queue_file, rows)
+            with (
+                patch.object(app, "CONFIG_FILE", config_file),
+                patch.object(app, "QUEUE_FILE", queue_file),
+                patch.object(app, "reflow_reservations_after_downtime", return_value={}),
+            ):
+                paused = app.pause_schedule_after_current()
+                self.assertTrue(paused["paused"])
+                self.assertEqual(paused["activeCount"], 1)
+                self.assertEqual(app.read_json(queue_file, []), rows)
+                resumed = app.resume_paused_schedule()
+                saved_config = app.read_json(config_file, {})
+            self.assertTrue(resumed["enabled"])
+            self.assertTrue(resumed["autoPublish"])
+            self.assertFalse(resumed["paused"])
+            self.assertTrue(saved_config["publishing"]["autoPublish"])
+
+
 if __name__ == "__main__":
     unittest.main()

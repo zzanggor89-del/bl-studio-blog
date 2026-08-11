@@ -123,7 +123,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.13.0"
+APP_VERSION = "1.14.0"
 PUBLISH_PACKAGE_RENDERER_VERSION = 6
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -1224,6 +1224,98 @@ def resume_auto_schedule_if_pending() -> dict[str, Any]:
     current["safety"] = {**(current.get("safety") or {}), "manualPublishOnly": False}
     write_json(CONFIG_FILE, current)
     return {"resumed": True, "pending": len(pending)}
+
+
+def schedule_runtime_state() -> dict[str, Any]:
+    """Return one operator-facing view of durable reservations and pause state."""
+    current = config_data()
+    schedule = current.get("schedule") if isinstance(current.get("schedule"), dict) else {}
+    queue = [item for item in read_json(QUEUE_FILE, []) if isinstance(item, dict)]
+    active = [item for item in queue if item.get("status") == "editor_opening"]
+    pending = [
+        item for item in queue
+        if item.get("status") == "scheduled" and item.get("autoPublish") is True
+    ]
+    due_rows = []
+    for item in pending:
+        due = parsed_source_datetime(item.get("scheduleAt"))
+        if due:
+            due_rows.append((due, item))
+    due_rows.sort(key=lambda row: row[0])
+    next_item = due_rows[0][1] if due_rows else {}
+    paused = schedule.get("pausedByUser") is True
+    return {
+        "enabled": bool(schedule.get("enabled")),
+        "autoPublish": bool(schedule.get("autoPublish")),
+        "paused": paused,
+        "pauseMode": str(schedule.get("pauseMode") or ""),
+        "pausedAt": str(schedule.get("pausedAt") or ""),
+        "activeCount": len(active),
+        "pendingCount": len(pending),
+        "nextExecutionAt": str(next_item.get("scheduleAt") or ""),
+        "nextTitle": str(next_item.get("title") or next_item.get("keyword") or ""),
+        "canResume": paused and bool(pending or active),
+        "message": (
+            "현재 에디터 작업 완료 후 새 예약을 시작하지 않습니다." if paused and active
+            else "예약 작업이 일시정지되었습니다." if paused
+            else "예약 자동 발행이 실행 중입니다." if schedule.get("enabled") and schedule.get("autoPublish")
+            else "예약 검토 모드가 실행 중입니다." if schedule.get("enabled")
+            else "예약 작업이 꺼져 있습니다."
+        ),
+    }
+
+
+def pause_schedule_after_current() -> dict[str, Any]:
+    """Pause future claims while allowing the already-open editor to finish."""
+    current = config_data()
+    schedule = current.get("schedule") if isinstance(current.get("schedule"), dict) else {}
+    publishing = current.get("publishing") if isinstance(current.get("publishing"), dict) else {}
+    resume_auto_publish = bool(schedule.get("autoPublish") or publishing.get("autoPublish"))
+    current["schedule"] = {
+        **schedule,
+        "enabled": False,
+        "autoPublish": False,
+        "pausedByUser": True,
+        "pauseMode": "after_current",
+        "pausedAt": now_iso(),
+        "resumeAutoPublish": resume_auto_publish,
+    }
+    current["publishing"] = {
+        **publishing,
+        "mode": "manual_approval",
+        "autoPublish": False,
+        "requireUserClick": True,
+    }
+    current["safety"] = {**(current.get("safety") or {}), "manualPublishOnly": True}
+    write_json(CONFIG_FILE, current)
+    return schedule_runtime_state()
+
+
+def resume_paused_schedule() -> dict[str, Any]:
+    """Resume preserved reservations without creating or duplicating queue rows."""
+    current = config_data()
+    schedule = current.get("schedule") if isinstance(current.get("schedule"), dict) else {}
+    if schedule.get("pausedByUser") is not True:
+        return schedule_runtime_state()
+    auto_publish = bool(schedule.get("resumeAutoPublish", True))
+    current["schedule"] = {
+        **schedule,
+        "enabled": True,
+        "autoPublish": auto_publish,
+        "pausedByUser": False,
+        "pauseMode": "",
+        "resumedAt": now_iso(),
+    }
+    current["publishing"] = {
+        **(current.get("publishing") or {}),
+        "mode": "scheduled_auto" if auto_publish else "scheduled_review",
+        "autoPublish": auto_publish,
+        "requireUserClick": not auto_publish,
+    }
+    current["safety"] = {**(current.get("safety") or {}), "manualPublishOnly": not auto_publish}
+    write_json(CONFIG_FILE, current)
+    reflow_reservations_after_downtime()
+    return schedule_runtime_state()
 
 
 def save_image_payload(asset: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
@@ -25410,6 +25502,8 @@ class AppHandler(BaseHTTPRequestHandler):
             return json_response(self, post or {"error": "작성글을 찾지 못했습니다."}, 200 if post else 404)
         if parsed.path == "/api/queue":
             return json_response(self, read_json(QUEUE_FILE, []))
+        if parsed.path == "/api/schedule/state":
+            return json_response(self, schedule_runtime_state())
         if parsed.path == "/api/publication-audits":
             rows = [
                 {
@@ -26095,6 +26189,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     "enabled": True,
                     "autoPublish": auto_publish,
                     "pausedByUser": False,
+                    "pauseMode": "",
+                    "pausedAt": "",
+                    "resumeAutoPublish": auto_publish,
                     "targetCount": target,
                     "minIntervalMinutes": minimum,
                     "maxIntervalMinutes": maximum,
@@ -26109,12 +26206,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 write_json(CONFIG_FILE, current)
                 return json_response(self, {"ok": True, "schedule": current["schedule"], "publishing": current["publishing"]})
             if parsed.path == "/api/schedule/stop":
-                current = config_data()
-                current["schedule"] = {**(current.get("schedule") or {}), "enabled": False, "autoPublish": False, "pausedByUser": True}
-                current["publishing"] = {**(current.get("publishing") or {}), "mode": "manual_approval", "autoPublish": False, "requireUserClick": True}
-                current["safety"] = {**(current.get("safety") or {}), "manualPublishOnly": True}
-                write_json(CONFIG_FILE, current)
-                return json_response(self, {"ok": True, "schedule": current["schedule"], "publishing": current["publishing"]})
+                return json_response(self, {"ok": True, "state": pause_schedule_after_current()})
+            if parsed.path == "/api/schedule/pause":
+                return json_response(self, {"ok": True, "state": pause_schedule_after_current()})
+            if parsed.path == "/api/schedule/resume":
+                return json_response(self, {"ok": True, "state": resume_paused_schedule()})
             if parsed.path == "/api/scheduler/claim":
                 item = claim_next_scheduled_item()
                 return json_response(self, {"ok": True, "item": item})

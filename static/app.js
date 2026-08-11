@@ -945,16 +945,42 @@ async function startScheduledPublish() {
   } catch (error) { toast(error.message, true); }
 }
 
-async function stopScheduledPublish() {
+function renderScheduleRuntime(runtime = {}) {
+  const root = $('#schedule-runtime-status');
+  if (!root) return;
+  const next = runtime.nextExecutionAt ? ` · 다음 ${formatScheduleDate(runtime.nextExecutionAt)}${runtime.nextTitle ? ` · ${runtime.nextTitle}` : ''}` : '';
+  root.className = `schedule-runtime${runtime.paused ? ' paused' : runtime.enabled ? ' running' : ''}`;
+  root.textContent = `${runtime.message || '예약 상태를 확인하지 못했습니다.'} · 대기 ${number(runtime.pendingCount || 0)}건${runtime.activeCount ? ` · 진행 ${number(runtime.activeCount)}건` : ''}${next}`;
+  const pauseButton = $('#pause-scheduled-publish');
+  const resumeButton = $('#resume-scheduled-publish');
+  if (pauseButton) pauseButton.disabled = runtime.paused || (!runtime.enabled && !runtime.activeCount);
+  if (resumeButton) resumeButton.disabled = !runtime.canResume;
+}
+
+async function pauseScheduledPublish() {
   try {
-    await api('/api/schedule/stop');
-    toast('새 예약 발행을 중지했습니다. 이미 입력 중인 에디터는 현재 작업을 마친 뒤 멈춥니다.');
-    refreshPage('bulk');
+    const result = await api('/api/schedule/pause');
+    renderScheduleRuntime(result.state || {});
+    toast('새 예약 시작을 일시정지했습니다. 이미 입력 중인 에디터는 현재 작업을 마칩니다.');
+    refreshJobQueue();
+  } catch (error) { toast(error.message, true); }
+}
+
+async function resumeScheduledPublish() {
+  try {
+    const result = await api('/api/schedule/resume');
+    renderScheduleRuntime(result.state || {});
+    toast('보존된 예약 작업을 재개했습니다. 지난 예약 시각은 안전한 다음 간격으로 다시 배치됩니다.');
+    refreshJobQueue();
   } catch (error) { toast(error.message, true); }
 }
 
 async function refreshJobQueue() {
-  const response = await api('/api/jobs?limit=120');
+  const [response, scheduleRuntime] = await Promise.all([
+    api('/api/jobs?limit=120'),
+    api('/api/schedule/state').catch(() => ({})),
+  ]);
+  renderScheduleRuntime(scheduleRuntime);
   const allJobs = (response.jobs || []).filter((job) => ['keyword_pipeline','batch_generate','editor_transfer','publish_review'].includes(job.kind));
   const platformJobs = allJobs.filter((job) => ['editor_transfer','publish_review'].includes(job.kind));
   const platformDraftIds = new Set(platformJobs.map((job) => String(job.draftId || '')).filter(Boolean));
@@ -2338,7 +2364,8 @@ function bindEvents() {
   });
   $('#enqueue-bulk').addEventListener('click', enqueueBulk);
   $('#start-scheduled-publish')?.addEventListener('click', startScheduledPublish);
-  $('#stop-scheduled-publish')?.addEventListener('click', stopScheduledPublish);
+  $('#pause-scheduled-publish')?.addEventListener('click', pauseScheduledPublish);
+  $('#resume-scheduled-publish')?.addEventListener('click', resumeScheduledPublish);
   $('#clear-job-history')?.addEventListener('click', clearJobHistory);
   $$('.insight-tab').forEach((button) => button.addEventListener('click', () => {
     loadKeywordInsightTab(button.dataset.insightTab).catch((error) => toast(error.message, true));
