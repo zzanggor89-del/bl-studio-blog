@@ -481,19 +481,21 @@ async function recordCommunityTarget(id, action) {
 }
 
 async function refreshDashboard() {
-  const [stats, posts, active] = await Promise.all([api('/api/stats'), api('/api/posts?summary=1'), api('/api/jobs/active')]);
+  const [stats, posts, active, sessionData] = await Promise.all([api('/api/stats'), api('/api/posts?summary=1'), api('/api/jobs/active'), api('/api/platform-session')]);
   state.stats = stats;
   state.posts = posts;
   state.jobs = active.jobs || [];
+  state.sessions = sessionData.sessions || {};
   $('#nav-draft-count').textContent = number(posts.length);
   const cards = [
     ['작성 글', stats.posts, '로컬 보관 초안', 'rgba(79,139,255,.2)'],
     ['검토 대기', stats.pendingReview, '발행 전 사용자 확인', 'rgba(139,92,246,.2)'],
     ['생성 이미지', stats.assets, '대표 이미지·본문 배치용 자산', 'rgba(6,182,212,.2)'],
     ['수집 자료', stats.sources, '블로그·뉴스·공식자료', 'rgba(236,72,153,.18)'],
+    ['누적 API 비용', `$${Number(stats.estimatedCostUsd || 0).toFixed(3)}`, stats.costSource === 'usage_ledger' ? '글·이미지·비전 호출 원장 추정' : '기존 글 메타데이터 추정', 'rgba(245,158,11,.18)'],
   ];
   $('#dashboard-stats').innerHTML = cards.map(([label, value, note, color]) => `
-    <article class="metric-card" style="--metric-color:${color}"><span class="metric-label">${label}</span><strong class="metric-value">${number(value)}</strong><span class="metric-note">${note}</span></article>
+    <article class="metric-card" style="--metric-color:${color}"><span class="metric-label">${label}</span><strong class="metric-value">${typeof value === 'number' ? number(value) : escapeHtml(value)}</strong><span class="metric-note">${note}</span></article>
   `).join('');
   renderActiveJobs(state.jobs);
   renderPlatforms();
@@ -518,13 +520,13 @@ function renderActiveJobs(jobs) {
 
 function renderPlatforms() {
   const config = state.config || {};
-  const profiles = state.health?.platformProfiles || {};
+  const sessions = state.sessions || {};
   const rows = [
-    ['N', '네이버 블로그', config.account?.blogId ? `blog.naver.com/${config.account.blogId}` : '블로그 ID 설정 필요', profiles.naver?.storageReady === 'true'],
-    ['T', '티스토리', config.tistory?.blogUrl || config.tistory?.blogName || '블로그 주소 설정 필요', profiles.tistory?.storageReady === 'true'],
+    ['N', '네이버 블로그', config.account?.blogId ? `blog.naver.com/${config.account.blogId}` : '블로그 ID 설정 필요', sessions.naver?.loggedIn === true],
+    ['T', '티스토리', config.tistory?.blogUrl || config.tistory?.blogName || '블로그 주소 설정 필요', sessions.tistory?.loggedIn === true],
   ];
   $('#platform-status').innerHTML = rows.map(([icon, label, detail, ready]) => `
-    <div class="platform-row"><span class="platform-icon">${icon}</span><div><strong>${label}</strong><p>${escapeHtml(detail)}</p></div><span class="platform-state">${ready ? '세션 저장소 준비' : '설정 필요'}</span></div>
+    <div class="platform-row"><span class="platform-icon">${icon}</span><div><strong>${label}</strong><p>${escapeHtml(detail)}</p></div><span class="platform-state">${ready ? '로그인 확인됨' : '로그인 확인 필요'}</span></div>
   `).join('');
 }
 
@@ -738,29 +740,58 @@ function renderPipeline(stage = '', status = '') {
   }).join('');
 }
 
-async function startGenerator() {
-  const keyword = $('#gen-keyword').value.trim();
-  if (!keyword) return toast('키워드를 입력하세요.', true);
+function generatorRequestPayload() {
   const platforms = [];
   if ($('#gen-naver').checked) platforms.push('naver');
   if ($('#gen-tistory').checked) platforms.push('tistory');
-  if (!platforms.length) return toast('발행 준비할 플랫폼을 하나 이상 선택하세요.', true);
+  return {
+    kind: 'keyword_pipeline',
+    keyword: $('#gen-keyword').value.trim(),
+    title: $('#gen-title').value.trim(),
+    tone: $('#gen-tone').value,
+    length: 'long',
+    generateImages: $('#gen-images').checked,
+    imageCount: Number($('#gen-image-count').value || 3),
+    platforms,
+    outline: state.generatorOutline.map((item) => item.trim()).filter(Boolean),
+  };
+}
+
+function renderPreflight(report) {
+  const root = $('#generator-preflight');
+  if (!root) return;
+  const generation = report?.generationChecks || [];
+  const editorRows = Object.entries(report?.editorChecks || {}).flatMap(([platform, value]) =>
+    (value?.checks || []).map((item) => ({...item, platform}))
+  );
+  const estimate = report?.estimate || {};
+  const statusLabel = (status) => status === 'pass' ? '준비' : status === 'block' ? '확인 필요' : '참고';
+  root.classList.remove('hidden');
+  root.innerHTML = `
+    <div class="preflight-head"><div><span class="card-kicker">FREE PREFLIGHT</span><strong>유료 호출 전 준비 점검</strong></div><span class="status-pill ${report?.generationReady ? '' : 'warn'}">${report?.generationReady ? '생성 가능' : '생성 보류'}</span></div>
+    <div class="preflight-grid">
+      ${generation.map((item) => `<article class="preflight-check ${escapeAttr(item.status)}"><span>${statusLabel(item.status)}</span><div><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(item.detail)}</small>${item.status === 'block' && item.action ? `<small class="warn-text">${escapeHtml(item.action)}</small>` : ''}</div></article>`).join('')}
+    </div>
+    <details class="preflight-editor"><summary>에디터 준비 상태 · 원고 생성과는 별도</summary><div class="preflight-grid">${editorRows.map((item) => `<article class="preflight-check ${escapeAttr(item.status)}"><span>${escapeHtml(item.platform === 'tistory' ? 'T' : 'N')}</span><div><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(item.detail)}</small></div></article>`).join('')}</div></details>
+    <div class="preflight-cost"><strong>예상 비용 $${Number(estimate.minimum || 0).toFixed(4)}~$${Number(estimate.maximum || 0).toFixed(4)}</strong><small>${escapeHtml(estimate.basis || '호출 전 추정치')} · 실제 비용은 글별 원장에 기록됩니다.</small></div>`;
+}
+
+async function startGenerator() {
+  let requestPayload = generatorRequestPayload();
+  const keyword = requestPayload.keyword;
+  if (!keyword) return toast('키워드를 입력하세요.', true);
+  if (!requestPayload.platforms.length) return toast('발행 준비할 플랫폼을 하나 이상 선택하세요.', true);
   const button = $('#start-generator');
   button.disabled = true;
   button.classList.add('loading');
     $('.button-label', button).textContent = '작업 등록 중';
   try {
+    const preflight = await api('/api/preflight', requestPayload);
+    renderPreflight(preflight);
+    if (!preflight.generationReady) throw new Error('유료 호출 전 준비 점검에서 확인이 필요한 항목이 있습니다.');
     await refreshOutlineForTitle(true);
-    const result = await api('/api/jobs/start', {
-      kind: 'keyword_pipeline', keyword,
-      title: $('#gen-title').value.trim(),
-      tone: $('#gen-tone').value,
-      length: 'long',
-      generateImages: $('#gen-images').checked,
-      imageCount: Number($('#gen-image-count').value || 3),
-      platforms,
-      outline: state.generatorOutline.map((item) => item.trim()).filter(Boolean),
-    });
+    requestPayload = generatorRequestPayload();
+    const result = await api('/api/jobs/start', requestPayload);
     state.activeGeneratorJob = result.job.id;
     $('#generator-status').textContent = result.job.stageLabel || '작업을 시작합니다.';
     $('#generator-result').classList.add('hidden');
@@ -781,6 +812,7 @@ function resetGeneratorComposer() {
   $('#gen-keyword').value = '';
   $('#gen-title').value = '';
   state.generatorAnalysis = null;
+  $('#generator-preflight')?.classList.add('hidden');
   state.generatorOutline = [];
   state.generatorOutlineTitle = '';
   const analysis = $('#analysis-panel');
@@ -822,8 +854,13 @@ function updateGeneratorJob(job) {
     toast('초안·이미지·플랫폼별 검토본이 준비되었습니다.');
     resetGeneratorButton();
     refreshDashboard();
-  } else if (job.status === 'failed') {
-    $('#generator-status').textContent = `실패: ${job.error || '원인을 확인하지 못했습니다.'}`;
+  } else if (['failed','blocked','interrupted'].includes(job.status)) {
+    const retryAvailable = job.diagnostics?.retryAvailable || job.metadata?.retryAvailable || job.recoverable;
+    $('#generator-status').textContent = `실패: ${job.error || job.metadata?.blockReason || '원인을 확인하지 못했습니다.'}`;
+    $('#generator-result').classList.remove('hidden');
+    $('#generator-result').innerHTML = `<button class="btn" type="button" data-generator-details>오류 상세</button>${retryAvailable ? '<button class="btn btn-primary" type="button" data-generator-resume>완료 단계 유지하고 이어하기</button>' : ''}`;
+    $('[data-generator-details]', $('#generator-result'))?.addEventListener('click', () => openJobDiagnostics(job.id));
+    $('[data-generator-resume]', $('#generator-result'))?.addEventListener('click', (event) => resumeKeywordJob(job.id, event.currentTarget));
     toast(job.error || '글 준비에 실패했습니다.', true);
     resetGeneratorButton();
   }
@@ -993,13 +1030,51 @@ async function refreshJobQueue() {
   if (signature === state.queueSignature) return;
   state.queueSignature = signature;
   root.innerHTML = visibleJobs.map((job) => `
-    <article class="queue-item">
+    <article class="queue-item" data-job-row="${escapeAttr(job.id)}">
       <div class="queue-title"><strong title="${escapeAttr(job.title || job.keyword)}">${escapeHtml(job.title || job.keyword || kindLabel(job.kind))}</strong><small>${escapeHtml(kindLabel(job.kind))}${job.platform ? ` · ${escapeHtml(job.platform === 'tistory' ? '티스토리' : '네이버')}` : ''} · ${compactDate(job.createdAt)}</small></div>
       <div class="queue-stage"><div class="muted" title="${escapeAttr(job.metadata?.blockReason || '')}">${escapeHtml(job.stageLabel || statusLabel(job.status))}</div>${job.status === 'failed' && job.error ? `<div class="job-error" title="${escapeAttr(job.error)}">${escapeHtml(job.error)}</div>` : ''}${platformStatusMarkup(job)}${scheduleStatusMarkup(job)}<div class="queue-progress-line"><div class="mini-progress"><span style="width:${Math.max(0, Math.min(100, Number(job.progress || 0)))}%"></span></div><small>${Math.max(0, Math.min(100, Number(job.progress || 0)))}%</small></div></div>
-      <span class="status-pill ${['failed','blocked','interrupted','submitted_unconfirmed'].includes(job.status) ? 'warn' : ''}">${statusLabel(job.status)}</span>
+      <div class="queue-tail"><span class="status-pill ${['failed','blocked','interrupted','submitted_unconfirmed'].includes(job.status) ? 'warn' : ''}">${statusLabel(job.status)}</span>${job.kind === 'keyword_pipeline' && ['failed','blocked','interrupted'].includes(job.status) ? `<div class="job-actions"><button class="btn btn-quiet" type="button" data-job-details="${escapeAttr(job.id)}">상세</button>${job.metadata?.retryAvailable ? `<button class="btn btn-primary" type="button" data-job-resume="${escapeAttr(job.id)}">이어하기</button>` : ''}</div>` : ''}</div>
     </article>
   `).join('');
+  $$('[data-job-details]', root).forEach((button) => button.addEventListener('click', () => openJobDiagnostics(button.dataset.jobDetails)));
+  $$('[data-job-resume]', root).forEach((button) => button.addEventListener('click', () => resumeKeywordJob(button.dataset.jobResume, button)));
   updateScheduleCountdowns();
+}
+
+async function resumeKeywordJob(jobId, button = null) {
+  if (!jobId) return;
+  if (button) button.disabled = true;
+  try {
+    const result = await api('/api/jobs/resume', {id:jobId});
+    state.activeGeneratorJob = result.job?.id || jobId;
+    toast('완료된 원고·이미지는 유지하고 실패 단계부터 이어갑니다.');
+    await refreshJobQueue();
+    pollGeneratorJob(state.activeGeneratorJob);
+  } catch (error) {
+    toast(error.message, true);
+    if (button) button.disabled = false;
+  }
+}
+
+async function openJobDiagnostics(jobId) {
+  try {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    const diagnostics = job.diagnostics || {};
+    const failure = diagnostics.failure || {};
+    const checkpoints = diagnostics.checkpoints || {};
+    const usage = diagnostics.usage || {};
+    const events = (job.events || []).slice(0, 8);
+    const root = $('#modal-root');
+    root.classList.remove('hidden');
+    root.innerHTML = `<section class="modal-card job-diagnostics"><header class="modal-head"><div><span class="card-kicker">JOB DIAGNOSTICS</span><h2>${escapeHtml(job.title || job.keyword || '작업 상세')}</h2><p>실패 단계와 보존된 결과, 재개 시 추가 호출 범위를 확인합니다.</p></div><button class="modal-close" aria-label="닫기">×</button></header><div class="diagnostic-grid"><section class="inspector-panel ${failure.code ? 'warn' : ''}"><div class="inspector-head"><span class="card-kicker">FAILURE</span><strong>${escapeHtml(failure.code || statusLabel(job.status))}</strong></div><p>${escapeHtml(failure.message || job.error || job.stageLabel || '오류 정보가 없습니다.')}</p><small>실패 단계 ${escapeHtml(failure.stage || job.metadata?.failedStage || job.stage || '-')}</small>${failure.action ? `<small class="warn-text">조치: ${escapeHtml(failure.action)}</small>` : ''}</section><section class="inspector-panel"><div class="inspector-head"><span class="card-kicker">CHECKPOINTS</span><strong>${number((checkpoints.stages || []).length)}개 보존</strong></div><p>${escapeHtml((checkpoints.stages || []).join(' → ') || '저장된 체크포인트 없음')}</p><small>유료 결과 보존: ${escapeHtml((checkpoints.preservedPaidStages || []).join(', ') || '없음')}</small></section><section class="inspector-panel"><div class="inspector-head"><span class="card-kicker">COST LEDGER</span><strong>$${Number(usage.estimatedCostUsd || 0).toFixed(4)} 추정</strong></div><p>호출 ${number(usage.requests || 0)}회 · 계산 가능 실제 비용 $${Number(usage.actualCostUsd || 0).toFixed(4)}</p><small>이미지 판매처 단가는 범위 추정이며 정확 비용으로 표시하지 않습니다.</small></section><section class="inspector-panel diagnostic-events"><div class="inspector-head"><span class="card-kicker">TIMELINE</span><strong>최근 단계</strong></div>${events.map((item) => `<div><span>${escapeHtml(item.stage || '-')}</span><small>${escapeHtml(item.message || item.status || '')}</small></div>`).join('') || '<p>기록된 이벤트가 없습니다.</p>'}</section></div><div class="modal-actions">${diagnostics.retryAvailable ? `<button class="btn btn-primary" type="button" data-diagnostic-resume="${escapeAttr(job.id)}">실패 단계부터 이어하기</button>` : ''}<button class="btn" type="button" data-diagnostic-close>닫기</button></div></section>`;
+    $('.modal-close', root).addEventListener('click', closeModal);
+    $('[data-diagnostic-close]', root).addEventListener('click', closeModal);
+    $('[data-diagnostic-resume]', root)?.addEventListener('click', async (event) => {
+      await resumeKeywordJob(job.id, event.currentTarget);
+      closeModal();
+    });
+    root.addEventListener('click', (event) => { if (event.target === root) closeModal(); }, {once:true});
+  } catch (error) { toast(error.message, true); }
 }
 
 function platformStatusMarkup(job) {

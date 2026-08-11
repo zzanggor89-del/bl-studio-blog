@@ -6,7 +6,7 @@
   <title>BL Studio · 로컬 블로그 자동화</title>
   <link rel="icon" href="/static/favicon.ico">
   <link rel="stylesheet" href="/static/styles.css">
-  <link rel="stylesheet" href="/static/local.css?v=20260805-verified-cover-fit">
+  <link rel="stylesheet" href="/static/local.css?v=20260811-operational-contracts">
 </head>
 <body>
   <div class="app-shell">
@@ -90,6 +90,7 @@
                 <label class="check-card"><input type="checkbox" id="gen-naver" checked><span><strong>네이버</strong><small>스마트에디터용 서식</small></span></label>
                 <label class="check-card"><input type="checkbox" id="gen-tistory" checked><span><strong>티스토리</strong><small>별도 구조로 재작성</small></span></label>
               </div>
+              <section class="preflight-panel hidden" id="generator-preflight" aria-live="polite"></section>
               <div class="composer-actions"><span class="guard-note">제목·목차를 확정해 대기열에 추가하며 최종 발행은 직접 확인합니다.</span><button class="btn btn-primary btn-large" id="start-generator"><span class="button-label">검토본을 대기열에 추가</span><span class="button-spinner" aria-hidden="true"></span></button></div>
             </section>
             <aside class="card live-progress-card">
@@ -232,6 +233,6 @@
 
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
   <div class="modal-root hidden" id="modal-root"></div>
-  <script src="/static/app.js?v=20260802-auto-engage"></script>
+  <script src="/static/app.js?v=20260811-operational-contracts"></script>
 </body>
 </html>

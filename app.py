@@ -111,6 +111,11 @@ from image_manifest import (
     image_manifest_representative_asset_id,
     image_manifest_readiness,
 )
+from operational_contracts import (
+    build_preflight_contract,
+    checkpoint_summary,
+    classify_failure,
+)
 
 
 ROOT = Path(os.environ.get("BLOGFLOW_ROOT") or (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent))
@@ -118,7 +123,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.9.09"
+APP_VERSION = "1.10.0"
 PUBLISH_PACKAGE_RENDERER_VERSION = 5
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -261,6 +266,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "visionAuditModel": "gpt-4o-mini",
         "visionAuditDetail": "low",
         "imageAutoRegenerateAttempts": 1,
+        "estimatedImageCostMinUsd": 0.006,
+        "estimatedImageCostMaxUsd": 0.020,
+        "estimatedVisionCostUsd": 0.0007,
     },
     "ai": {
         "providerLabel": "DeepSeek 공식 API",
@@ -518,6 +526,174 @@ def platform_session_metadata() -> dict[str, dict[str, Any]]:
             "note": "브라우저 세션은 서버의 플랫폼별 프로필에 저장됩니다. 비밀번호는 저장하지 않으며 쿠키 만료 시에만 다시 로그인합니다.",
         }
     return result
+
+
+def runtime_health_snapshot() -> dict[str, Any]:
+    """Return provider and runtime readiness without contacting paid APIs."""
+    deepseek_configured = bool(
+        os.environ.get("DEEPSEEK_API_KEY")
+        or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY")
+    )
+    replicate_configured = bool(
+        os.environ.get("REPLICATE_API_TOKEN")
+        or os.environ.get("BLOGFLOW_REPLICATE_API_TOKEN")
+    )
+    laozhang_configured = bool(
+        os.environ.get("LAOZHANG_API_KEY")
+        or os.environ.get("BLOGFLOW_LAOZHANG_API_KEY")
+    )
+    active_image_model = configured_image_model()
+    active_image_provider = configured_image_provider()
+    current_config = config_data()
+    schedule = current_config.get("schedule") or {}
+    publishing = current_config.get("publishing") or {}
+    auto_publish_enabled = bool(
+        schedule.get("enabled")
+        and schedule.get("autoPublish")
+        and publishing.get("autoPublish")
+    )
+    image_configured = (
+        laozhang_configured if active_image_provider == "laozhang" else replicate_configured
+    )
+    return {
+        "ok": True,
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "serviceAuth": {"enabled": service_auth_enabled(), "mode": SERVICE_AUTH_MODE},
+        "storage": "sqlite-jobs+json-content",
+        "recoveredJobs": RECOVERED_JOB_COUNT,
+        "restoredPublishJobs": RESTORED_PUBLISH_JOB_COUNT,
+        "batchPlanner": "research-v2",
+        "keywordCatalog": KEYWORD_CATALOG.metadata(),
+        "platformProfiles": platform_profile_metadata(),
+        "manualPublishOnly": not auto_publish_enabled,
+        "autoPublishEnabled": auto_publish_enabled,
+        "aiProvider": "DeepSeek 공식 API",
+        "aiConfigured": deepseek_configured,
+        "imageProvider": "LaoZhang" if active_image_provider == "laozhang" else "Replicate",
+        "imageConfigured": image_configured,
+        "imageModel": active_image_model,
+    }
+
+
+def generation_preflight(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep free readiness checks separate from generation and editor execution."""
+    return build_preflight_contract(
+        payload,
+        config_data(),
+        runtime_health_snapshot(),
+        platform_session_metadata(),
+    )
+
+
+def _usage_key(*parts: Any) -> str:
+    """Return a stable, non-secret identity for one billable operation."""
+    raw = "|".join(str(part or "").strip() for part in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def record_text_usage(
+    ai: dict[str, Any] | None,
+    *,
+    job_id: str,
+    article_id: str,
+    stage: str,
+    purpose: str,
+) -> dict[str, Any]:
+    """Persist DeepSeek usage once per article/stage, including zero-cost fallbacks."""
+    row = ai if isinstance(ai, dict) else {}
+    provider = str(row.get("provider") or "DeepSeek")
+    routing = row.get("modelRouting") if isinstance(row.get("modelRouting"), dict) else {}
+    model = str(row.get("model") or routing.get("model") or "")
+    estimated = max(0.0, float(row.get("estimatedCostUsd") or row.get("cost") or 0))
+    return JOB_STORE.record_usage(
+        usage_key=_usage_key("text", job_id, article_id, stage, purpose),
+        job_id=job_id,
+        article_id=article_id,
+        stage=stage,
+        purpose=purpose,
+        provider=provider,
+        model=model,
+        request_count=1 if provider.lower() not in {"template-fallback", "reviewed-title"} else 0,
+        input_tokens=int(row.get("inputTokens") or 0),
+        output_tokens=int(row.get("outputTokens") or 0),
+        estimated_cost_usd=estimated,
+        actual_cost_usd=estimated,
+        cost_status="calculated_from_provider_usage" if estimated else "zero_or_unavailable",
+        status="completed",
+        metadata={
+            "cacheHitTokens": int(row.get("cacheHitTokens") or 0),
+            "cacheMissTokens": int(row.get("cacheMissTokens") or 0),
+            "reasoningTokens": int(row.get("reasoningTokens") or 0),
+        },
+    )
+
+
+def record_image_provider_usage(payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Record each real image-provider request without claiming an exact reseller price."""
+    article_id = str(payload.get("articleId") or "")
+    job_id = str(payload.get("_pipelineId") or payload.get("pipelineId") or "")
+    slot_id = str(payload.get("manifestSlotId") or payload.get("role") or "image")
+    cycle = str(payload.get("_paidCycle") or "initial")
+    attempt = int(payload.get("generationAttempt") or 1)
+    provider = str(result.get("provider") or configured_image_provider())
+    model = str(result.get("model") or payload.get("model") or configured_image_model())
+    successful = str(result.get("status") or "").lower() == "generated"
+    image_settings = config_data().get("image") or {}
+    minimum = max(0.0, float(image_settings.get("estimatedImageCostMinUsd") or 0.006))
+    maximum = max(minimum, float(image_settings.get("estimatedImageCostMaxUsd") or 0.020))
+    estimate = round((minimum + maximum) / 2, 8) if successful else 0.0
+    event_nonce = str(result.get("id") or result.get("assetId") or uuid.uuid4())
+    return JOB_STORE.record_usage(
+        usage_key=_usage_key("image", job_id, article_id, slot_id, cycle, attempt, event_nonce),
+        job_id=job_id,
+        article_id=article_id,
+        stage="images",
+        purpose="image_generation",
+        provider=provider,
+        model=model,
+        request_count=1,
+        estimated_cost_usd=estimate,
+        actual_cost_usd=0,
+        cost_status="estimated_range" if successful else "unknown_failed_request",
+        status="completed" if successful else "failed",
+        metadata={
+            "slotId": slot_id,
+            "cycle": cycle,
+            "attempt": attempt,
+            "estimatedRangeMinUsd": minimum if successful else 0,
+            "estimatedRangeMaxUsd": maximum if successful else 0,
+            "providerStatus": str(result.get("status") or "unknown"),
+        },
+    )
+
+
+def record_vision_usage(asset: dict[str, Any], response_data: dict[str, Any], model: str, status: str) -> dict[str, Any]:
+    """Record the separate GPT vision audit that follows image generation."""
+    raw_usage = response_data.get("usage") if isinstance(response_data.get("usage"), dict) else {}
+    usage = deepseek_usage_details(raw_usage)
+    settings = config_data().get("image") or {}
+    estimate = max(0.0, float(settings.get("estimatedVisionCostUsd") or 0.0007))
+    article_id = str(asset.get("articleId") or "")
+    job_id = str(asset.get("_pipelineId") or asset.get("pipelineId") or "")
+    asset_id = str(asset.get("id") or asset.get("assetId") or "")
+    return JOB_STORE.record_usage(
+        usage_key=_usage_key("vision", job_id, article_id, asset_id, uuid.uuid4()),
+        job_id=job_id,
+        article_id=article_id,
+        stage="image_audit",
+        purpose="vision_audit",
+        provider="LaoZhang",
+        model=model,
+        request_count=1,
+        input_tokens=int(usage.get("inputTokens") or 0),
+        output_tokens=int(usage.get("outputTokens") or 0),
+        estimated_cost_usd=estimate,
+        actual_cost_usd=0,
+        cost_status="estimated",
+        status=status,
+        metadata={"assetId": asset_id, "providerUsage": raw_usage},
+    )
 
 
 def server_browser_status() -> dict[str, Any]:
@@ -14788,7 +14964,7 @@ def _image_contract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "visualIntent", "slotId", "claimId", "evidenceBinding", "renderer",
         "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
         "allowedVisibleText", "coverText", "coverStyleProfile", "visibleTextBudget", "thumbnailSafeArea",
-        "planOrder", "articleId", "manifestRevisionId", "manifestSlotId",
+        "planOrder", "articleId", "pipelineId", "_pipelineId", "manifestRevisionId", "manifestSlotId",
         "sourceAssetMode", "sourceAssetRequired", "sourceAssetVerified",
         "sourceAsset", "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
         "productIdentityMode", "separateProductIdentitySlotId",
@@ -15859,6 +16035,8 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         }],
     }
     base_url = (os.environ.get("LAOZHANG_BASE_URL") or "https://api.laozhang.ai/v1").rstrip("/")
+    response_data: dict[str, Any] = {}
+    vision_usage_recorded = False
     try:
         request = Request(
             f"{base_url}/chat/completions",
@@ -15873,6 +16051,11 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         )
         with urlopen(request, timeout=90) as response:
             response_data = json.loads(response.read().decode("utf-8", errors="replace"))
+        try:
+            record_vision_usage(result, response_data, model, "completed")
+            vision_usage_recorded = True
+        except Exception:
+            pass
         content = (response_data.get("choices") or [{}])[0].get("message", {}).get("content", "")
         analysis = _json_object_from_model_text(content)
         description = re.sub(r"\s+", " ", str(analysis.get("description") or "")).strip()
@@ -16000,6 +16183,11 @@ def _vision_analyze_generated_image(asset: dict[str, Any]) -> dict[str, Any]:
         result = _reconcile_comparison_required_objects(result)
         result = _reconcile_editorial_cover_required_objects(result)
     except Exception as exc:
+        if not vision_usage_recorded:
+            try:
+                record_vision_usage(result, response_data, model, "failed")
+            except Exception:
+                pass
         result["actualAuditStatus"] = "inspection_unavailable"
         result["visionAuditError"] = re.sub(r"Bearer\s+\S+", "Bearer [redacted]", str(exc))[:300]
         if full_ai_editorial_cover:
@@ -16498,9 +16686,14 @@ def _request_image_from_provider(provider: str, payload: dict[str, Any]) -> dict
             "provider": provider,
             "message": "검증 제품 참조형 대표 장면은 이미지 편집 입력을 지원하는 LaoZhang 경로에서만 생성할 수 있습니다.",
         }
-    if provider == "laozhang":
-        return laozhang_image_asset(payload)
-    return replicate_image_asset(payload)
+    result = laozhang_image_asset(payload) if provider == "laozhang" else replicate_image_asset(payload)
+    try:
+        record_image_provider_usage(payload, result)
+    except Exception:
+        # Cost telemetry must never convert a completed image request into a
+        # generation failure. Diagnostics will expose a missing ledger event.
+        pass
+    return result
 
 
 def _generate_image_with_provider_retries(
@@ -16595,7 +16788,8 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
         upsert_asset_record(direct_asset)
         return direct_asset
     provider = configured_image_provider()
-    generated = _generate_image_with_provider_retries(provider, payload)
+    initial_payload = {**payload, "_paidCycle": "initial"}
+    generated = _generate_image_with_provider_retries(provider, initial_payload)
     if generated.get("status") != "generated":
         return generated
     try:
@@ -16632,7 +16826,7 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
         upsert_asset_record(generated)
         return generated
 
-    retry_payload = _image_retry_payload(payload, reasons)
+    retry_payload = {**_image_retry_payload(payload, reasons), "_paidCycle": "visual_retry"}
     regenerated = _generate_image_with_provider_retries(provider, retry_payload)
     if regenerated.get("status") != "generated":
         generated["status"] = "rejected_after_pixel_audit"
@@ -17983,6 +18177,210 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
     return enrich_draft(draft_result)
 
 
+def _saved_image_package(draft: dict[str, Any], requested_body_count: int, generate_images: bool) -> dict[str, Any]:
+    if not generate_images:
+        return {
+            "complete": True,
+            "readyForPlatform": True,
+            "reviewRequired": False,
+            "status": "not_requested",
+            "representativeCount": 0,
+            "bodyImageCount": 0,
+        }
+    prompts = [item for item in (draft.get("imagePrompts") or []) if isinstance(item, dict)]
+    assets = [item for item in (draft.get("generatedImages") or []) if isinstance(item, dict)]
+    package = image_package_contract(prompts, assets, requested_body_count=requested_body_count)
+    manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
+    readiness = image_manifest_readiness(manifest) if manifest else {
+        "state": "incomplete", "ready": False, "coverageComplete": False,
+    }
+    state = str(readiness.get("state") or "incomplete")
+    package.update({
+        "coverageComplete": bool(readiness.get("coverageComplete")),
+        "complete": bool(readiness.get("coverageComplete") and state in {"ready", "human_hold"}),
+        "readyForPlatform": state == "ready",
+        "reviewRequired": state == "human_hold",
+        "reviewSlotIds": list(readiness.get("humanHoldSlotIds") or []),
+        "failureSlotIds": unique([
+            *(readiness.get("rejectedSlotIds") or []),
+            *(readiness.get("placementFailureSlotIds") or []),
+        ]),
+        "manifestReadiness": readiness,
+    })
+    return package
+
+
+def resume_keyword_pipeline_from_checkpoints(
+    job_id: str,
+    request_payload: dict[str, Any],
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Resume from the last durable artifact while preserving paid text and image work."""
+    checkpoints = JOB_STORE.checkpoints(job_id)
+    summary = checkpoint_summary(checkpoints)
+    if not summary.get("resumeAvailable"):
+        return run_keyword_pipeline({**request_payload, "_pipelineId": job_id}, progress_callback)
+
+    def notify(stage: str, label: str) -> None:
+        if progress_callback:
+            progress_callback({"stage": stage, "stageLabel": label})
+
+    def checkpoint_payload(stage: str) -> dict[str, Any]:
+        item = checkpoints.get(stage) if isinstance(checkpoints.get(stage), dict) else {}
+        return item.get("payload") if isinstance(item.get("payload"), dict) else {}
+
+    posts = read_json(POSTS_FILE, [])
+    job = JOB_STORE.get_job(job_id)
+    saved_id = str(
+        (job or {}).get("draftId")
+        or checkpoint_payload("saved").get("draftId")
+        or ""
+    )
+    saved = next((item for item in posts if str(item.get("id") or "") == saved_id), None)
+    draft_checkpoint = checkpoint_payload("draft").get("draft")
+    if not isinstance(draft_checkpoint, dict):
+        draft_checkpoint = checkpoint_payload("naver_final_evidence").get("draft")
+    if saved is None and not isinstance(draft_checkpoint, dict):
+        # Research is free and cannot reconstruct an immutable document by
+        # itself. Restarting here is explicit and no paid artifact is lost.
+        return run_keyword_pipeline({**request_payload, "_pipelineId": job_id}, progress_callback)
+
+    requested_body_count = max(3, min(5, int(request_payload.get("imageCount") or 3)))
+    generate_images = request_payload.get("generateImages", True) is not False
+    requested_platforms = [
+        item for item in unique([
+            str(value).strip().lower()
+            for value in (request_payload.get("platforms") or ["naver", "tistory"])
+        ]) if item in {"naver", "tistory"}
+    ] or ["naver", "tistory"]
+    previous_image_attempts: dict[str, dict[str, Any]] = {}
+
+    if saved is None:
+        notify("saving", "검증 완료 원고 체크포인트를 복구 저장 중")
+        recovery_draft = dict(draft_checkpoint)
+        recovery_id = str(recovery_draft.get("id") or "")
+        if recovery_id:
+            prior_attempt = JOB_STORE.latest_incomplete_image_revision(recovery_id)
+            if prior_attempt:
+                previous_image_attempts[recovery_id] = prior_attempt
+        saved = save_draft_record(recovery_draft)
+        saved_id = str(saved.get("id") or "")
+        JOB_STORE.save_checkpoint(job_id, "saved", {"draftId": saved_id, "title": saved.get("title")})
+
+    image_package = _saved_image_package(saved, requested_body_count, generate_images)
+    if generate_images and not image_package.get("complete"):
+        notify(stage="images", label="완료된 이미지 슬롯을 유지하고 누락 슬롯만 복구 중")
+        if saved_id not in previous_image_attempts:
+            prior_attempt = JOB_STORE.latest_incomplete_image_revision(saved_id)
+            if prior_attempt:
+                previous_image_attempts[saved_id] = prior_attempt
+        regenerate_draft_images({
+            "ids": [saved_id],
+            "imageCount": requested_body_count,
+            "_pipelineId": job_id,
+            "_previousImageAttempts": previous_image_attempts,
+        })
+        posts = read_json(POSTS_FILE, [])
+        saved = next((item for item in posts if str(item.get("id") or "") == saved_id), saved)
+        image_package = _saved_image_package(saved, requested_body_count, generate_images)
+        JOB_STORE.save_checkpoint(job_id, "images", {
+            "draftId": saved_id,
+            "images": list(saved.get("generatedImages") or []),
+            "document": saved.get("document") or saved.get("documentV3") or {},
+        })
+
+    notify("quality", "복구된 원고와 이미지 계약을 최종 확인 중")
+    saved["checks"] = run_checks(saved)
+    JOB_STORE.save_checkpoint(job_id, "quality", {
+        "checks": saved.get("checks") or {},
+        "documentQuality": ((saved.get("documentV3") or saved.get("document") or {}).get("quality") or {}),
+    })
+    schedule_at = str(request_payload.get("scheduleAt") or "").strip() or next_schedule_slot()
+    review_required = bool(image_package.get("reviewRequired"))
+    review_message = (
+        f"이미지 세트 복구 완료 · 본문 이미지 {len(image_package.get('reviewSlotIds') or [])}장 시각 검토 필요"
+    )
+    platforms: dict[str, Any] = {}
+    queue_items: list[dict[str, Any]] = []
+
+    for platform in ("naver", "tistory"):
+        if platform not in requested_platforms:
+            platforms[platform] = {"status": "skipped"}
+            continue
+        if not image_package.get("complete"):
+            platforms[platform] = {
+                "status": "blocked",
+                "error": f"대표 이미지 1장과 본문 이미지 {requested_body_count}장을 모두 준비해야 합니다.",
+                "draftId": saved_id,
+                "imagePackage": image_package,
+            }
+            continue
+        if review_required:
+            platforms[platform] = {
+                "status": "review_required",
+                "message": review_message,
+                "draftId": saved_id,
+                "imagePackage": image_package,
+            }
+            continue
+        if platform == "naver":
+            queue_item = enqueue_draft(saved, schedule_at, "naver")
+            queue_items.append(queue_item)
+            platforms[platform] = {"status": "queued", "draftId": saved_id, "queue": queue_item}
+            continue
+        try:
+            variants = saved.get("platformVariants") if isinstance(saved.get("platformVariants"), dict) else {}
+            force_rewrite = bool((saved.get("platformPreparationErrors") or {}).get("tistory")) or not isinstance(variants.get("tistory"), dict)
+            saved, variant = save_platform_variant(saved_id, "tistory", regenerate=force_rewrite)
+            if force_rewrite:
+                record_text_usage(
+                    variant.get("ai") if isinstance(variant.get("ai"), dict) else {},
+                    job_id=job_id,
+                    article_id=saved_id,
+                    stage="tistory",
+                    purpose="tistory_independent_rewrite",
+                )
+            queue_item = enqueue_draft(platform_variant_queue_payload(saved_id, variant), schedule_at, "tistory")
+            queue_items.append(queue_item)
+            platforms[platform] = {
+                "status": "queued", "draftId": saved_id,
+                "variantId": variant.get("id"), "queue": queue_item,
+                "title": variant.get("title"),
+                "similarityToNaver": variant.get("similarityToNaver"),
+            }
+        except Exception as exc:
+            platforms[platform] = {
+                "status": "failed", "error": str(exc), "retryAvailable": True,
+                "draftId": saved_id,
+            }
+
+    research = checkpoint_payload("focused_research") or checkpoint_payload("research")
+    queue_item = queue_items[0] if queue_items else {}
+    return {
+        "keyword": str(saved.get("keyword") or request_payload.get("keyword") or ""),
+        "live": bool(research.get("live")),
+        "analysis": research.get("analysis") if isinstance(research.get("analysis"), dict) else {},
+        "sources": list(saved.get("sources") or research.get("sources") or []),
+        "draft": saved,
+        "images": list(saved.get("generatedImages") or []),
+        "queue": queue_item,
+        "platforms": platforms,
+        "pipelineStatus": (
+            "blocked" if any(item.get("status") == "blocked" for item in platforms.values())
+            else "review_required" if any(item.get("status") == "review_required" for item in platforms.values())
+            else "ready"
+        ),
+        "resume": {
+            **summary,
+            "used": True,
+            "preservedImageCount": sum(1 for item in (saved.get("generatedImages") or []) if isinstance(item, dict)),
+        },
+        "publish": {
+            "mode": "scheduled_auto" if bool((config_data().get("schedule") or {}).get("autoPublish")) else "manual_approval",
+            "requiresUserClick": not bool((config_data().get("schedule") or {}).get("autoPublish")),
+            "editorUrl": naver_editor_url(),
+        },
+    }
 def _attach_v3_contract(
     draft: dict[str, Any],
     platform: str,
@@ -19132,6 +19530,12 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
     if not draft_ids:
         raise ValueError("이미지를 다시 만들 작성글을 선택하세요.")
     requested_count = max(3, min(5, int(payload.get("imageCount") or 3)))
+    pipeline_id = str(payload.get("_pipelineId") or payload.get("pipelineId") or "")
+    previous_attempt_overrides = (
+        payload.get("_previousImageAttempts")
+        if isinstance(payload.get("_previousImageAttempts"), dict)
+        else {}
+    )
     settings = config_data()
     image_profile = {**(settings.get("contentProfile") or {}), **(settings.get("ai") or {})}
     posts = read_json(POSTS_FILE, [])
@@ -19202,7 +19606,11 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
         identity = build_product_identity_set(
             str(draft.get("keyword") or ""), str(draft.get("title") or ""), hydrated_sources, content,
         )
-        previous_attempt = JOB_STORE.latest_incomplete_image_revision(draft_id)
+        previous_attempt = (
+            previous_attempt_overrides.get(draft_id)
+            if isinstance(previous_attempt_overrides.get(draft_id), dict)
+            else JOB_STORE.latest_incomplete_image_revision(draft_id)
+        )
         planning_manifest = build_image_manifest_revision(
             article_id=draft_id,
             document_revision_id=str(current_bundle.get("revisionHash") or draft.get("revisionHashV2") or ""),
@@ -19234,7 +19642,11 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
                 "manifestRevisionId": planning_manifest.get("manifestRevisionId"),
             })
             continue
-        generation_prompts = image_manifest_generation_prompts(planning_manifest)
+        generation_prompts = [
+            {**item, "_pipelineId": pipeline_id}
+            for item in image_manifest_generation_prompts(planning_manifest)
+            if isinstance(item, dict)
+        ]
         pending_slot_ids = {
             str(slot.get("slotId") or "")
             for slot in (planning_manifest.get("slots") or [])
@@ -20129,6 +20541,14 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         "relatedKeywords": suggestions,
         "toolResearch": tool_research,
     })
+    if pipeline_id:
+        record_text_usage(
+            draft.get("ai") if isinstance(draft.get("ai"), dict) else {},
+            job_id=pipeline_id,
+            article_id=str(draft.get("id") or ""),
+            stage="draft",
+            purpose="naver_article_draft",
+        )
     generation_blockers = draft_generation_blockers(draft)
     if generation_blockers:
         raise ValueError(
@@ -20167,6 +20587,14 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         notify("tistory", "티스토리 독립 원고 구성과 최종 근거 검증 중")
         try:
             tistory_variant = generate_platform_variant(draft, "tistory", regenerate=True)
+            if pipeline_id:
+                record_text_usage(
+                    tistory_variant.get("ai") if isinstance(tistory_variant.get("ai"), dict) else {},
+                    job_id=pipeline_id,
+                    article_id=str(draft.get("id") or ""),
+                    stage="tistory",
+                    purpose="tistory_independent_rewrite",
+                )
             tistory_variant, tistory_bundle = finalize_tistory_variant(
                 draft,
                 tistory_variant,
@@ -20234,6 +20662,11 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         _persist_v3_revision(str(draft.get("id") or ""), draft, naver_bundle, "naver", shared_ledger=True)
         manifest = draft.get("imageManifest") if isinstance(draft.get("imageManifest"), dict) else {}
         generation_prompts = image_manifest_generation_prompts(manifest) if manifest else list(draft.get("imagePrompts") or [])
+        generation_prompts = [
+            {**item, "_pipelineId": pipeline_id}
+            for item in generation_prompts
+            if isinstance(item, dict)
+        ]
         draft["imagePrompts"] = generation_prompts
         image_result = generate_image_assets({"prompts": generation_prompts})
         generated_images = image_result.get("assets") or []
@@ -20429,7 +20862,10 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
         )
 
     try:
-        result = run_keyword_pipeline({**request_payload, "_pipelineId": identifier}, on_progress)
+        if request_payload.get("_resume"):
+            result = resume_keyword_pipeline_from_checkpoints(identifier, request_payload, on_progress)
+        else:
+            result = run_keyword_pipeline({**request_payload, "_pipelineId": identifier}, on_progress)
         stored = read_json(SOURCES_FILE, [])
         for source in result["sources"]:
             stored = [item for item in stored if not (item.get("keyword") == result["keyword"] and item.get("url") == source.get("url"))]
@@ -20441,6 +20877,8 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
             "analysis": result.get("analysis") or {},
             "platforms": result.get("platforms") or {},
             "imageCount": sum(1 for item in result.get("images") or [] if item.get("status") == "generated"),
+            "resume": result.get("resume") or {},
+            "usage": JOB_STORE.usage_summary(job_id=identifier),
         }
         failed_platforms = {
             platform: detail
@@ -20462,6 +20900,8 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 f"{platform}: {str(detail.get('error') or '생성 실패')[:180]}"
                 for platform, detail in failed_platforms.items()
             )
+            failure = classify_failure(failure_text, "tistory" if "tistory" in failed_platforms else "platform_variant")
+            checkpoints = checkpoint_summary(JOB_STORE.checkpoints(identifier))
             JOB_STORE.update_job(
                 identifier,
                 status="failed",
@@ -20474,6 +20914,13 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 queueId=str(result["queue"].get("id") or ""),
                 result=summary,
                 error=failure_text,
+                recoverable=bool(checkpoints.get("resumeAvailable")),
+                metadata={
+                    "failure": failure,
+                    "failedStage": failure.get("stage"),
+                    "retryAvailable": bool(checkpoints.get("resumeAvailable")),
+                    "checkpoints": checkpoints,
+                },
                 finishedAt=now_iso(),
             )
         elif blocked_platforms:
@@ -20481,6 +20928,8 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 f"{platform}: {str(detail.get('error') or '이미지 manifest 미완성')[:180]}"
                 for platform, detail in blocked_platforms.items()
             )
+            failure = classify_failure(block_text, "images")
+            checkpoints = checkpoint_summary(JOB_STORE.checkpoints(identifier))
             JOB_STORE.update_job(
                 identifier,
                 status="blocked",
@@ -20493,6 +20942,13 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
                 queueId="",
                 result=summary,
                 error=block_text,
+                recoverable=True,
+                metadata={
+                    "failure": failure,
+                    "failedStage": "images",
+                    "retryAvailable": True,
+                    "checkpoints": checkpoints,
+                },
                 finishedAt=now_iso(),
             )
         elif review_platforms:
@@ -20517,7 +20973,26 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
         else:
             JOB_STORE.update_job(identifier, status="completed", stage="completed", stageLabel="초안·이미지·플랫폼별 검토 대기 완료", progress=100, completed=1, title=str(result["draft"].get("title") or ""), draftId=str(result["draft"].get("id") or ""), queueId=str(result["queue"].get("id") or ""), result=summary, finishedAt=now_iso())
     except Exception as exc:
-        JOB_STORE.update_job(identifier, status="failed", stage="failed", stageLabel="글 준비 실패", progress=100, error=str(exc), finishedAt=now_iso())
+        current = JOB_STORE.get_job(identifier)
+        failed_stage = str(current.get("stage") or "unknown")
+        failure = classify_failure(str(exc), failed_stage)
+        checkpoints = checkpoint_summary(JOB_STORE.checkpoints(identifier))
+        JOB_STORE.update_job(
+            identifier,
+            status="failed",
+            stage="failed",
+            stageLabel="글 준비 실패",
+            progress=100,
+            error=str(exc),
+            recoverable=bool(checkpoints.get("resumeAvailable")),
+            metadata={
+                "failure": failure,
+                "failedStage": failed_stage,
+                "retryAvailable": bool(checkpoints.get("resumeAvailable")),
+                "checkpoints": checkpoints,
+            },
+            finishedAt=now_iso(),
+        )
     finally:
         JOB_THREADS.pop(identifier, None)
         _dispatch_next_keyword_pipeline()
@@ -20569,6 +21044,7 @@ def start_keyword_pipeline_job(payload: dict[str, Any], job_id: str | None = Non
         "tone": str(payload.get("tone") or "auto"),
         "scheduleAt": str(payload.get("scheduleAt") or ""),
         "outline": [str(item).strip() for item in (payload.get("outline") or []) if str(item).strip()][:12],
+        "_resume": bool(payload.get("_resume")),
     }
     identifier = job_id or str(uuid.uuid4())
     existing = JOB_STORE.get_job(identifier)
@@ -20584,11 +21060,22 @@ def resume_interrupted_job(job_id: str) -> dict[str, Any]:
     job = JOB_STORE.get_job(job_id)
     if not job:
         raise ValueError("복구할 작업을 찾지 못했습니다.")
-    if not job.get("recoverable") and job.get("status") != "interrupted":
-        raise ValueError("복구 대기 상태의 작업이 아닙니다.")
+    if job.get("status") not in {"failed", "blocked", "interrupted"} and not job.get("recoverable"):
+        raise ValueError("복구할 수 있는 실패 상태의 작업이 아닙니다.")
     request_payload = (job.get("metadata") or {}).get("request") or {}
     if job.get("kind") == "keyword_pipeline":
-        return start_keyword_pipeline_job(request_payload, job_id=job_id)
+        checkpoints = checkpoint_summary(JOB_STORE.checkpoints(job_id))
+        if not checkpoints.get("resumeAvailable"):
+            raise ValueError("재개할 체크포인트가 없습니다. 새 글 작업으로 다시 시작하세요.")
+        preflight = generation_preflight(request_payload)
+        if not preflight.get("generationReady"):
+            blockers = [
+                str(item.get("detail") or item.get("label") or "")
+                for item in (preflight.get("generationChecks") or [])
+                if item.get("status") == "block"
+            ]
+            raise ValueError("재개 전 준비 점검 필요: " + ", ".join(blockers[:4]))
+        return start_keyword_pipeline_job({**request_payload, "_resume": True}, job_id=job_id)
     if job.get("kind") == "batch_generate":
         return start_trend_draft_batch(request_payload)
     if job.get("kind") == "keyword_catalog_refresh":
@@ -24197,10 +24684,22 @@ def stats() -> dict[str, Any]:
     queue = read_json(QUEUE_FILE, [])
     cost = sum(float((post.get("ai") or {}).get("cost", 0) or 0) for post in posts)
     estimated_cost_usd = sum(float((post.get("ai") or {}).get("estimatedCostUsd", 0) or 0) for post in posts)
+    usage = JOB_STORE.usage_summary()
     sources = read_json(SOURCES_FILE, [])
     assets = read_json(ASSETS_FILE, [])
     publish_log = read_json(PUBLISH_LOG_FILE, [])
-    return {"posts": len(posts), "queue": len(queue), "cost": round(cost, 4), "estimatedCostUsd": round(estimated_cost_usd, 6), "pendingReview": sum(1 for item in queue if item.get("status") == "awaiting_review"), "sources": len(sources), "assets": len(assets), "publishEvents": len(publish_log), "manualPublishOnly": not bool((config_data().get("schedule") or {}).get("autoPublish"))}
+    ledger_estimate = float(usage.get("estimatedCostUsd") or 0)
+    ledger_actual = float(usage.get("actualCostUsd") or 0)
+    return {
+        "posts": len(posts), "queue": len(queue), "cost": round(cost, 4),
+        "estimatedCostUsd": round(ledger_estimate or estimated_cost_usd, 6),
+        "actualCostUsd": round(ledger_actual, 6),
+        "costSource": "usage_ledger" if usage.get("events") else "legacy_post_metadata",
+        "usage": usage,
+        "pendingReview": sum(1 for item in queue if item.get("status") == "awaiting_review"),
+        "sources": len(sources), "assets": len(assets), "publishEvents": len(publish_log),
+        "manualPublishOnly": not bool((config_data().get("schedule") or {}).get("autoPublish")),
+    }
 
 
 def jobs_with_queue_context(statuses: list[str] | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -24225,6 +24724,15 @@ def jobs_with_queue_context(statuses: list[str] | None = None, limit: int = 50) 
                 f"{check.get('label')}: {check.get('detail')}" for check in blocking
                 if check.get("label") or check.get("detail")
             )[:600]
+        if job.get("kind") == "keyword_pipeline" and job.get("status") in {"failed", "blocked", "interrupted"}:
+            checkpoints = checkpoint_summary(JOB_STORE.checkpoints(str(job.get("id") or "")))
+            metadata["checkpoints"] = checkpoints
+            metadata["retryAvailable"] = bool(checkpoints.get("resumeAvailable"))
+            if not isinstance(metadata.get("failure"), dict):
+                metadata["failure"] = classify_failure(
+                    str(job.get("error") or metadata.get("blockReason") or ""),
+                    str(metadata.get("failedStage") or job.get("stage") or "unknown"),
+                )
         job["metadata"] = metadata
     return jobs
 
@@ -24396,17 +24904,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 media_types = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".png": "image/png"}
                 return self.send_file(MEDIA_DIR / file_name, media_types.get(Path(file_name).suffix.lower(), "application/octet-stream"))
         if parsed.path == "/api/health":
-            deepseek_configured = bool(os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("BLOGFLOW_DEEPSEEK_API_KEY"))
-            replicate_configured = bool(os.environ.get("REPLICATE_API_TOKEN") or os.environ.get("BLOGFLOW_REPLICATE_API_TOKEN"))
-            laozhang_configured = bool(os.environ.get("LAOZHANG_API_KEY") or os.environ.get("BLOGFLOW_LAOZHANG_API_KEY"))
-            active_image_model = configured_image_model()
-            active_image_provider = configured_image_provider()
-            current_config = config_data()
-            schedule = current_config.get("schedule") or {}
-            publishing = current_config.get("publishing") or {}
-            auto_publish_enabled = bool(schedule.get("enabled") and schedule.get("autoPublish") and publishing.get("autoPublish"))
-            image_configured = laozhang_configured if active_image_provider == "laozhang" else replicate_configured
-            return json_response(self, {"ok": True, "app": APP_NAME, "version": APP_VERSION, "serviceAuth": {"enabled": service_auth_enabled(), "mode": SERVICE_AUTH_MODE}, "storage": "sqlite-jobs+json-content", "recoveredJobs": RECOVERED_JOB_COUNT, "restoredPublishJobs": RESTORED_PUBLISH_JOB_COUNT, "batchPlanner": "research-v2", "keywordCatalog": KEYWORD_CATALOG.metadata(), "platformProfiles": platform_profile_metadata(), "manualPublishOnly": not auto_publish_enabled, "autoPublishEnabled": auto_publish_enabled, "aiProvider": "DeepSeek 공식 API", "aiConfigured": deepseek_configured, "imageProvider": "LaoZhang" if active_image_provider == "laozhang" else "Replicate", "imageConfigured": image_configured, "imageModel": active_image_model})
+            return json_response(self, runtime_health_snapshot())
         if parsed.path == "/api/posts":
             posts = read_json(POSTS_FILE, [])
             query = parse_qs(parsed.query)
@@ -24514,6 +25012,27 @@ class AppHandler(BaseHTTPRequestHandler):
             if not job:
                 return json_response(self, {"error": "작업을 찾지 못했습니다."}, 404)
             job["events"] = JOB_STORE.events(job_id)
+            checkpoints = checkpoint_summary(JOB_STORE.checkpoints(job_id))
+            usage = JOB_STORE.usage_summary(job_id=job_id)
+            usage_events = JOB_STORE.usage_events(job_id=job_id, limit=100)
+            metadata = dict(job.get("metadata") or {})
+            failure = metadata.get("failure") if isinstance(metadata.get("failure"), dict) else {}
+            if not failure and job.get("status") in {"failed", "blocked", "interrupted"}:
+                failure = classify_failure(
+                    str(job.get("error") or metadata.get("blockReason") or ""),
+                    str(metadata.get("failedStage") or job.get("stage") or "unknown"),
+                )
+            job["diagnostics"] = {
+                "failure": failure,
+                "checkpoints": checkpoints,
+                "retryAvailable": bool(
+                    job.get("kind") == "keyword_pipeline"
+                    and job.get("status") in {"failed", "blocked", "interrupted"}
+                    and checkpoints.get("resumeAvailable")
+                ),
+                "usage": usage,
+                "usageEvents": usage_events,
+            }
             return json_response(self, job)
         if parsed.path == "/api/config":
             safe_config = config_data()
@@ -24531,6 +25050,14 @@ class AppHandler(BaseHTTPRequestHandler):
             return json_response(self, {"writing": ["deepseek-v4-flash", "deepseek-v4-pro"], "image": [DEFAULT_IMAGE_MODEL, LAOZHANG_GEMINI_IMAGE_MODEL, "gemini-2.5-flash-image", FLUX_2_PRO_MODEL, "black-forest-labs/flux-2-dev", JUGGERNAUT_XL_LIGHTNING_MODEL_ALIAS, REALVISXL_MODEL_ALIAS]})
         if parsed.path == "/api/stats":
             return json_response(self, stats())
+        if parsed.path == "/api/usage":
+            query = parse_qs(parsed.query)
+            job_id = str((query.get("jobId") or [""])[0]).strip()
+            article_id = str((query.get("articleId") or [""])[0]).strip()
+            return json_response(self, {
+                "summary": JOB_STORE.usage_summary(job_id=job_id, article_id=article_id),
+                "events": JOB_STORE.usage_events(job_id=job_id, article_id=article_id, limit=200),
+            })
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def body(self) -> dict[str, Any]:
@@ -24709,10 +25236,28 @@ class AppHandler(BaseHTTPRequestHandler):
                     stored.insert(0, source)
                 write_json(SOURCES_FILE, stored[:500])
                 return json_response(self, result)
+            if parsed.path == "/api/preflight":
+                return json_response(self, generation_preflight(payload))
             if parsed.path == "/api/jobs/start":
                 kind = str(payload.get("kind") or "keyword_pipeline")
                 if kind != "keyword_pipeline":
                     return json_response(self, {"error": "지원하지 않는 작업 유형입니다."}, 400)
+                preflight = generation_preflight(payload)
+                if not preflight.get("generationReady"):
+                    blockers = [
+                        str(item.get("detail") or item.get("label") or "준비 필요")
+                        for item in (preflight.get("generationChecks") or [])
+                        if isinstance(item, dict) and item.get("status") == "block"
+                    ]
+                    return json_response(
+                        self,
+                        {
+                            "error": "유료 생성 전 준비 점검을 통과하지 못했습니다: "
+                            + " · ".join(blockers[:5]),
+                            "preflight": preflight,
+                        },
+                        409,
+                    )
                 try:
                     job = start_keyword_pipeline_job(payload)
                 except ValueError as exc:

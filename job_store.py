@@ -150,6 +150,29 @@ class JobStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_draft_checkpoints_pipeline
                     ON draft_checkpoints(pipeline_id, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS usage_ledger (
+                    usage_key TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL DEFAULT '',
+                    article_id TEXT NOT NULL DEFAULT '',
+                    stage TEXT NOT NULL DEFAULT '',
+                    purpose TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    request_count INTEGER NOT NULL DEFAULT 1,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                    actual_cost_usd REAL NOT NULL DEFAULT 0,
+                    cost_status TEXT NOT NULL DEFAULT 'estimated',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_job
+                    ON usage_ledger(job_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_article
+                    ON usage_ledger(article_id, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS articles (
                     article_id TEXT PRIMARY KEY,
@@ -875,6 +898,156 @@ class JobStore:
         with self._lock, self._session() as connection:
             result = connection.execute("DELETE FROM draft_checkpoints WHERE pipeline_id = ?", (str(pipeline_id or ""),))
             return int(result.rowcount or 0)
+
+    def record_usage(
+        self,
+        *,
+        usage_key: str,
+        purpose: str,
+        job_id: str = "",
+        article_id: str = "",
+        stage: str = "",
+        provider: str = "",
+        model: str = "",
+        request_count: int = 1,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        estimated_cost_usd: float = 0,
+        actual_cost_usd: float = 0,
+        cost_status: str = "estimated",
+        status: str = "completed",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Upsert one paid-call identity so retries never double-count cost."""
+        key = str(usage_key or "").strip()
+        if not key:
+            raise ValueError("usage_key is required")
+        now = _now_iso()
+        with self._lock, self._session() as connection:
+            connection.execute(
+                """INSERT INTO usage_ledger(
+                    usage_key, job_id, article_id, stage, purpose, provider, model,
+                    request_count, input_tokens, output_tokens, estimated_cost_usd,
+                    actual_cost_usd, cost_status, status, metadata_json, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(usage_key) DO UPDATE SET
+                    job_id=excluded.job_id,
+                    article_id=excluded.article_id,
+                    stage=excluded.stage,
+                    purpose=excluded.purpose,
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    request_count=excluded.request_count,
+                    input_tokens=excluded.input_tokens,
+                    output_tokens=excluded.output_tokens,
+                    estimated_cost_usd=excluded.estimated_cost_usd,
+                    actual_cost_usd=excluded.actual_cost_usd,
+                    cost_status=excluded.cost_status,
+                    status=excluded.status,
+                    metadata_json=excluded.metadata_json,
+                    updated_at=excluded.updated_at""",
+                (
+                    key,
+                    str(job_id or ""),
+                    str(article_id or ""),
+                    str(stage or ""),
+                    str(purpose or "unknown"),
+                    str(provider or ""),
+                    str(model or ""),
+                    max(0, int(request_count or 0)),
+                    max(0, int(input_tokens or 0)),
+                    max(0, int(output_tokens or 0)),
+                    max(0.0, float(estimated_cost_usd or 0)),
+                    max(0.0, float(actual_cost_usd or 0)),
+                    str(cost_status or "estimated"),
+                    str(status or "completed"),
+                    _json(metadata),
+                    now,
+                    now,
+                ),
+            )
+        return self.usage_event(key)
+
+    def usage_event(self, usage_key: str) -> dict[str, Any]:
+        with self._lock, self._session() as connection:
+            row = connection.execute(
+                "SELECT * FROM usage_ledger WHERE usage_key=?", (str(usage_key or ""),)
+            ).fetchone()
+        if not row:
+            return {}
+        item = dict(row)
+        item["metadata"] = _decode(item.pop("metadata_json", "{}"), {})
+        return item
+
+    def usage_events(
+        self,
+        *,
+        job_id: str = "",
+        article_id: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id=?")
+            params.append(str(job_id))
+        if article_id:
+            clauses.append("article_id=?")
+            params.append(str(article_id))
+        query = "SELECT * FROM usage_ledger"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(max(1, min(1000, int(limit or 200))))
+        with self._lock, self._session() as connection:
+            rows = connection.execute(query, params).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["metadata"] = _decode(item.pop("metadata_json", "{}"), {})
+            result.append(item)
+        return result
+
+    def usage_summary(self, *, job_id: str = "", article_id: str = "") -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id=?")
+            params.append(str(job_id))
+        if article_id:
+            clauses.append("article_id=?")
+            params.append(str(article_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock, self._session() as connection:
+            total = connection.execute(
+                "SELECT COUNT(*) AS events, COALESCE(SUM(request_count), 0) AS requests, "
+                "COALESCE(SUM(estimated_cost_usd), 0) AS estimated, "
+                "COALESCE(SUM(actual_cost_usd), 0) AS actual FROM usage_ledger" + where,
+                params,
+            ).fetchone()
+            rows = connection.execute(
+                "SELECT purpose, COALESCE(SUM(request_count), 0) AS requests, "
+                "COALESCE(SUM(estimated_cost_usd), 0) AS estimated, "
+                "COALESCE(SUM(actual_cost_usd), 0) AS actual FROM usage_ledger"
+                + where + " GROUP BY purpose ORDER BY purpose",
+                params,
+            ).fetchall()
+        by_purpose = [
+            {
+                "purpose": str(row["purpose"] or "unknown"),
+                "requests": int(row["requests"] or 0),
+                "estimatedCostUsd": round(float(row["estimated"] or 0), 8),
+                "actualCostUsd": round(float(row["actual"] or 0), 8),
+            }
+            for row in rows
+        ]
+        return {
+            "events": int(total["events"] or 0),
+            "requests": int(total["requests"] or 0),
+            "estimatedCostUsd": round(float(total["estimated"] or 0), 8),
+            "actualCostUsd": round(float(total["actual"] or 0), 8),
+            "byPurpose": by_purpose,
+        }
 
     # ------------------------------------------------------------------
     # Evidence-first V2 storage

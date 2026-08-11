@@ -772,3 +772,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .engage-actions{align-items:stretch}
   .engage-actions .btn{flex:1}
 }
+.preflight-panel{margin-top:18px;padding:18px;border:1px solid rgba(99,102,241,.28);border-radius:18px;background:linear-gradient(145deg,rgba(79,70,229,.09),rgba(15,23,42,.35))}
+.preflight-head,.preflight-cost,.queue-tail,.job-actions,.modal-actions{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.preflight-head>div{display:grid;gap:4px}.preflight-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:14px}
+.preflight-check{display:grid;grid-template-columns:auto 1fr;gap:10px;padding:11px 12px;border:1px solid var(--line);border-radius:13px;background:rgba(255,255,255,.025)}
+.preflight-check>span{font-size:11px;font-weight:800;color:var(--muted)}.preflight-check>div{display:grid;gap:3px}.preflight-check small{line-height:1.45;color:var(--muted)}
+.preflight-check.pass{border-color:rgba(45,212,191,.22)}.preflight-check.block{border-color:rgba(251,146,60,.35)}
+.preflight-editor{margin-top:12px}.preflight-editor summary{cursor:pointer;color:var(--muted);font-size:13px}.preflight-cost{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}.preflight-cost small{color:var(--muted);text-align:right}
+.queue-tail{align-items:flex-end;flex-direction:column}.job-actions{justify-content:flex-end}.job-actions .btn{min-height:32px;padding:6px 10px;font-size:12px}
+.job-diagnostics{max-width:880px}.diagnostic-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.diagnostic-events>div{display:grid;grid-template-columns:130px 1fr;gap:10px;padding:8px 0;border-top:1px solid var(--line)}.diagnostic-events>div span{font-weight:700}.diagnostic-events>div small{color:var(--muted)}.modal-actions{justify-content:flex-end;margin-top:18px}
+@media (max-width:760px){.preflight-grid,.diagnostic-grid{grid-template-columns:1fr}.preflight-cost{align-items:flex-start;flex-direction:column}.preflight-cost small{text-align:left}.queue-tail{align-items:flex-start}}
