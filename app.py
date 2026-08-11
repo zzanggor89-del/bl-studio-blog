@@ -10,12 +10,14 @@ import hashlib
 import hmac
 import html
 from html.parser import HTMLParser
+import ipaddress
 from io import BytesIO
 import json
 import os
 import random
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -30,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import xml.etree.ElementTree as ET
 
 from job_store import ACTIVE_STATUSES, JobStore
@@ -123,7 +125,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.14.0"
+APP_VERSION = "1.15.0"
 PUBLISH_PACKAGE_RENDERER_VERSION = 6
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -1537,6 +1539,194 @@ def fetch_text(url: str, timeout: float = 8.0) -> str:
     )
     with urlopen(request, timeout=timeout) as response:
         return response.read().decode("utf-8", errors="replace")
+
+
+def validate_public_authoring_url(value: str) -> str:
+    """Reject local/private URL targets before reading operator-supplied pages."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("URL 형식을 확인하세요.") from exc
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("http 또는 https 전체 URL을 입력하세요.")
+    if parsed.username or parsed.password:
+        raise ValueError("로그인 정보가 포함된 URL은 사용할 수 없습니다.")
+    sensitive_query_keys = {
+        "access_token", "apikey", "api_key", "auth", "authorization",
+        "password", "passwd", "session", "sessionid", "token",
+    }
+    query_keys = {
+        re.sub(r"[^a-z0-9_]", "", str(key or "").lower())
+        for key in parse_qs(parsed.query, keep_blank_values=True)
+    }
+    if query_keys & sensitive_query_keys:
+        raise ValueError("인증 토큰이나 세션 정보가 포함된 URL은 사용할 수 없습니다.")
+    if port not in {None, 80, 443}:
+        raise ValueError("공개 웹 페이지의 기본 포트만 사용할 수 있습니다.")
+    hostname = str(parsed.hostname or "").strip(".").lower()
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith((".local", ".internal")):
+        raise ValueError("로컬 또는 내부 네트워크 주소는 사용할 수 없습니다.")
+    try:
+        addresses = {
+            str(row[4][0]).split("%", 1)[0]
+            for row in socket.getaddrinfo(hostname, port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+            if row and row[4]
+        }
+    except OSError as exc:
+        raise ValueError("URL의 공개 서버 주소를 확인할 수 없습니다.") from exc
+    if not addresses:
+        raise ValueError("URL의 공개 서버 주소를 확인할 수 없습니다.")
+    for address in addresses:
+        try:
+            if not ipaddress.ip_address(address).is_global:
+                raise ValueError("로컬 또는 내부 네트워크 주소는 사용할 수 없습니다.")
+        except ValueError as exc:
+            if "내부 네트워크" in str(exc):
+                raise
+            raise ValueError("URL의 서버 주소 형식을 확인할 수 없습니다.") from exc
+    return parsed._replace(fragment="").geturl()
+
+
+class PublicAuthoringRedirectHandler(HTTPRedirectHandler):
+    """Apply the same public-network policy to every redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        safe_url = validate_public_authoring_url(urljoin(req.full_url, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, safe_url)
+
+
+def fetch_public_authoring_page(url: str, timeout: float = 8.0) -> tuple[str, str]:
+    """Read a bounded public HTML page without allowing SSRF redirects."""
+    safe_url = validate_public_authoring_url(url)
+    request = Request(
+        safe_url,
+        headers={
+            "User-Agent": f"BLStudio/{APP_VERSION}",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.7",
+        },
+    )
+    opener = build_opener(PublicAuthoringRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
+        final_url = validate_public_authoring_url(response.geturl())
+        payload = response.read(4 * 1024 * 1024 + 1)
+        if len(payload) > 4 * 1024 * 1024:
+            raise ValueError("페이지가 너무 커서 안전하게 분석할 수 없습니다.")
+        content_type = str(response.headers.get("Content-Type") or "").lower()
+        if content_type and not any(marker in content_type for marker in ("text/html", "application/xhtml+xml", "text/plain")):
+            raise ValueError("HTML 또는 텍스트 페이지 URL만 분석할 수 있습니다.")
+    return payload.decode("utf-8", errors="replace"), final_url
+
+
+def _html_meta_content(page: str, *names: str) -> str:
+    name_pattern = "|".join(re.escape(name) for name in names if name)
+    if not name_pattern:
+        return ""
+    patterns = (
+        rf'<meta[^>]+(?:name|property)=["\'](?:{name_pattern})["\'][^>]+content=["\'](.*?)["\']',
+        rf'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:{name_pattern})["\']',
+    )
+    for pattern in patterns:
+        matched = re.search(pattern, str(page or ""), flags=re.IGNORECASE | re.DOTALL)
+        if matched:
+            return strip_html(html.unescape(matched.group(1)))
+    return ""
+
+
+def inspect_authoring_url(value: str) -> dict[str, Any]:
+    """Return a free, evidence-safe preview for URL-based authoring."""
+    page, final_url = fetch_public_authoring_page(value, timeout=10)
+    domain = urlparse(final_url).hostname or ""
+    if domain.lower().endswith("blog.naver.com"):
+        frame = re.search(
+            r'<iframe[^>]+id=["\']mainFrame["\'][^>]+src=["\']([^"\']+)',
+            page,
+            flags=re.IGNORECASE,
+        )
+        if frame:
+            page, final_url = fetch_public_authoring_page(
+                urljoin(final_url, html.unescape(frame.group(1))), timeout=10,
+            )
+            domain = urlparse(final_url).hostname or domain
+    title = _html_meta_content(page, "og:title", "twitter:title")
+    if not title:
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", page, flags=re.IGNORECASE | re.DOTALL)
+        title = strip_html(html.unescape(title_match.group(1))) if title_match else ""
+    title = re.sub(r"\s+", " ", title).strip()[:180]
+    article_html = extract_naver_article_html(page) if domain.lower().endswith("blog.naver.com") else ""
+    note = strip_html(article_html) if article_html else extract_public_article_text(page)
+    if not note:
+        note = _html_meta_content(page, "description", "og:description")
+    note = re.sub(r"\s+", " ", note).strip()
+    if len(note) < 80:
+        raise ValueError("글 본문을 충분히 읽을 수 없습니다. 공개된 본문 URL인지 확인하세요.")
+    published = _html_meta_content(page, "article:published_time", "datePublished", "pubdate")
+    if not published:
+        matched = re.search(
+            r'["\'](?:datePublished|publishDate|published_time)["\']\s*:\s*["\']([^"\']+)',
+            page,
+            flags=re.IGNORECASE,
+        )
+        published = matched.group(1).strip() if matched else ""
+    hostname = str(domain).lower().removeprefix("www.")
+    candidate_keyword = re.split(r"\s*[|｜]\s*|\s+-\s+", title, maxsplit=1)[0].strip()[:80]
+    official_domains = official_domains_for_topic(f"{candidate_keyword} {title}")
+    official = any(hostname == item or hostname.endswith(f".{item}") for item in official_domains)
+    source_type = "official" if official else "blog"
+    source = {
+        "id": stable_id("operator-source", final_url),
+        "sourceId": stable_id("operator-source", final_url),
+        "title": title or candidate_keyword or hostname,
+        "url": final_url,
+        "canonicalUrl": final_url,
+        "domain": hostname,
+        "platform": hostname,
+        "summary": note[:320],
+        "excerpt": note[:5200],
+        "excerptLength": min(len(note), 5200),
+        "sourceBodyLength": len(note),
+        "sourceBodyType": "article",
+        "operatorSourceKind": "public_url_article",
+        "sourceFetchAttempted": True,
+        "sourceFetchSucceeded": True,
+        "preverifiedBody": True,
+        "published": published or "확인 필요",
+        "type": source_type,
+        "official": official,
+        "freshnessOverride": "current" if official and not published else "",
+        "collectionProvider": "operator supplied public URL",
+        "operatorSuppliedContext": True,
+        "publicCitationAllowed": True,
+        "usableAsEvidence": bool(official),
+        "backgroundOnly": not official,
+        "sourceUse": "claim_evidence" if official else "context_only",
+        "collectedAt": now_iso(),
+    }
+    if official:
+        source.update(source_freshness({**source, "keyword": candidate_keyword or title}))
+        if not parsed_source_datetime(published):
+            source.update({"freshness": "current", "ageDays": 0, "verifiedAt": now_iso()})
+    else:
+        source.update({"freshness": "undated", "ageDays": None})
+    return {
+        "ok": True,
+        "url": final_url,
+        "domain": hostname,
+        "title": source["title"],
+        "excerpt": note[:900],
+        "fullLength": len(note),
+        "suggestedKeyword": candidate_keyword or title[:80],
+        "suggestedTitle": title[:120],
+        "sourceUse": source["sourceUse"],
+        "notice": (
+            "공식 공개 자료로 확인되어 ClaimSpec 근거 후보로 전달합니다."
+            if official
+            else "운영자 제공 문맥 자료로만 사용하며 의학·효능·수치 근거로 자동 승격하지 않습니다."
+        ),
+        "source": source,
+    }
 
 
 def strip_html(value: str) -> str:
@@ -6752,11 +6942,20 @@ def sources_for_ai(
             scored.append((score, -index, item))
         return [item for _score, _index, item in sorted(scored, key=lambda row: (row[0], row[1]), reverse=True)]
 
+    operator_context = [
+        item for item in sources
+        if isinstance(item, dict)
+        and item.get("operatorSuppliedContext") is True
+        and (
+            source_has_body_summary(item)
+            or len(re.sub(r"\s+", " ", str(item.get("excerpt") or "")).strip()) >= 80
+        )
+    ][:2]
     official = rank(list(quality["officialEvidence"]), official=True)[:4]
     factual = rank([item for item in quality["factualEvidence"] if item not in official])[:3]
     blogs = rank(list(quality["recentBlogSummaries"]))[:5]
     selected: list[dict[str, Any]] = []
-    for item in official + factual + blogs:
+    for item in operator_context + official + factual + blogs:
         if item not in selected:
             selected.append(item)
     return selected[:limit]
@@ -11814,6 +12013,23 @@ def request_ai_draft(
         )
         if style.get(key)
     )
+    authoring_context = profile.get("authoringContext") if isinstance(profile.get("authoringContext"), dict) else {}
+    authoring_mode = str(authoring_context.get("mode") or "keyword")
+    review_notes = re.sub(r"\s+", " ", str(authoring_context.get("reviewNotes") or "")).strip()[:4000]
+    if authoring_mode == "review":
+        authoring_contract_text = f"""- 작성 유형: 운영자 사용 후기
+- 운영자가 직접 제공한 관찰 메모: {review_notes or '없음'}
+- 위 메모에 실제로 적힌 관찰만 1인칭 경험으로 사용할 수 있습니다. 사용 기간·효과·부작용·구매 경로·가족 경험을 새로 만들지 않습니다.
+- 후기 메모는 의학적 효능·안전성·수치의 근거가 아닙니다. 그런 사실 문장은 반드시 별도의 ClaimSpec과 공식 근거 범위 안에서만 씁니다.
+- 메모가 비어 있는 부분은 중립적인 사용 조건·선택 기준으로 설명하고 가짜 체험담으로 채우지 않습니다."""
+    elif authoring_mode == "url":
+        authoring_contract_text = f"""- 작성 유형: URL 참고형
+- 운영자 제공 URL: {str(authoring_context.get('sourceUrl') or '')[:1000]}
+- 운영자 URL이 문맥 자료로 표시되면 독자 질문·제품 특징·구성 관점에만 사용하고 효능·의학·수치의 사실 근거로 사용하지 않습니다.
+- 공식 근거 후보로 표시된 문장도 허용된 ClaimSpec 범위 안에서만 사용합니다.
+- 원문의 문장·목차·후기 표현을 복사하거나 문장 순서만 바꾸는 재작성은 하지 않습니다."""
+    else:
+        authoring_contract_text = "- 작성 유형: 키워드 정보형"
     # Keep a modest buffer over the publishable minimum. Asking for three times
     # the minimum made a 2,000-character article look like a 6,000-character
     # assignment, which caused short DeepSeek responses to fail as a whole.
@@ -11867,6 +12083,9 @@ def request_ai_draft(
 - 마지막 H2는 자료 목록으로 끝내지 않고 앞의 판단 기준을 독자의 다음 선택으로 연결하는 완전한 2개 문단으로 마무리합니다.
 - 모바일 편집은 서로 이어지는 2~3문장을 한 문단으로 묶고 문단 사이에만 여백을 둡니다. 도입은 독자가 실제로 겪는 장면과 질문을 2~3개 문단으로 나누고, 본문도 한 문단에 한 가지 설명 흐름만 담습니다.
 - 참고 블로그처럼 본문은 문장마다 끊지 않고 관련 문장을 한 덩어리로 읽히게 구성합니다. 한 문단은 모바일 화면에서 약 4~7줄을 기준으로 하고, 문단 사이에만 한 번의 여백을 둡니다.
+
+[작성 입력 계약]
+{authoring_contract_text}
 
 [근거 자료]
 {source_text or '- 확인 가능한 근거 없음'}
@@ -12778,6 +12997,70 @@ def operator_product_asset_records(*, include_archived: bool = False) -> list[di
     return rows
 
 
+def validated_uploaded_image(
+    payload: dict[str, Any],
+    *,
+    label: str,
+    max_bytes: int = 10 * 1024 * 1024,
+    minimum_edge: int = 240,
+) -> tuple[bytes, str, str, int, int]:
+    """Validate one image upload through the shared product/review contract."""
+    encoded = str(payload.get("dataBase64") or "").strip()
+    if "," in encoded and encoded.lower().startswith("data:image/"):
+        encoded = encoded.split(",", 1)[1]
+    try:
+        image_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"{label} 이미지 데이터가 올바르지 않습니다.") from exc
+    if not image_bytes or len(image_bytes) > max_bytes:
+        raise ValueError(
+            f"{label} 이미지는 {max(1, max_bytes // (1024 * 1024))}MB 이하의 PNG·JPG·WEBP 파일만 사용할 수 있습니다."
+        )
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(image_bytes)) as image:
+            image_format = str(image.format or "").upper()
+            width, height = image.size
+            image.verify()
+    except Exception as exc:
+        raise ValueError("실제 이미지 파일인지 확인할 수 없습니다.") from exc
+    suffix = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}.get(image_format)
+    if not suffix:
+        raise ValueError("PNG·JPG·WEBP 형식만 등록할 수 있습니다.")
+    if min(width, height) < minimum_edge or max(width, height) > 12000:
+        raise ValueError(f"{label} 이미지는 한 변 {minimum_edge}px 이상, 최대 12000px 이하여야 합니다.")
+    mime_type = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[suffix]
+    return image_bytes, suffix, mime_type, int(width), int(height)
+
+
+def privacy_sanitized_review_image(image_bytes: bytes, suffix: str) -> tuple[bytes, int, int]:
+    """Normalize orientation and strip EXIF/GPS data from publishable review photos."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(BytesIO(image_bytes)) as source:
+            source.seek(0)
+            image = ImageOps.exif_transpose(source).copy()
+        output = BytesIO()
+        if suffix == "jpg":
+            image.convert("RGB").save(output, format="JPEG", quality=95, optimize=True)
+        elif suffix == "webp":
+            if image.mode not in {"RGB", "RGBA"}:
+                image = image.convert("RGBA" if "transparency" in image.info else "RGB")
+            image.save(output, format="WEBP", quality=95, method=6)
+        else:
+            image.save(output, format="PNG", optimize=True)
+        sanitized = output.getvalue()
+        if not sanitized or len(sanitized) > 8 * 1024 * 1024:
+            raise ValueError("후기 사진을 개인정보 없이 저장할 수 없습니다. 다른 이미지를 선택하세요.")
+        return sanitized, int(image.width), int(image.height)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("후기 사진의 개인정보 메타데이터를 제거할 수 없습니다.") from exc
+
+
 def save_operator_product_asset(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate and store one operator-owned product image without AI processing."""
     product_name = re.sub(r"\s+", " ", str(payload.get("productName") or "")).strip()
@@ -12794,31 +13077,9 @@ def save_operator_product_asset(payload: dict[str, Any]) -> dict[str, Any]:
     source_url = str(payload.get("sourceUrl") or "").strip()[:1000]
     if source_kind != "operator_upload" and not re.match(r"^https?://", source_url, flags=re.I):
         raise ValueError("제조사·MFDS 원본은 확인 가능한 공식 출처 URL이 필요합니다.")
-    encoded = str(payload.get("dataBase64") or "").strip()
-    if "," in encoded and encoded.lower().startswith("data:image/"):
-        encoded = encoded.split(",", 1)[1]
-    try:
-        image_bytes = base64.b64decode(encoded, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError("제품 이미지 데이터가 올바르지 않습니다.") from exc
-    max_bytes = 10 * 1024 * 1024
-    if not image_bytes or len(image_bytes) > max_bytes:
-        raise ValueError("제품 이미지는 10MB 이하의 PNG·JPG·WEBP 파일만 사용할 수 있습니다.")
-    try:
-        from PIL import Image
-
-        with Image.open(BytesIO(image_bytes)) as image:
-            image_format = str(image.format or "").upper()
-            width, height = image.size
-            image.verify()
-    except Exception as exc:
-        raise ValueError("실제 이미지 파일인지 확인할 수 없습니다.") from exc
-    suffix_by_format = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
-    suffix = suffix_by_format.get(image_format)
-    if not suffix:
-        raise ValueError("PNG·JPG·WEBP 형식만 제품 원본으로 등록할 수 있습니다.")
-    if min(width, height) < 240 or max(width, height) > 12000:
-        raise ValueError("제품 원본은 한 변 240px 이상, 최대 12000px 이하여야 합니다.")
+    image_bytes, suffix, mime_type, width, height = validated_uploaded_image(
+        payload, label="제품", max_bytes=10 * 1024 * 1024, minimum_edge=240,
+    )
 
     asset_id = str(uuid.uuid4())
     file_name = f"verified-product-{asset_id}.{suffix}"
@@ -12837,7 +13098,7 @@ def save_operator_product_asset(payload: dict[str, Any]) -> dict[str, Any]:
         "sourceKind": source_kind,
         "referenceProvenance": source_kinds[source_kind],
         "originalFileName": Path(str(payload.get("fileName") or "product-image")).name[:180],
-        "mimeType": {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[suffix],
+        "mimeType": mime_type,
         "width": int(width),
         "height": int(height),
         "bytes": len(image_bytes),
@@ -12901,6 +13162,123 @@ def archive_operator_product_asset(asset_id: str) -> dict[str, Any]:
         record["approvalHistory"] = history[-20:]
         write_json(ASSETS_FILE, assets)
     return dict(record)
+
+
+def save_operator_review_asset(payload: dict[str, Any]) -> dict[str, Any]:
+    """Store one operator-owned review photo as an immutable, non-AI source."""
+    image_bytes, suffix, mime_type, width, height = validated_uploaded_image(
+        payload,
+        label="후기",
+        max_bytes=8 * 1024 * 1024,
+        minimum_edge=480,
+    )
+    image_bytes, width, height = privacy_sanitized_review_image(image_bytes, suffix)
+    asset_id = str(uuid.uuid4())
+    file_name = f"review-source-{asset_id}.{suffix}"
+    target = MEDIA_DIR / file_name
+    record = {
+        "id": asset_id,
+        "assetKind": "operator_review_source",
+        "status": "approved",
+        "approved": True,
+        "sourceAssetVerified": True,
+        "sourceAssetMode": "reference_asset",
+        "sourceAssetFile": f"/media/{file_name}",
+        "sourceAsset": f"/media/{file_name}",
+        "file": f"/media/{file_name}",
+        "sourceKind": "operator_upload",
+        "referenceProvenance": "operator_review_photo",
+        "publicationRights": {"status": "allowed", "basis": "operator_uploaded"},
+        "originalFileName": Path(str(payload.get("fileName") or "review-image")).name[:180],
+        "mimeType": mime_type,
+        "width": width,
+        "height": height,
+        "bytes": len(image_bytes),
+        "caption": re.sub(r"\s+", " ", str(payload.get("caption") or "")).strip()[:300],
+        "aiGenerated": False,
+        "metadataStripped": True,
+        "createdAt": now_iso(),
+        "approvalHistory": [{"status": "approved", "at": now_iso(), "reason": "operator_review_upload"}],
+    }
+    with DATA_LOCK:
+        target.write_bytes(image_bytes)
+        try:
+            assets = read_json(ASSETS_FILE, [])
+            assets = [item for item in assets if str(item.get("id") or "") != asset_id]
+            assets.insert(0, record)
+            write_json(ASSETS_FILE, assets[:800])
+        except Exception:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise
+    return record
+
+
+def resolve_operator_review_assets(values: Any, *, required: bool = False) -> list[dict[str, Any]]:
+    """Resolve an ordered client selection to approved local source records."""
+    raw_values = values if isinstance(values, list) else []
+    identifiers = unique([
+        str(item.get("id") or item.get("assetId") or "").strip()
+        if isinstance(item, dict) else str(item or "").strip()
+        for item in raw_values
+    ])[:5]
+    records = {
+        str(item.get("id") or ""): dict(item)
+        for item in read_json(ASSETS_FILE, [])
+        if isinstance(item, dict)
+        and str(item.get("assetKind") or "") == "operator_review_source"
+        and str(item.get("status") or "") == "approved"
+        and item.get("sourceAssetVerified") is True
+    }
+    resolved: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for identifier in identifiers:
+        item = records.get(identifier)
+        local_path = local_media_path(str((item or {}).get("sourceAssetFile") or ""))
+        if not item or not local_path or not local_path.is_file():
+            missing.append(identifier)
+            continue
+        resolved.append(item)
+    if missing or (required and not resolved):
+        raise ValueError("선택한 후기 원본 사진을 찾지 못했습니다. 사진을 다시 선택하세요.")
+    return resolved
+
+
+def apply_operator_review_assets_to_prompts(
+    prompts: list[dict[str, Any]],
+    review_assets: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Bind ordered operator photos to body slots without an AI redraw."""
+    result = [dict(item) for item in prompts if isinstance(item, dict)]
+    body_indices = [
+        index for index, item in enumerate(result)
+        if str(item.get("role") or item.get("assetRole") or "") != REPRESENTATIVE_IMAGE_ROLE
+    ]
+    for body_index, asset in zip(body_indices, review_assets):
+        item = result[body_index]
+        file_ref = str(asset.get("sourceAssetFile") or asset.get("file") or "")
+        item.update({
+            "sourceAssetMode": "reference_asset",
+            "sourceAsset": file_ref,
+            "sourceAssetFile": file_ref,
+            "sourceAssetVerified": True,
+            "sourceAssetRequired": True,
+            "productionMode": "direct_copy",
+            "referenceUsage": "direct",
+            "referenceMode": "operator_review_original",
+            "referenceProvenance": "operator_review_photo",
+            "operatorReviewAssetId": str(asset.get("id") or ""),
+            "operatorReviewOrder": body_indices.index(body_index) + 1,
+            "aiGenerated": False,
+            "prompt": (
+                f"운영자가 선택한 후기 원본 사진을 '{str(item.get('section') or '해당 문단')}' 문단에 "
+                "픽셀 변경 없이 그대로 배치한다. AI 재생성, 제품 재현, 글자 합성을 하지 않는다."
+            ),
+            "negativePrompt": "AI redraw, altered product, invented label, text overlay, crop that hides the main subject",
+        })
+    return result
 
 
 def verified_operator_product_asset_profile(product_name: str) -> dict[str, Any]:
@@ -14196,7 +14574,7 @@ def verified_registry_product_asset_references() -> set[str]:
     """
     trusted_exact = {
         "mfds", "manufacturer", "official", "operator_upload",
-        "operator_verified_product_asset",
+        "operator_verified_product_asset", "operator_review_photo",
     }
     rejected_statuses = {
         "failed", "error", "rejected", "rejected_after_pixel_audit",
@@ -14313,6 +14691,14 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                 and str(item.get("productionMode") or "") == REFERENCE_GUIDED_PRODUCTION_MODE
                 and verified_asset_match
             )
+            verified_operator_review = (
+                role != REPRESENTATIVE_IMAGE_ROLE
+                and str(item.get("sourceAssetMode") or "") == "reference_asset"
+                and item.get("sourceAssetVerified") is True
+                and str(item.get("productionMode") or "") == "direct_copy"
+                and str(item.get("referenceProvenance") or "") == "operator_review_photo"
+                and verified_asset_match
+            )
             if field == "imagePrompts" and role == REPRESENTATIVE_IMAGE_ROLE and verified_direct_asset:
                 # Migrate queued legacy cover prompts before execution. Body
                 # identity slots remain pixel-exact direct assets.
@@ -14324,7 +14710,7 @@ def sanitize_unverified_representative_references(draft: dict[str, Any]) -> dict
                 item["productIdentityMode"] = "verified_reference_scene"
                 item["scenePurpose"] = "verified_product_editorial_cover"
                 continue
-            if verified_direct_asset or verified_reference_scene:
+            if verified_direct_asset or verified_reference_scene or verified_operator_review:
                 continue
             unsafe_reference = bool(declared_assets - {""}) or str(item.get("referenceMode") or "") in {
                 "ai_product_recreation", "reference_only", "reference_asset",
@@ -15334,6 +15720,7 @@ def _image_contract_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "planOrder", "articleId", "pipelineId", "_pipelineId", "manifestRevisionId", "manifestSlotId",
         "sourceAssetMode", "sourceAssetRequired", "sourceAssetVerified",
         "sourceAsset", "sourceAssetFile", "productionMode", "semanticIntent", "referenceUsage",
+        "referenceMode", "referenceProvenance", "operatorReviewAssetId", "operatorReviewOrder",
         "productIdentityMode", "separateProductIdentitySlotId",
         "allowedReferenceText", "productReferenceAuditRequired",
     )
@@ -15532,7 +15919,7 @@ def _generation_reference_for_payload(
 
 
 def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist an approved product source as a body asset without AI editing.
+    """Persist an approved product or operator review source without AI editing.
 
     This is intentionally separate from image generation.  The model is good
     at editorial scenes, but not at preserving an exact package, label, cap
@@ -15564,17 +15951,31 @@ def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             return {
                 "status": "failed",
-                "message": "정확한 제품 사진을 만들려면 공식 또는 직접 업로드한 제품 원본 이미지가 필요합니다.",
+                "message": (
+                    "선택한 후기 원본 사진을 찾지 못했습니다. 사진을 다시 업로드하세요."
+                    if str(payload.get("referenceProvenance") or "") == "operator_review_photo"
+                    else "정확한 제품 사진을 만들려면 공식 또는 직접 업로드한 제품 원본 이미지가 필요합니다."
+                ),
             }
         asset_id = str(uuid.uuid4())
         safe_suffix = "jpg" if suffix in {"jpeg", "jpg"} else suffix if suffix in {"png", "webp"} else "png"
         file_name = f"{asset_id}.{safe_suffix}"
         (MEDIA_DIR / file_name).write_bytes(image_bytes)
+        operator_review_original = bool(
+            str(payload.get("sourceAssetMode") or "") == "reference_asset"
+            and str(payload.get("productionMode") or "") == "direct_copy"
+            and str(payload.get("referenceProvenance") or "") == "operator_review_photo"
+        )
+        perceptual_hash = ""
+        try:
+            perceptual_hash = compute_perceptual_hash(MEDIA_DIR / file_name)
+        except Exception:
+            pass
         return {
             "id": asset_id,
             "status": "generated",
-            "provider": "Verified product source",
-            "model": "direct-source-asset",
+            "provider": "Operator review source" if operator_review_original else "Verified product source",
+            "model": "direct-operator-review-asset" if operator_review_original else "direct-source-asset",
             "prompt": str(payload.get("prompt") or ""),
             "alt": str(payload.get("alt") or ""),
             "section": str(payload.get("section") or ""),
@@ -15591,7 +15992,7 @@ def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
             "intendedText": [],
             "referenceImageUrls": source_urls,
             "referenceImagePageUrls": payload.get("referenceImagePageUrls") or [],
-            "referenceMode": "direct_source_asset",
+            "referenceMode": "operator_review_original" if operator_review_original else "direct_source_asset",
             "referenceUsage": "direct",
             "referenceProvenance": str(payload.get("referenceProvenance") or ""),
             "referenceAnalysisStatus": "verified",
@@ -15603,13 +16004,19 @@ def direct_product_source_asset(payload: dict[str, Any]) -> dict[str, Any]:
             "containerType": str(payload.get("containerType") or ""),
             "scenePurpose": str(payload.get("scenePurpose") or ""),
             "sourceAssetRequired": True,
-            "sourceAssetMode": "direct_verified_product_asset",
+            "sourceAssetMode": str(payload.get("sourceAssetMode") or "direct_verified_product_asset"),
+            "sourceAsset": str(payload.get("sourceAsset") or source_file or ""),
+            "sourceAssetVerified": True,
             "productionMode": str(payload.get("productionMode") or "direct_copy"),
             "manifestSlotId": str(payload.get("manifestSlotId") or payload.get("slotId") or ""),
             "file": f"/media/{file_name}",
             "outputFormat": safe_suffix,
             "contentType": content_type,
             "aiGenerated": False,
+            "approved": operator_review_original,
+            "manualImageReviewRequired": False,
+            "actualAuditStatus": "operator_verified" if operator_review_original else "source_verified",
+            "perceptualHash": perceptual_hash,
             "aiDisclosureRequired": False,
             "aiDisclosureApplied": False,
             "createdAt": now_iso(),
@@ -17147,7 +17554,8 @@ def _generate_image_asset_impl(payload: dict[str, Any]) -> dict[str, Any]:
     payload = canonicalize_representative_product_source(payload)
     if (
         payload.get("sourceAssetRequired")
-        and str(payload.get("sourceAssetMode") or "") == "direct_verified_product_asset"
+        and str(payload.get("productionMode") or "") == "direct_copy"
+        and str(payload.get("sourceAssetMode") or "") in {"direct_verified_product_asset", "reference_asset"}
     ):
         direct_asset = direct_product_source_asset(payload)
         if direct_asset.get("status") != "generated":
@@ -17273,7 +17681,11 @@ def generate_image_asset(payload: dict[str, Any]) -> dict[str, Any]:
     idempotency_key = f"image:{article_id}:{manifest_id}:{slot_id}:{request_hash}"
     execution = JOB_STORE.begin_image_execution(
         article_id, manifest_id, slot_id,
-        operation="direct_copy" if payload.get("sourceAssetRequired") else "generate_and_validate",
+        operation=(
+            "direct_copy"
+            if payload.get("sourceAssetRequired") and str(payload.get("productionMode") or "") == "direct_copy"
+            else "generate_and_validate"
+        ),
         idempotency_key=idempotency_key, request_hash=request_hash,
     )
     if not execution.get("created"):
@@ -17519,6 +17931,7 @@ def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
                 "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
                 "manifestSlotId", "negativePrompt", "productType", "sourceAssetMode",
                 "sourceAssetRequired", "sourceAssetFile", "productionMode",
+                "referenceMode", "referenceProvenance", "operatorReviewAssetId", "operatorReviewOrder",
                 "productIdentityMode", "separateProductIdentitySlotId",
             ):
                 if result.get(key) in (None, "", [], {}) and prompt.get(key) not in (None, "", [], {}):
@@ -17550,6 +17963,7 @@ def generate_image_assets(payload: dict[str, Any]) -> dict[str, Any]:
             "requiredObjects", "forbiddenObjects", "productIds", "productProfiles",
             "manifestSlotId", "negativePrompt", "productType", "sourceAssetMode",
             "sourceAssetRequired", "sourceAssetFile", "productionMode",
+            "referenceMode", "referenceProvenance", "operatorReviewAssetId", "operatorReviewOrder",
             "productIdentityMode", "separateProductIdentitySlotId", "batchRepairPass",
         ):
             if recovery_result.get(key) in (None, "", [], {}) and recovery_payload.get(key) not in (None, "", [], {}):
@@ -18215,6 +18629,14 @@ def build_guarded_fallback_draft(
 
 def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
     keyword = str(payload.get("keyword", "")).strip() or "주제"
+    authoring_mode = str(payload.get("contentMode") or "keyword").strip().lower()
+    if authoring_mode not in {"keyword", "url", "review"}:
+        authoring_mode = "keyword"
+    review_notes = re.sub(r"\s+", " ", str(payload.get("reviewNotes") or "")).strip()[:4000]
+    review_assets = [
+        dict(item) for item in (payload.get("reviewAssets") or [])
+        if isinstance(item, dict)
+    ][:5]
     image_count = max(3, min(5, int(payload.get("imageCount") or 3)))
     requested_platforms = payload.get("requestedPlatforms") or payload.get("platforms") or ["naver"]
     length_spec = content_length_profile(payload.get("length") or "long", requested_platforms)
@@ -18306,7 +18728,15 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
     settings = config_data()
     content_profile = dict(settings.get("contentProfile") or {})
     requested_tone = str(payload.get("tone") or content_profile.get("tone") or "auto").strip()
+    if authoring_mode == "review" and requested_tone == "auto":
+        requested_tone = "경험형 후기"
     content_profile["tone"] = requested_tone
+    content_profile["authoringContext"] = {
+        "mode": authoring_mode,
+        "sourceUrl": str(payload.get("sourceUrl") or "").strip()[:1000],
+        "reviewNotes": review_notes,
+        "reviewPhotoCount": len(review_assets),
+    }
     writing_style = resolve_writing_style(keyword, title, intent, outline, requested_tone)
     content_profile["writingStyle"] = writing_style
     relevant_supplied = topic_relevant_keywords(
@@ -18440,6 +18870,8 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
         image_count,
         sources=sources,
     )
+    if authoring_mode == "review" and review_assets:
+        image_prompts = apply_operator_review_assets_to_prompts(image_prompts, review_assets)
     image_prompt_provider = "local-deterministic-editorial-v2"
     related_keywords = seo_related_keywords(keyword, content, relevant_supplied)
     meta_description = build_meta_description(keyword, title, content)
@@ -18507,6 +18939,13 @@ def generate_draft(payload: dict[str, Any]) -> dict[str, Any]:
         "platformVariantPolicy": "canonical_ir_renderer_only",
         "generationMode": "claim-spec-canonical-ir",
         "sourceMode": "evidence-catalog-claim-spec",
+        "authoringMode": authoring_mode,
+        "authoringInput": {
+            "sourceUrl": str(payload.get("sourceUrl") or "").strip()[:1000],
+            "reviewNotes": review_notes,
+            "reviewAssetIds": [str(item.get("id") or "") for item in review_assets if item.get("id")],
+        },
+        "operatorReviewAssets": review_assets,
         "faq": [],
         "tags": public_tags,
         "metaDescription": meta_description,
@@ -19707,6 +20146,12 @@ def refreshed_body_image_prompt_for_regeneration(
     Rebuild the plan from the draft's current sources and select the matching
     section/role before falling back to the historical prompt.
     """
+    if (
+        str(current.get("sourceAssetMode") or "") == "reference_asset"
+        and str(current.get("productionMode") or "") == "direct_copy"
+        and str(current.get("referenceProvenance") or "") == "operator_review_photo"
+    ):
+        return dict(current)
     content = str(draft.get("content") or "")
     keyword = str(draft.get("keyword") or "")
     title = str(draft.get("title") or "")
@@ -19967,6 +20412,12 @@ def regenerate_draft_images(payload: dict[str, Any]) -> dict[str, Any]:
             requested_count,
             sources=hydrated_sources,
         )
+        if str(draft.get("authoringMode") or "") == "review":
+            authoring_input = draft.get("authoringInput") if isinstance(draft.get("authoringInput"), dict) else {}
+            review_sources = resolve_operator_review_assets(
+                authoring_input.get("reviewAssetIds") or draft.get("operatorReviewAssets") or [],
+            )
+            prompts = apply_operator_review_assets_to_prompts(prompts, review_sources)
         provider = "local-deterministic-editorial-v2"
         current_bundle = JOB_STORE.article_bundle(draft_id)
         active_before = JOB_STORE.active_image_revision(draft_id)
@@ -20786,6 +21237,23 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     keyword = canonical_drug_generation_keyword(raw_keyword)
     if not keyword:
         raise ValueError("키워드를 입력하세요.")
+    authoring_mode = str(payload.get("contentMode") or "keyword").strip().lower()
+    if authoring_mode not in {"keyword", "url", "review"}:
+        authoring_mode = "keyword"
+    review_assets = resolve_operator_review_assets(
+        payload.get("reviewAssetIds") or payload.get("reviewAssets") or [],
+    )
+    operator_source: dict[str, Any] = {}
+    if authoring_mode == "url":
+        source_url = str(payload.get("sourceUrl") or "").strip()
+        if not source_url:
+            raise ValueError("URL 참고형 글에 사용할 공개 페이지 주소를 입력하세요.")
+        operator_source = dict(inspect_authoring_url(source_url).get("source") or {})
+        if not operator_source:
+            raise ValueError("URL 본문을 읽지 못했습니다. 공개된 글 주소인지 확인하세요.")
+        operator_source["keyword"] = keyword
+    if authoring_mode == "review" and not str(payload.get("reviewNotes") or "").strip():
+        raise ValueError("후기형 글에 사용할 실제 관찰 메모를 입력하세요.")
     image_count = max(3, min(5, int(payload.get("imageCount") or 3)))
     requested_platforms = [
         item for item in unique([str(value).strip().lower() for value in (payload.get("platforms") or ["naver", "tistory"])])
@@ -20804,7 +21272,17 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
     intent = infer_intent(keyword)
     notify("research", "관련 블로그·뉴스 수집 중")
     sources, live = research_sources(keyword)
+    if operator_source:
+        sources = [operator_source, *[
+            item for item in sources
+            if source_dedupe_key(item) != source_dedupe_key(operator_source)
+        ]]
     sources, tool_research = research_sources_with_tools(keyword, sources)
+    if operator_source:
+        sources = [operator_source, *[
+            item for item in sources
+            if source_dedupe_key(item) != source_dedupe_key(operator_source)
+        ]]
     notify("topic", "검색 의도에 맞는 주제 선정 중")
     topics, topic_provider = topic_options_with_ai(keyword, intent, suggestions, sources)
     analysis = {
@@ -20817,6 +21295,13 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         "topics": topics,
         "topicProvider": topic_provider,
         "toolResearch": tool_research,
+        "authoringMode": authoring_mode,
+        "operatorSource": {
+            "title": str(operator_source.get("title") or ""),
+            "url": str(operator_source.get("url") or ""),
+            "sourceUse": str(operator_source.get("sourceUse") or ""),
+        } if operator_source else {},
+        "reviewPhotoCount": len(review_assets),
     }
     checkpoint("research", {"analysis": analysis, "sources": sources, "live": live, "toolResearch": tool_research})
     selected_topic = select_topic_option(keyword, analysis["topics"], suggestions, sources)
@@ -20844,7 +21329,17 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         focused_sources.extend(query_sources)
         focused_live = focused_live or query_live
     sources = merge_focused_sources(keyword, selected_title, focused_outline, sources, focused_sources)
+    if operator_source:
+        sources = [operator_source, *[
+            item for item in sources
+            if source_dedupe_key(item) != source_dedupe_key(operator_source)
+        ]]
     sources, focused_tool_research = research_sources_with_tools(focused_query, sources)
+    if operator_source:
+        sources = [operator_source, *[
+            item for item in sources
+            if source_dedupe_key(item) != source_dedupe_key(operator_source)
+        ]]
     # Resolve reader-facing medicine brands before checking the requested
     # title/outline contract. Without this preflight, a bare brand such as
     # "타이레놀" reached drafting with news sources only and produced zero
@@ -20907,6 +21402,8 @@ def run_keyword_pipeline(payload: dict[str, Any], progress_callback: Callable[[d
         "sources": sources,
         "relatedKeywords": suggestions,
         "toolResearch": tool_research,
+        "contentMode": authoring_mode,
+        "reviewAssets": review_assets,
     })
     if pipeline_id:
         record_text_usage(
@@ -21246,6 +21743,8 @@ def _run_keyword_pipeline_job(identifier: str, request_payload: dict[str, Any]) 
             "imageCount": sum(1 for item in result.get("images") or [] if item.get("status") == "generated"),
             "resume": result.get("resume") or {},
             "usage": JOB_STORE.usage_summary(job_id=identifier),
+            "authoringMode": str(result["draft"].get("authoringMode") or "keyword"),
+            "operatorReviewPhotoCount": len(result["draft"].get("operatorReviewAssets") or []),
         }
         failed_platforms = {
             platform: detail
@@ -21392,14 +21891,35 @@ def start_keyword_pipeline_job(payload: dict[str, Any], job_id: str | None = Non
     keyword = str(payload.get("keyword") or "").strip()
     if not keyword:
         raise ValueError("키워드를 입력하세요.")
+    content_mode = str(payload.get("contentMode") or "keyword").strip().lower()
+    if content_mode not in {"keyword", "url", "review"}:
+        raise ValueError("지원하지 않는 글 작성 유형입니다.")
+    source_url = str(payload.get("sourceUrl") or "").strip()[:1000]
+    review_notes = re.sub(r"\s+", " ", str(payload.get("reviewNotes") or "")).strip()[:4000]
+    review_assets = resolve_operator_review_assets(
+        payload.get("reviewAssetIds") or payload.get("reviewAssets") or [],
+    )
+    review_asset_ids = [str(item.get("id") or "") for item in review_assets if item.get("id")]
+    if content_mode == "url" and not source_url:
+        raise ValueError("URL 참고형 글에 사용할 공개 페이지 주소를 입력하세요.")
+    if content_mode == "review" and not review_notes:
+        raise ValueError("후기형 글에 사용할 실제 관찰 메모를 입력하세요.")
     normalized_keyword = re.sub(r"\s+", "", keyword).lower()
+    request_identity = (normalized_keyword, content_mode, source_url.lower(), tuple(review_asset_ids))
     if not job_id:
         # A double click or a second refresh must not create another DeepSeek /
         # Replicate run for the same keyword while the first one is active.
         for active_job in JOB_STORE.list_jobs(statuses=["queued", "running"], limit=500):
             if active_job.get("kind") != "keyword_pipeline":
                 continue
-            if re.sub(r"\s+", "", str(active_job.get("keyword") or "")).lower() == normalized_keyword:
+            active_request = (active_job.get("metadata") or {}).get("request") or {}
+            active_identity = (
+                re.sub(r"\s+", "", str(active_job.get("keyword") or "")).lower(),
+                str(active_request.get("contentMode") or "keyword").lower(),
+                str(active_request.get("sourceUrl") or "").lower(),
+                tuple(str(item) for item in (active_request.get("reviewAssetIds") or [])),
+            )
+            if active_identity == request_identity:
                 return active_job
     request_payload = {
         "keyword": keyword,
@@ -21411,6 +21931,10 @@ def start_keyword_pipeline_job(payload: dict[str, Any], job_id: str | None = Non
         "tone": str(payload.get("tone") or "auto"),
         "scheduleAt": str(payload.get("scheduleAt") or ""),
         "outline": [str(item).strip() for item in (payload.get("outline") or []) if str(item).strip()][:12],
+        "contentMode": content_mode,
+        "sourceUrl": source_url,
+        "reviewNotes": review_notes,
+        "reviewAssetIds": review_asset_ids,
         "_resume": bool(payload.get("_resume")),
     }
     identifier = job_id or str(uuid.uuid4())
@@ -22392,6 +22916,15 @@ def request_tistory_platform_rewrite(
     generation_min_chars = min(target_max_chars, max(target_min_chars + 300, minimum_chars + 500))
     policy = resolve_deepseek_policy("platform_rewrite", profile, draft.get("keyword"), parent_title)
     model = str(policy["model"])
+    review_mode = str(draft.get("authoringMode") or "") == "review"
+    authoring_input = draft.get("authoringInput") if isinstance(draft.get("authoringInput"), dict) else {}
+    review_notes = re.sub(r"\s+", " ", str(authoring_input.get("reviewNotes") or "")).strip()[:4000]
+    experience_rule = (
+        f"운영자가 직접 제공한 후기 메모는 다음 내용뿐입니다: {review_notes}. "
+        "이 메모 안의 관찰만 1인칭으로 재서술하고 사용 기간·효과·부작용·구매 경험을 새로 만들지 않습니다."
+        if review_mode
+        else "직접 써 봤다·경험했다 같은 1인칭 체험담이나 운영자가 하지 않은 경험을 만들지 않습니다."
+    )
     prompt = f"""다음 공유 근거 묶음만 사용해 티스토리용 독립 원고를 새로 작성하세요.
 
 키워드: {draft.get('keyword') or ''}
@@ -22413,7 +22946,7 @@ def request_tistory_platform_rewrite(
 - 첫 H2 전에 제목 없는 도입 문단을 2개 이상 작성합니다.
 - 도입부, H2 소제목 표현, 문단 순서와 연결 방식을 티스토리 독자 흐름에 맞게 새로 구성합니다.
 - 네이버 본문은 입력으로 제공되지 않았습니다. 공유 근거를 바탕으로 문장을 처음부터 구성합니다.
-- 직접 써 봤다·경험했다 같은 1인칭 체험담이나 운영자가 하지 않은 경험을 만들지 않습니다.
+- {experience_rule}
 - 공백과 Markdown을 제외한 본문은 검증 최소 {minimum_chars}자보다 여유 있게 약 {generation_min_chars}~{target_max_chars}자로 작성합니다.
 - 단순 축약, 어미 교체, 문장 순서만 바꾸는 방식은 금지합니다.
 - 원문 대비 실제 문장 유사도가 {int(PLATFORM_BODY_SIMILARITY_LIMIT * 100)}% 미만이 되도록 재서술합니다.
@@ -22446,7 +22979,7 @@ def request_tistory_platform_rewrite(
         normalized_content = canonicalize_claim_aliases(content)
         normalized_content, removed_experience = remove_unverified_experience(
             normalized_content,
-            allow_experience=False,
+            allow_experience=review_mode,
         )
         visible_chars = markdown_visible_char_count(normalized_content)
         first_h2 = re.search(r"(?m)^##\s+", normalized_content)
@@ -23547,6 +24080,9 @@ def generate_platform_variant(draft: dict[str, Any], platform: str, regenerate: 
         "platformVariantPolicy": "canonical_claims_independent_projection",
         "generationMode": "canonical-claims-platform-rewrite",
         "sourceMode": "evidence-catalog-claim-spec",
+        "authoringMode": str(draft.get("authoringMode") or "keyword"),
+        "authoringInput": copy.deepcopy(draft.get("authoringInput") or {}),
+        "operatorReviewAssets": [dict(item) for item in (draft.get("operatorReviewAssets") or []) if isinstance(item, dict)],
         "canonicalDocumentId": canonical_document_id,
         "outline": tistory_editorial_outline(content, list(draft.get("outline") or [])),
         "faq": draft.get("faq") or [],
@@ -25812,6 +26348,20 @@ class AppHandler(BaseHTTPRequestHandler):
                     stored.insert(0, source)
                 write_json(SOURCES_FILE, stored[:500])
                 return json_response(self, result)
+            if parsed.path == "/api/content-input/inspect":
+                try:
+                    result = inspect_authoring_url(str(payload.get("url") or ""))
+                except ValueError as exc:
+                    return json_response(self, {"error": str(exc)}, 400)
+                except (HTTPError, OSError) as exc:
+                    return json_response(self, {"error": f"공개 페이지를 읽지 못했습니다: {type(exc).__name__}"}, 502)
+                return json_response(self, result)
+            if parsed.path == "/api/content-input/review-image":
+                try:
+                    asset = save_operator_review_asset(payload)
+                except ValueError as exc:
+                    return json_response(self, {"error": str(exc)}, 400)
+                return json_response(self, {"ok": True, "asset": asset})
             if parsed.path == "/api/preflight":
                 return json_response(self, generation_preflight(payload))
             if parsed.path == "/api/jobs/start":

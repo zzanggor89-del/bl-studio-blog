@@ -60,6 +60,32 @@ class OperationalContractTests(unittest.TestCase):
             {item["code"] for item in report["generationChecks"] if item["status"] == "block"},
         )
 
+    def test_preflight_validates_url_and_review_inputs_and_credits_direct_photos(self) -> None:
+        health = {
+            "aiConfigured": True, "aiProvider": "DeepSeek",
+            "imageConfigured": True, "imageProvider": "LaoZhang", "imageModel": "gpt-image-2",
+        }
+        config = {"account": {"blogId": "example"}, "image": {"visionAuditEnabled": True}}
+        sessions = {"naver": {"serverBrowserOnline": True, "loggedIn": True}}
+        missing_url = build_preflight_contract(
+            {"keyword": "제품", "contentMode": "url", "sourceUrl": "", "platforms": ["naver"]},
+            config, health, sessions,
+        )
+        self.assertFalse(missing_url["generationReady"])
+        self.assertIn("SOURCE_URL_READY", {item["code"] for item in missing_url["generationChecks"] if item["status"] == "block"})
+
+        review = build_preflight_contract(
+            {
+                "keyword": "제품 후기", "contentMode": "review", "reviewNotes": "직접 사용한 관찰 메모",
+                "reviewAssetIds": ["photo-1", "photo-2"], "generateImages": True,
+                "imageCount": 3, "platforms": ["naver"],
+            },
+            config, health, sessions,
+        )
+        self.assertTrue(review["generationReady"])
+        self.assertEqual(review["estimate"]["expectedPaidCalls"]["operatorDirectCopy"], 2)
+        self.assertEqual(review["estimate"]["expectedPaidCalls"]["imageGeneration"], 2)
+
     def test_failure_and_checkpoint_contracts_are_actionable(self) -> None:
         failure = classify_failure("대표 이미지 1장과 본문 이미지 3장을 모두 준비해야 합니다.", "images")
         self.assertEqual(failure["code"], "IMAGE_PACKAGE_INCOMPLETE")
@@ -193,6 +219,86 @@ class ProductAssetVaultTests(unittest.TestCase):
                 second_file = app.local_media_path(second["file"])
                 self.assertIsNotNone(second_file)
                 self.assertTrue(second_file.exists(), "archive must remain recoverable and keep the original file")
+
+
+class AuthoringInputTests(unittest.TestCase):
+    def test_operator_review_photo_is_bound_as_pixel_exact_direct_copy(self) -> None:
+        import app
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media = root / "media"
+            media.mkdir()
+            buffer = BytesIO()
+            Image.new("RGB", (720, 540), "steelblue").save(buffer, format="PNG")
+            with (
+                patch.object(app, "MEDIA_DIR", media),
+                patch.object(app, "ASSETS_FILE", root / "assets.json"),
+            ):
+                source = app.save_operator_review_asset({
+                    "fileName": "my-review.png",
+                    "dataBase64": base64.b64encode(buffer.getvalue()).decode("ascii"),
+                })
+                self.assertTrue(source["metadataStripped"])
+                resolved = app.resolve_operator_review_assets([source["id"]], required=True)
+                prompts = app.apply_operator_review_assets_to_prompts([
+                    {"role": "representative", "slotId": "hero", "prompt": "대표 커버"},
+                    {"role": "detail", "slotId": "body-1", "sectionId": "sec-1", "section": "사용 모습", "prompt": "본문 1"},
+                    {"role": "action", "slotId": "body-2", "sectionId": "sec-2", "section": "사용 순서", "prompt": "본문 2"},
+                    {"role": "decision", "slotId": "body-3", "sectionId": "sec-3", "section": "확인할 점", "prompt": "본문 3"},
+                ], resolved)
+                identity = app.build_product_identity_set("후기", "직접 사용 후기", [])
+                planning = app.build_image_manifest_revision(
+                    article_id="review-article", document_revision_id="doc-1",
+                    identity_set=identity, prompts=prompts, assets=[], required_body_count=3,
+                )
+                slot = planning["slots"][1]
+                self.assertEqual(slot["sourceAssetMode"], "reference_asset")
+                self.assertEqual(slot["productionMode"], "direct_copy")
+                generation = app.image_manifest_generation_prompts(planning)[1]
+                self.assertEqual(generation["referenceMode"], "operator_review_original")
+                self.assertTrue(generation["sourceAssetRequired"])
+
+                copied = app.direct_product_source_asset(generation)
+                self.assertEqual(copied["status"], "generated")
+                self.assertFalse(copied["aiGenerated"])
+                self.assertEqual(copied["referenceProvenance"], "operator_review_photo")
+                copied_path = app.local_media_path(copied["file"])
+                source_path = app.local_media_path(source["file"])
+                self.assertEqual(copied_path.read_bytes(), source_path.read_bytes())
+
+                completed = app.build_image_manifest_revision(
+                    article_id="review-article", document_revision_id="doc-1",
+                    identity_set=identity, prompts=prompts, assets=[copied], required_body_count=3,
+                    previous_manifest=planning,
+                )
+                completed_slot = completed["slots"][1]
+                self.assertEqual(completed_slot["executionState"], "validated")
+                self.assertEqual(completed_slot["validation"]["visual"], "passed")
+
+    def test_url_input_remains_context_only_unless_domain_is_official(self) -> None:
+        import app
+
+        page = """<html><head><meta property="og:title" content="테스트 제품 사용 안내"></head>
+        <body><article><h1>테스트 제품 사용 안내</h1><p>운영자가 제공한 공개 페이지의 충분한 본문입니다. 제품 특징과 선택 상황을 설명하지만 이 문장을 의학적 효능 근거로 사용해서는 안 됩니다.</p></article></body></html>"""
+        with patch.object(app, "fetch_public_authoring_page", return_value=(page, "https://example.com/review")):
+            inspected = app.inspect_authoring_url("https://example.com/review")
+        self.assertEqual(inspected["sourceUse"], "context_only")
+        self.assertTrue(inspected["source"]["operatorSuppliedContext"])
+        self.assertFalse(inspected["source"]["usableAsEvidence"])
+
+    def test_url_input_rejects_private_networks(self) -> None:
+        import app
+
+        with self.assertRaisesRegex(ValueError, "내부 네트워크"):
+            app.validate_public_authoring_url("http://127.0.0.1/private")
+
+    def test_url_input_rejects_embedded_access_tokens(self) -> None:
+        import app
+
+        with self.assertRaisesRegex(ValueError, "인증 토큰"):
+            app.validate_public_authoring_url("https://example.com/article?access_token=secret")
 
 
 class PublishPackageAuditTests(unittest.TestCase):

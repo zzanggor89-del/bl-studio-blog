@@ -391,6 +391,17 @@ def build_image_manifest_revision(
             source_mode = "reference_asset"
             source_asset = verified_hero_source
             production_mode = "reference_guided_scene"
+        elif (
+            not hero
+            and _clean(raw.get("sourceAssetMode")) == "reference_asset"
+            and raw.get("sourceAssetVerified") is True
+            and _clean(raw.get("sourceAsset"))
+            and _clean(raw.get("productionMode")) == "direct_copy"
+            and _clean(raw.get("referenceProvenance")) == "operator_review_photo"
+        ):
+            source_mode = "reference_asset"
+            source_asset = _clean(raw.get("sourceAsset"))
+            production_mode = "direct_copy"
         elif not hero and semantic_intent == "product_identity" and verified_assets:
             source_mode = "direct_verified_product_asset"
             source_asset = verified_assets[0].get("asset")
@@ -450,6 +461,14 @@ def build_image_manifest_revision(
             completed_status = candidate_status in COMPLETED_ASSET_STATUSES or recorded_human_approval
             candidate_source_mode = _clean(candidate.get("sourceAssetMode")).lower()
             candidate_production_mode = _clean(candidate.get("productionMode")).lower()
+            operator_review_original = bool(
+                source_mode == "reference_asset"
+                and production_mode == "direct_copy"
+                and candidate_source_mode == "reference_asset"
+                and candidate_production_mode == "direct_copy"
+                and _clean(candidate.get("referenceProvenance")) == "operator_review_photo"
+                and candidate.get("sourceAssetVerified") is True
+            )
             source_policy_mismatch = bool(
                 (
                     source_mode == "direct_verified_product_asset"
@@ -474,6 +493,7 @@ def build_image_manifest_revision(
             reference_audit_status = _clean(candidate.get("productReferenceAuditStatus")).lower()
             reference_audit_failed = bool(
                 source_mode == "reference_asset"
+                and not operator_review_original
                 and reference_audit_status == "inspected"
                 and (
                     _score(candidate.get("productReferenceMatchScore")) < 0.72
@@ -497,7 +517,7 @@ def build_image_manifest_revision(
             audit_exempt = (
                 source_mode == "direct_verified_product_asset"
                 and production_mode == "direct_copy"
-            )
+            ) or operator_review_original
             audit_required = completed_status and not human_approved and not audit_exempt
             human_hold = not hard_reject and bool(
                 candidate.get("manualImageReviewRequired")
@@ -505,6 +525,7 @@ def build_image_manifest_revision(
                 or (audit_required and audit_status != "inspected")
                 or (
                     source_mode == "reference_asset"
+                    and not operator_review_original
                     and reference_audit_status != "inspected"
                 )
             )
@@ -530,7 +551,7 @@ def build_image_manifest_revision(
                 validation["issues"].append("image_requires_human_visual_review")
                 if audit_required and audit_status != "inspected":
                     validation["issues"].append("image_actual_audit_missing")
-                if source_mode == "reference_asset" and reference_audit_status != "inspected":
+                if source_mode == "reference_asset" and not operator_review_original and reference_audit_status != "inspected":
                     validation["issues"].append("product_reference_audit_missing")
             if validation["placement"] == "failed":
                 validation["issues"].append("section_binding_mismatch")
@@ -734,20 +755,26 @@ def image_manifest_generation_prompts(manifest: dict[str, Any]) -> list[dict[str
         legacy = dict(slot.get("legacyPrompt") or {})
         mode = _clean(slot.get("sourceAssetMode"))
         source_asset = slot.get("sourceAsset")
+        production_mode = _clean(slot.get("productionMode"))
+        direct_copy = production_mode == "direct_copy"
         urls = source_asset if isinstance(source_asset, list) else [source_asset] if isinstance(source_asset, str) and source_asset.startswith(("http://", "https://")) else []
         legacy.update({
             "articleId": manifest.get("articleId"),
             "manifestRevisionId": manifest.get("manifestRevisionId"),
             "manifestSlotId": slot.get("slotId"),
             "sourceAssetMode": mode,
-            "sourceAssetRequired": mode == "direct_verified_product_asset",
+            "sourceAssetRequired": mode == "direct_verified_product_asset" or direct_copy,
             "sourceAsset": source_asset,
             "sourceAssetVerified": mode in {"direct_verified_product_asset", "reference_asset"},
             "sourceAssetFile": source_asset if isinstance(source_asset, str) and not source_asset.startswith(("http://", "https://")) else "",
             "referenceImageUrls": urls if mode in {"direct_verified_product_asset", "reference_asset"} else [],
-            "referenceUsage": "direct" if mode == "direct_verified_product_asset" else "reference" if mode == "reference_asset" else "none",
-            "referenceMode": "verified_reference_scene" if mode == "reference_asset" else legacy.get("referenceMode"),
-            "productionMode": slot.get("productionMode"),
+            "referenceUsage": "direct" if mode == "direct_verified_product_asset" or direct_copy else "reference" if mode == "reference_asset" else "none",
+            "referenceMode": (
+                legacy.get("referenceMode")
+                if direct_copy
+                else "verified_reference_scene" if mode == "reference_asset" else legacy.get("referenceMode")
+            ),
+            "productionMode": production_mode,
             "negativePrompt": slot.get("negativePrompt"),
             "productType": slot.get("productType"),
             "productIdentityMode": slot.get("productIdentityMode") or legacy.get("productIdentityMode"),

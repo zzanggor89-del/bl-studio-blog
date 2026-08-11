@@ -1664,22 +1664,39 @@ def image_fit_score(asset: dict[str, Any], placement: dict[str, Any], section: d
             or asset.get("localPath")
         )
     )
+    operator_review_original = (
+        asset.get("sourceAssetMode") == "reference_asset"
+        and asset.get("sourceAssetVerified") is True
+        and str(asset.get("referenceUsage") or "") == "direct"
+        and str(asset.get("productionMode") or "") == "direct_copy"
+        and str(asset.get("referenceProvenance") or "") == "operator_review_photo"
+        and asset.get("approved") is True
+        and bool(asset.get("sourceAsset") or asset.get("sourceAssetFile") or asset.get("localPath"))
+    )
     # A byte-for-byte official/MFDS/operator asset is identity-verified by its
     # provenance contract, not by asking a vision model to describe it again.
     # Generated/context assets still require the normal visual inspection.
-    inspected = asset.get("actualAuditStatus") == "inspected" or verified_direct_product_asset
+    inspected = asset.get("actualAuditStatus") == "inspected" or verified_direct_product_asset or operator_review_original
     topic_fit_available = inspected and (
-        asset.get("topicFitScore") not in (None, "") or verified_direct_product_asset
+        asset.get("topicFitScore") not in (None, "") or verified_direct_product_asset or operator_review_original
     )
     try:
         topic_fit = (
             max(0.0, min(1.0, float(asset.get("topicFitScore"))))
             if asset.get("topicFitScore") not in (None, "")
-            else (0.9 if verified_direct_product_asset else max(semantic, actual))
+            else (0.9 if verified_direct_product_asset or operator_review_original else max(semantic, actual))
         )
     except (TypeError, ValueError):
         topic_fit = 0.0
     score = 0.25 * claim_score + 0.20 * semantic + 0.10 * subject + 0.10 * purpose + 0.10 * actual + 0.05 * layout + 0.20 * topic_fit - duplicate_penalty
+    if (
+        operator_review_original
+        and str(asset.get("sectionId") or "") == str(placement.get("targetSectionId") or "")
+    ):
+        # The operator explicitly selected and ordered this owned source photo
+        # for the bound section. Preserve that human decision without paying
+        # a vision model to second-guess or redraw the original pixels.
+        score = max(score, 0.95)
     hard_conflicts: list[str] = []
     manual_holds: list[str] = []
     if asset.get("staleDateTokens"):

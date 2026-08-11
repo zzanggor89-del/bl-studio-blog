@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 
 CHECKPOINT_ORDER = (
@@ -42,6 +43,11 @@ def build_preflight_contract(
 ) -> dict[str, Any]:
     """Build a read-only readiness report without contacting paid providers."""
     keyword = str(request.get("keyword") or "").strip()
+    content_mode = str(request.get("contentMode") or "keyword").strip().lower()
+    source_url = str(request.get("sourceUrl") or "").strip()
+    review_notes = str(request.get("reviewNotes") or "").strip()
+    review_values = request.get("reviewAssetIds") or request.get("reviewAssets") or []
+    review_photo_count = min(5, len(review_values) if isinstance(review_values, list) else 0)
     generate_images = request.get("generateImages", True) is not False
     image_count = max(3, min(5, int(request.get("imageCount") or 3)))
     platforms = [
@@ -61,6 +67,52 @@ def build_preflight_contract(
             action="키워드를 입력하세요.",
         )
     )
+    generation.append(
+        _check(
+            "AUTHORING_MODE_READY",
+            "작성 유형",
+            "pass" if content_mode in {"keyword", "url", "review"} else "block",
+            {"keyword": "키워드 정보형", "url": "URL 참고형", "review": "사용 후기형"}.get(content_mode, "지원하지 않는 작성 유형"),
+            action="키워드·URL·사용 후기 중 하나를 선택하세요.",
+        )
+    )
+    if content_mode == "url":
+        parsed_source = urlparse(source_url)
+        source_ready = bool(
+            parsed_source.scheme in {"http", "https"}
+            and parsed_source.hostname
+            and not parsed_source.username
+            and not parsed_source.password
+        )
+        generation.append(
+            _check(
+                "SOURCE_URL_READY",
+                "참고 URL",
+                "pass" if source_ready else "block",
+                source_url if source_ready else "공개된 전체 URL이 필요합니다.",
+                action="URL 분석에서 공개 본문을 확인하세요.",
+            )
+        )
+    if content_mode == "review":
+        generation.append(
+            _check(
+                "REVIEW_NOTES_READY",
+                "실제 후기 메모",
+                "pass" if review_notes else "block",
+                f"운영자 관찰 메모 {len(review_notes)}자" if review_notes else "사용자가 직접 관찰한 메모가 비어 있습니다.",
+                action="효과를 꾸미지 말고 실제 사용 상황과 느낀 점을 적어 주세요.",
+            )
+        )
+        generation.append(
+            _check(
+                "REVIEW_PHOTOS_READY",
+                "후기 원본 사진",
+                "pass" if review_photo_count else "warn",
+                f"선택 순서대로 본문 사진 {review_photo_count}장을 직접 사용합니다." if review_photo_count else "선택한 원본 사진이 없어 본문 이미지는 기존 생성 경로를 사용합니다.",
+                action="원본 사진이 있다면 업로드하고 순서를 확인하세요.",
+                required=False,
+            )
+        )
     generation.append(
         _check(
             "AI_PROVIDER_READY",
@@ -148,7 +200,8 @@ def build_preflight_contract(
         }
 
     image_settings = config.get("image") if isinstance(config.get("image"), dict) else {}
-    image_slots = (image_count + 1) if generate_images else 0
+    direct_review_slots = min(image_count, review_photo_count) if generate_images and content_mode == "review" else 0
+    image_slots = (image_count + 1 - direct_review_slots) if generate_images else 0
     vision_calls = image_slots if generate_images and image_settings.get("visionAuditEnabled", True) else 0
     image_min = float(image_settings.get("estimatedImageCostMinUsd") or 0.006)
     image_max = float(image_settings.get("estimatedImageCostMaxUsd") or 0.020)
@@ -165,6 +218,7 @@ def build_preflight_contract(
             "articleDraft": 1,
             "tistoryRewrite": 1 if "tistory" in platforms else 0,
             "imageGeneration": image_slots,
+            "operatorDirectCopy": direct_review_slots,
             "visionAudit": vision_calls,
         },
     }

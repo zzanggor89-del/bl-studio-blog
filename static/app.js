@@ -23,6 +23,9 @@ const state = {
   generatorOutline: [],
   generatorOutlineTitle: '',
   generatorAnalysis: null,
+  generatorMode: 'keyword',
+  generatorUrlInspection: null,
+  reviewAssets: [],
   communityTargets: [],
   communityFilter: 'all',
   communityPlatform: 'naver',
@@ -608,6 +611,92 @@ function renderAnalysis(search, analysis) {
   setAuthoringStep(2);
 }
 
+function setGeneratorMode(mode) {
+  const next = ['keyword', 'url', 'review'].includes(mode) ? mode : 'keyword';
+  state.generatorMode = next;
+  $$('[data-generator-mode]').forEach((button) => {
+    const active = button.dataset.generatorMode === next;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  $('#generator-url-panel')?.classList.toggle('hidden', next !== 'url');
+  $('#generator-review-panel')?.classList.toggle('hidden', next !== 'review');
+  const labels = {keyword:'핵심 키워드', url:'URL 글의 핵심 키워드', review:'후기 제품·주제'};
+  const placeholders = {
+    keyword:'예: 여름철 피부 관리, 화담숲 예약',
+    url:'URL을 분석하면 제목에서 키워드를 제안합니다',
+    review:'예: 제로이드 선크림 사용 후기',
+  };
+  $('#gen-keyword-label').textContent = labels[next];
+  $('#gen-keyword').placeholder = placeholders[next];
+  if (next === 'review' && $('#gen-tone').value === 'auto') $('#gen-tone').value = '경험형 후기';
+  if (next !== 'review' && $('#gen-tone').value === '경험형 후기') $('#gen-tone').value = 'auto';
+}
+
+async function inspectGeneratorUrl() {
+  const url = $('#gen-source-url').value.trim();
+  if (!url) return toast('분석할 공개 URL을 입력하세요.', true);
+  const button = $('#inspect-source-url');
+  button.disabled = true;
+  button.textContent = '본문 확인 중…';
+  try {
+    const result = await api('/api/content-input/inspect', {url});
+    state.generatorUrlInspection = result;
+    $('#gen-source-url').value = result.url || url;
+    if (!$('#gen-keyword').value.trim()) $('#gen-keyword').value = result.suggestedKeyword || '';
+    if (!$('#gen-title').value.trim()) $('#gen-title').value = result.suggestedTitle || '';
+    const root = $('#source-inspection-result');
+    root.classList.remove('empty-panel');
+    root.innerHTML = `<strong>${escapeHtml(result.title || result.domain || '공개 페이지')}</strong><small>${escapeHtml(result.domain || '')} · 본문 ${number(result.fullLength || 0)}자 · ${escapeHtml(result.notice || '')}</small><span>${escapeHtml(result.excerpt || '')}</span>`;
+    toast('URL 본문을 확인했습니다. 키워드를 분석해 제목과 목차를 검토하세요.');
+  } catch (error) {
+    state.generatorUrlInspection = null;
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = '무료 URL 분석';
+  }
+}
+
+function renderReviewPhotos() {
+  const root = $('#review-photo-list');
+  if (!root) return;
+  root.innerHTML = state.reviewAssets.map((asset, index) => `
+    <article class="review-photo-row" data-review-photo="${escapeAttr(asset.id)}">
+      <img src="${escapeAttr(asset.file || asset.sourceAssetFile || '')}" alt="${escapeAttr(asset.originalFileName || `후기 사진 ${index + 1}`)}">
+      <div class="review-photo-meta"><strong>${index + 1}. ${escapeHtml(asset.originalFileName || '후기 원본')}</strong><small>${number(asset.width || 0)}×${number(asset.height || 0)} · AI 재생성 없음</small><div class="review-photo-actions"><button type="button" data-review-action="up" ${index === 0 ? 'disabled' : ''} aria-label="앞으로">←</button><button type="button" data-review-action="down" ${index === state.reviewAssets.length - 1 ? 'disabled' : ''} aria-label="뒤로">→</button><button type="button" data-review-action="remove" aria-label="선택 해제">×</button></div></div>
+    </article>`).join('');
+  $$('[data-review-photo]', root).forEach((row) => {
+    $$('[data-review-action]', row).forEach((button) => button.addEventListener('click', () => {
+      const index = state.reviewAssets.findIndex((item) => item.id === row.dataset.reviewPhoto);
+      if (index < 0) return;
+      if (button.dataset.reviewAction === 'remove') state.reviewAssets.splice(index, 1);
+      if (button.dataset.reviewAction === 'up' && index > 0) [state.reviewAssets[index - 1], state.reviewAssets[index]] = [state.reviewAssets[index], state.reviewAssets[index - 1]];
+      if (button.dataset.reviewAction === 'down' && index < state.reviewAssets.length - 1) [state.reviewAssets[index + 1], state.reviewAssets[index]] = [state.reviewAssets[index], state.reviewAssets[index + 1]];
+      renderReviewPhotos();
+    }));
+  });
+}
+
+async function uploadReviewPhotos(event) {
+  const input = event.currentTarget;
+  const available = Math.max(0, 5 - state.reviewAssets.length);
+  const files = [...(input.files || [])].slice(0, available);
+  input.value = '';
+  if (!files.length) return toast(available ? '선택한 사진이 없습니다.' : '후기 사진은 최대 5장까지 선택할 수 있습니다.', true);
+  try {
+    for (const file of files) {
+      const dataBase64 = await fileAsDataUrl(file);
+      const result = await api('/api/content-input/review-image', {
+        fileName:file.name, mimeType:file.type, dataBase64,
+      });
+      state.reviewAssets.push(result.asset);
+      renderReviewPhotos();
+    }
+    toast(`후기 원본 사진 ${files.length}장을 등록했습니다.`);
+  } catch (error) { toast(error.message, true); }
+}
+
 function renderCommunityPlatform() {
   const isTistory = state.communityPlatform === 'tistory';
   $$('.community-platform-tabs [data-community-platform]').forEach((button) => {
@@ -754,6 +843,10 @@ function generatorRequestPayload() {
     imageCount: Number($('#gen-image-count').value || 3),
     platforms,
     outline: state.generatorOutline.map((item) => item.trim()).filter(Boolean),
+    contentMode: state.generatorMode,
+    sourceUrl: state.generatorMode === 'url' ? ($('#gen-source-url')?.value.trim() || '') : '',
+    reviewNotes: state.generatorMode === 'review' ? ($('#gen-review-notes')?.value.trim() || '') : '',
+    reviewAssetIds: state.generatorMode === 'review' ? state.reviewAssets.map((item) => item.id).filter(Boolean) : [],
   };
 }
 
@@ -780,6 +873,11 @@ async function startGenerator() {
   let requestPayload = generatorRequestPayload();
   const keyword = requestPayload.keyword;
   if (!keyword) return toast('키워드를 입력하세요.', true);
+  if (requestPayload.contentMode === 'url') {
+    if (!requestPayload.sourceUrl) return toast('참고할 공개 URL을 입력하세요.', true);
+    if (!state.generatorUrlInspection || state.generatorUrlInspection.url !== requestPayload.sourceUrl) return toast('무료 URL 분석으로 공개 본문을 먼저 확인하세요.', true);
+  }
+  if (requestPayload.contentMode === 'review' && !requestPayload.reviewNotes) return toast('직접 사용한 상황과 관찰 메모를 입력하세요.', true);
   if (!requestPayload.platforms.length) return toast('발행 준비할 플랫폼을 하나 이상 선택하세요.', true);
   const button = $('#start-generator');
   button.disabled = true;
@@ -811,6 +909,16 @@ async function startGenerator() {
 function resetGeneratorComposer() {
   $('#gen-keyword').value = '';
   $('#gen-title').value = '';
+  if ($('#gen-source-url')) $('#gen-source-url').value = '';
+  if ($('#gen-review-notes')) $('#gen-review-notes').value = '';
+  state.generatorUrlInspection = null;
+  state.reviewAssets = [];
+  const sourceResult = $('#source-inspection-result');
+  if (sourceResult) {
+    sourceResult.classList.add('empty-panel');
+    sourceResult.textContent = 'URL 본문은 문맥 자료와 공식 근거 후보를 구분해 기존 Evidence Catalog로 전달합니다.';
+  }
+  renderReviewPhotos();
   state.generatorAnalysis = null;
   $('#generator-preflight')?.classList.add('hidden');
   state.generatorOutline = [];
@@ -2166,7 +2274,7 @@ function fileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('제품 이미지 파일을 읽지 못했습니다.'));
+    reader.onerror = () => reject(new Error(`${file.name || '이미지'} 파일을 읽지 못했습니다.`));
     reader.readAsDataURL(file);
   });
 }
@@ -2353,6 +2461,10 @@ function bindEvents() {
   $$('.nav-item[data-page]').forEach((item) => item.addEventListener('click', () => setPage(item.dataset.page)));
   $$('[data-go]').forEach((button) => button.addEventListener('click', () => setPage(button.dataset.go)));
   $('#refresh-page').addEventListener('click', () => refreshPage());
+  $$('[data-generator-mode]').forEach((button) => button.addEventListener('click', () => setGeneratorMode(button.dataset.generatorMode)));
+  $('#inspect-source-url')?.addEventListener('click', inspectGeneratorUrl);
+  $('#gen-source-url')?.addEventListener('input', () => { state.generatorUrlInspection = null; });
+  $('#gen-review-images')?.addEventListener('change', uploadReviewPhotos);
   $('#analyze-keyword').addEventListener('click', analyzeKeyword);
   $('#gen-keyword').addEventListener('keydown', (event) => { if (event.key === 'Enter') analyzeKeyword(); });
   $('#gen-title').addEventListener('change', () => refreshOutlineForTitle().catch((error) => toast(error.message, true)));
