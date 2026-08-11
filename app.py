@@ -123,7 +123,7 @@ RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
 STATIC = RESOURCE_ROOT / "static"
 DATA = ROOT / "data"
 APP_NAME = "BL Studio"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 PUBLISH_PACKAGE_RENDERER_VERSION = 5
 SERVICE_AUTH_PASSWORD = os.environ.get("BLOGFLOW_ACCESS_PASSWORD", "").strip()
 SERVICE_AUTH_SESSION_SECRET = os.environ.get("BLOGFLOW_SESSION_SECRET", "").strip()
@@ -12572,6 +12572,176 @@ def _product_reference_key(value: str) -> str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "", text).lower()
 
 
+def operator_product_asset_records(*, include_archived: bool = False) -> list[dict[str, Any]]:
+    """Return the operator-owned product source library, newest first."""
+    rows = [
+        dict(item) for item in read_json(ASSETS_FILE, [])
+        if isinstance(item, dict) and str(item.get("assetKind") or "") == "verified_product_source"
+    ]
+    if not include_archived:
+        rows = [item for item in rows if str(item.get("status") or "approved") != "archived"]
+    rows.sort(key=lambda item: str(item.get("createdAt") or ""), reverse=True)
+    return rows
+
+
+def save_operator_product_asset(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and store one operator-owned product image without AI processing."""
+    product_name = re.sub(r"\s+", " ", str(payload.get("productName") or "")).strip()
+    if len(_product_reference_key(product_name)) < 4:
+        raise ValueError("제품명을 정확히 입력하세요.")
+    source_kind = str(payload.get("sourceKind") or "operator_upload").strip().lower()
+    source_kinds = {
+        "operator_upload": "operator_verified_product_asset",
+        "manufacturer_official": "manufacturer_verified_product_asset",
+        "mfds_official": "mfds_verified_product_asset",
+    }
+    if source_kind not in source_kinds:
+        raise ValueError("제품 원본의 출처 유형을 확인하세요.")
+    source_url = str(payload.get("sourceUrl") or "").strip()[:1000]
+    if source_kind != "operator_upload" and not re.match(r"^https?://", source_url, flags=re.I):
+        raise ValueError("제조사·MFDS 원본은 확인 가능한 공식 출처 URL이 필요합니다.")
+    encoded = str(payload.get("dataBase64") or "").strip()
+    if "," in encoded and encoded.lower().startswith("data:image/"):
+        encoded = encoded.split(",", 1)[1]
+    try:
+        image_bytes = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("제품 이미지 데이터가 올바르지 않습니다.") from exc
+    max_bytes = 10 * 1024 * 1024
+    if not image_bytes or len(image_bytes) > max_bytes:
+        raise ValueError("제품 이미지는 10MB 이하의 PNG·JPG·WEBP 파일만 사용할 수 있습니다.")
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(image_bytes)) as image:
+            image_format = str(image.format or "").upper()
+            width, height = image.size
+            image.verify()
+    except Exception as exc:
+        raise ValueError("실제 이미지 파일인지 확인할 수 없습니다.") from exc
+    suffix_by_format = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+    suffix = suffix_by_format.get(image_format)
+    if not suffix:
+        raise ValueError("PNG·JPG·WEBP 형식만 제품 원본으로 등록할 수 있습니다.")
+    if min(width, height) < 240 or max(width, height) > 12000:
+        raise ValueError("제품 원본은 한 변 240px 이상, 최대 12000px 이하여야 합니다.")
+
+    asset_id = str(uuid.uuid4())
+    file_name = f"verified-product-{asset_id}.{suffix}"
+    target = MEDIA_DIR / file_name
+    record = {
+        "id": asset_id,
+        "assetKind": "verified_product_source",
+        "productName": product_name,
+        "productKey": _product_reference_key(product_name),
+        "status": "approved",
+        "approved": True,
+        "sourceAssetVerified": True,
+        "sourceAssetMode": "reference_asset",
+        "sourceAssetFile": f"/media/{file_name}",
+        "file": f"/media/{file_name}",
+        "sourceKind": source_kind,
+        "referenceProvenance": source_kinds[source_kind],
+        "originalFileName": Path(str(payload.get("fileName") or "product-image")).name[:180],
+        "mimeType": {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[suffix],
+        "width": int(width),
+        "height": int(height),
+        "bytes": len(image_bytes),
+        "sourceUrl": source_url,
+        "notes": str(payload.get("notes") or "").strip()[:500],
+        "aiGenerated": False,
+        "createdAt": now_iso(),
+        "approvalHistory": [{"status": "approved", "at": now_iso(), "reason": "verified_upload"}],
+    }
+    with DATA_LOCK:
+        target.write_bytes(image_bytes)
+        try:
+            assets = read_json(ASSETS_FILE, [])
+            replaced_ids = []
+            for item in assets:
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("assetKind") or "") == "verified_product_source"
+                    and str(item.get("status") or "approved") != "archived"
+                    and str(item.get("productKey") or _product_reference_key(item.get("productName") or "")) == record["productKey"]
+                ):
+                    item["status"] = "archived"
+                    item["approved"] = False
+                    item["archivedAt"] = record["createdAt"]
+                    item["replacedBy"] = asset_id
+                    history = item.get("approvalHistory") if isinstance(item.get("approvalHistory"), list) else []
+                    history.append({"status": "archived", "at": record["createdAt"], "reason": "replaced_by_new_upload"})
+                    item["approvalHistory"] = history[-20:]
+                    replaced_ids.append(str(item.get("id") or ""))
+            record["replaces"] = [identifier for identifier in replaced_ids if identifier]
+            assets = [item for item in assets if str(item.get("id") or "") != asset_id]
+            assets.insert(0, record)
+            write_json(ASSETS_FILE, assets[:500])
+        except Exception:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise
+    return record
+
+
+def archive_operator_product_asset(asset_id: str) -> dict[str, Any]:
+    """Archive a source reference without deleting its recoverable original file."""
+    identifier = str(asset_id or "").strip()
+    if not identifier:
+        raise ValueError("보관할 제품 원본을 선택하세요.")
+    with DATA_LOCK:
+        assets = read_json(ASSETS_FILE, [])
+        record = next(
+            (item for item in assets if isinstance(item, dict) and str(item.get("id") or "") == identifier),
+            None,
+        )
+        if not record or str(record.get("assetKind") or "") != "verified_product_source":
+            raise ValueError("제품 원본을 찾지 못했습니다.")
+        record["status"] = "archived"
+        record["approved"] = False
+        record["archivedAt"] = now_iso()
+        history = record.get("approvalHistory") if isinstance(record.get("approvalHistory"), list) else []
+        history.append({"status": "archived", "at": record["archivedAt"], "reason": "operator_archived"})
+        record["approvalHistory"] = history[-20:]
+        write_json(ASSETS_FILE, assets)
+    return dict(record)
+
+
+def verified_operator_product_asset_profile(product_name: str) -> dict[str, Any]:
+    """Resolve a unique operator asset by exact product identity."""
+    requested_key = _product_reference_key(product_name)
+    if len(requested_key) < 4:
+        return {}
+    rows = [
+        item for item in operator_product_asset_records()
+        if item.get("sourceAssetVerified") is True
+        and local_media_path(str(item.get("sourceAssetFile") or item.get("file") or ""))
+    ]
+    exact = [item for item in rows if str(item.get("productKey") or _product_reference_key(item.get("productName") or "")) == requested_key]
+    candidates = exact
+    if not candidates:
+        candidates = [
+            item for item in rows
+            if requested_key in str(item.get("productKey") or "")
+            or str(item.get("productKey") or "") in requested_key
+        ]
+    if len(candidates) != 1:
+        return {}
+    item = candidates[0]
+    file_ref = str(item.get("sourceAssetFile") or item.get("file") or "")
+    return {
+        "productName": str(item.get("productName") or product_name),
+        "sourceAssetFile": file_ref,
+        "referenceImageUrls": [],
+        "referenceImagePageUrls": [],
+        "referenceMode": "direct_source_asset",
+        "referenceProvenance": str(item.get("referenceProvenance") or "operator_verified_product_asset"),
+        "assetId": str(item.get("id") or ""),
+    }
+
+
 def verified_product_source_profile(
     sources: list[dict[str, Any]] | None,
     product_name: str,
@@ -12591,6 +12761,9 @@ def verified_product_source_profile(
         key = _product_reference_key(candidate)
         if len(key) < 4:
             continue
+        operator_asset = verified_operator_product_asset_profile(candidate)
+        if operator_asset:
+            return operator_asset
         for source in sources or []:
             if not isinstance(source, dict):
                 continue
@@ -13833,7 +14006,7 @@ def verified_registry_product_asset_references() -> set[str]:
     }
     rejected_statuses = {
         "failed", "error", "rejected", "rejected_after_pixel_audit",
-        "rejected_unverified_source_asset", "cancelled", "canceled",
+        "rejected_unverified_source_asset", "cancelled", "canceled", "archived",
     }
     verified: set[str] = set()
     for record in read_json(ASSETS_FILE, []):
@@ -24952,6 +25125,10 @@ class AppHandler(BaseHTTPRequestHandler):
             return json_response(self, read_json(SOURCES_FILE, []))
         if parsed.path == "/api/assets":
             return json_response(self, read_json(ASSETS_FILE, []))
+        if parsed.path == "/api/product-assets":
+            query = parse_qs(parsed.query)
+            include_archived = str((query.get("includeArchived") or [""])[0]).lower() in {"1", "true", "yes"}
+            return json_response(self, {"assets": operator_product_asset_records(include_archived=include_archived)})
         if parsed.path == "/api/publish/log":
             return json_response(self, read_json(PUBLISH_LOG_FILE, []))
         if parsed.path == "/api/engagement":
@@ -25682,6 +25859,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 assets.insert(0, asset)
                 write_json(ASSETS_FILE, assets[:300])
                 return json_response(self, {"ok": True, "asset": asset, "stats": stats()})
+            if parsed.path == "/api/product-assets/upload":
+                try:
+                    asset = save_operator_product_asset(payload)
+                except ValueError as exc:
+                    return json_response(self, {"error": str(exc)}, 400)
+                return json_response(self, {"ok": True, "asset": asset, "assets": operator_product_asset_records()})
+            if parsed.path == "/api/product-assets/archive":
+                try:
+                    asset = archive_operator_product_asset(str(payload.get("id") or ""))
+                except ValueError as exc:
+                    return json_response(self, {"error": str(exc)}, 400)
+                return json_response(self, {"ok": True, "asset": asset, "assets": operator_product_asset_records()})
             if parsed.path == "/api/images/generate":
                 return json_response(self, generate_image_asset(payload))
             if parsed.path == "/api/images/generate-all":

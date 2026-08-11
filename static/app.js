@@ -2094,8 +2094,65 @@ function previewHtml(markdown, images = []) {
   return output.join('');
 }
 
+function renderProductAssets(assets = []) {
+  const root = $('#product-asset-list');
+  if (!root) return;
+  if (!assets.length) {
+    root.innerHTML = '<div class="empty-state compact">등록된 제품 원본이 없습니다. 실제 제품 사진을 등록하면 같은 제품 글에서 우선 참조합니다.</div>';
+    return;
+  }
+  root.innerHTML = assets.map((asset) => {
+    const src = asset.file || asset.sourceAssetFile || '';
+    const sourceLabel = {operator_upload:'운영자 보유', manufacturer_official:'제조사 공식', mfds_official:'MFDS 공식'}[asset.sourceKind] || '검증 원본';
+    return `<article class="product-asset-row"><img src="${escapeAttr(src)}" alt="${escapeAttr(asset.productName || '제품 원본')}"><div><strong>${escapeHtml(asset.productName || '제품명 없음')}</strong><small>${number(asset.width || 0)}×${number(asset.height || 0)} · ${escapeHtml(sourceLabel)}</small>${asset.sourceUrl ? `<a href="${escapeAttr(asset.sourceUrl)}" target="_blank" rel="noopener">원본 출처 확인</a>` : '<small>출처 URL 미입력 · 운영자 보유 원본</small>'}</div><button class="btn btn-quiet" type="button" data-archive-product-asset="${escapeAttr(asset.id)}">보관</button></article>`;
+  }).join('');
+  $$('[data-archive-product-asset]', root).forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('이 제품 원본을 새 글에서 사용하지 않도록 보관할까요? 파일은 복구를 위해 삭제하지 않습니다.')) return;
+    button.disabled = true;
+    try {
+      const result = await api('/api/product-assets/archive', {id:button.dataset.archiveProductAsset});
+      renderProductAssets(result.assets || []);
+      toast('제품 원본을 보관 처리했습니다. 기존 글과 파일은 유지됩니다.');
+    } catch (error) { toast(error.message, true); button.disabled = false; }
+  }));
+}
+
+function fileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('제품 이미지 파일을 읽지 못했습니다.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadProductAsset() {
+  const productName = $('#product-asset-name')?.value.trim() || '';
+  const sourceKind = $('#product-asset-kind')?.value || 'operator_upload';
+  const sourceUrl = $('#product-asset-source')?.value.trim() || '';
+  const file = $('#product-asset-file')?.files?.[0];
+  if (!productName) return toast('실제 포장과 일치하는 정확한 제품명을 입력하세요.', true);
+  if (!file) return toast('제품 사진 파일을 선택하세요.', true);
+  if (file.size > 10 * 1024 * 1024) return toast('제품 이미지는 10MB 이하여야 합니다.', true);
+  const button = $('#upload-product-asset');
+  button.disabled = true;
+  button.textContent = '원본 확인 중…';
+  try {
+    const dataBase64 = await fileAsDataUrl(file);
+    const result = await api('/api/product-assets/upload', {
+      productName, sourceKind, sourceUrl, fileName:file.name, mimeType:file.type, dataBase64,
+    });
+    renderProductAssets(result.assets || []);
+    $('#product-asset-name').value = '';
+    $('#product-asset-source').value = '';
+    $('#product-asset-file').value = '';
+    toast('검증 제품 원본을 등록했습니다. 같은 제품 글의 대표 이미지 참조에 사용됩니다.');
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; button.textContent = '검증 원본 등록'; }
+}
+
 async function refreshSettings() {
-  const [config, health, sessionData] = await Promise.all([api('/api/config'), api('/api/health'), api('/api/platform-session')]);
+  const [config, health, sessionData, productAssets] = await Promise.all([api('/api/config'), api('/api/health'), api('/api/platform-session'), api('/api/product-assets')]);
   state.config = config;
   state.health = health;
   $('#naver-blog-id').value = config.account?.blogId || '';
@@ -2140,6 +2197,7 @@ async function refreshSettings() {
   if ($('#require-ymyl-review')) $('#require-ymyl-review').checked = editorial.requireHumanReviewForYMYL !== false;
   if ($('#require-quality-gate')) $('#require-quality-gate').checked = editorial.publishOnlyAfterQualityGate !== false;
   if ($('#search-console-url')) $('#search-console-url').value = config.seo?.searchConsoleSiteUrl || config.seo?.searchConsoleUrl || '';
+  renderProductAssets(productAssets.assets || []);
 }
 
 async function openPlatformSession(platform) {
@@ -2305,6 +2363,7 @@ function bindEvents() {
   }));
   $('#save-platforms').addEventListener('click', savePlatforms);
   $('#save-models').addEventListener('click', saveModels);
+  $('#upload-product-asset')?.addEventListener('click', uploadProductAsset);
   $('#save-editorial')?.addEventListener('click', saveEditorialSettings);
   $('#save-seo-settings')?.addEventListener('click', saveEditorialSettings);
   $('#inspect-search-console')?.addEventListener('click', inspectSearchConsole);

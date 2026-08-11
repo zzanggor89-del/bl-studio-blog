@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import base64
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -146,6 +148,51 @@ class CheckpointResumeTests(unittest.TestCase):
             restart_pipeline.assert_not_called()
             self.assertTrue(result["resume"]["used"])
             self.assertEqual(result["platforms"]["naver"]["status"], "queued")
+
+
+class ProductAssetVaultTests(unittest.TestCase):
+    def test_operator_asset_is_verified_by_exact_product_and_archived_recoverably(self) -> None:
+        import app
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media = root / "media"
+            media.mkdir()
+            buffer = BytesIO()
+            Image.new("RGB", (320, 280), "white").save(buffer, format="PNG")
+            payload = {
+                "productName": "제로이드 이지워시 마일드 선크림",
+                "fileName": "zeroid.png",
+                "dataBase64": base64.b64encode(buffer.getvalue()).decode("ascii"),
+                "sourceUrl": "https://official.example/zeroid",
+            }
+            with (
+                patch.object(app, "MEDIA_DIR", media),
+                patch.object(app, "ASSETS_FILE", root / "assets.json"),
+            ):
+                asset = app.save_operator_product_asset(payload)
+                self.assertTrue(asset["sourceAssetVerified"])
+                self.assertEqual(asset["referenceProvenance"], "operator_verified_product_asset")
+                profile = app.verified_product_source_profile([], payload["productName"])
+                self.assertEqual(profile["sourceAssetFile"], asset["file"])
+                local_file = app.local_media_path(asset["file"])
+                self.assertIsNotNone(local_file)
+                self.assertTrue(local_file.exists())
+
+                second = app.save_operator_product_asset({**payload, "fileName": "zeroid-new.png"})
+                active = app.operator_product_asset_records()
+                self.assertEqual([item["id"] for item in active], [second["id"]])
+                archived_old = next(item for item in app.operator_product_asset_records(include_archived=True) if item["id"] == asset["id"])
+                self.assertEqual(archived_old["replacedBy"], second["id"])
+                self.assertTrue(local_file.exists(), "replacement must preserve the previous original")
+
+                archived = app.archive_operator_product_asset(second["id"])
+                self.assertEqual(archived["status"], "archived")
+                self.assertEqual(app.verified_product_source_profile([], payload["productName"])["productName"], "")
+                second_file = app.local_media_path(second["file"])
+                self.assertIsNotNone(second_file)
+                self.assertTrue(second_file.exists(), "archive must remain recoverable and keep the original file")
 
 
 if __name__ == "__main__":
