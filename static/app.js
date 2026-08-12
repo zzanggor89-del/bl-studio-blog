@@ -2355,19 +2355,27 @@ async function refreshSettings() {
 
 async function openPlatformSession(platform) {
   const kind = platform === 'tistory' ? 'tistory' : 'naver';
-  const config = state.config || await api('/api/config');
-  if (kind === 'naver' && !String(config.account?.blogId || '').trim()) {
-    setPage('settings');
-    return toast('네이버 블로그 ID를 먼저 저장하세요.', true);
-  }
-  if (kind === 'tistory' && !String(config.tistory?.blogUrl || config.tistory?.blogName || '').trim()) {
-    setPage('settings');
-    return toast('티스토리 주소를 먼저 저장하세요.', true);
-  }
+  const nativeEditorAvailable = Boolean(window.pywebview?.api?.open_platform_editor);
+  // Reserve the tab synchronously while this function still belongs to the
+  // user's click. Opening it after config/transfer API awaits makes Chromium
+  // treat the noVNC window as an unsolicited popup and silently block it.
+  const reservedEditorWindow = nativeEditorAvailable ? null : window.open('about:blank', '_blank');
+  renderReservedEditorStatus(reservedEditorWindow, kind, 'loading', '서버 편집 브라우저와 저장된 로그인 세션을 확인하고 있습니다.');
   try {
+    if (!nativeEditorAvailable && !reservedEditorWindow) {
+      throw new Error('새 창이 차단되었습니다. 이 사이트의 팝업을 허용한 뒤 다시 눌러 주세요.');
+    }
+    const config = state.config || await api('/api/config');
+    if (kind === 'naver' && !String(config.account?.blogId || '').trim()) {
+      setPage('settings');
+      throw new Error('네이버 블로그 ID를 먼저 저장하세요.');
+    }
+    if (kind === 'tistory' && !String(config.tistory?.blogUrl || config.tistory?.blogName || '').trim()) {
+      setPage('settings');
+      throw new Error('티스토리 주소를 먼저 저장하세요.');
+    }
     await api('/api/editor-transfer', {mode:'session', platform:kind});
-    const nativeApi = window.pywebview?.api;
-    if (nativeApi?.open_platform_editor) {
+    if (nativeEditorAvailable) {
       if (kind === 'naver') {
         const blogId = naverBlogSlug(config.account?.blogId || config.account?.blogUrl);
         await launchPlatformEditor('naver', `https://blog.naver.com/PostWriteForm.naver?blogId=${encodeURIComponent(blogId)}`);
@@ -2377,14 +2385,15 @@ async function openPlatformSession(platform) {
         await launchPlatformEditor('tistory', `https://${host}/manage/newpost`);
       }
     } else {
-      const remoteWindow = window.open('about:blank', '_blank');
       const result = await api('/api/server-browser/open', {platform:kind, mode:'session'});
       const browserUrl = result.browserUrl || '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify';
-      if (remoteWindow) remoteWindow.location.replace(browserUrl);
-      else window.open(browserUrl, '_blank');
+      reservedEditorWindow.location.replace(browserUrl);
     }
     toast(`${kind === 'naver' ? '네이버' : '티스토리'} 세션 확인용 에디터를 열었습니다. 로그인 후 이 프로필에 저장됩니다.`);
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    renderReservedEditorStatus(reservedEditorWindow, kind, 'failed', error.message);
+    toast(error.message, true);
+  }
 }
 
 async function savePlatforms() {

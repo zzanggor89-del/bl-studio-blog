@@ -91,6 +91,15 @@ class LocalApplicationTests(unittest.TestCase):
         self.assertIn("} finally {", open_editor)
         self.assertIn("triggerButton.disabled = false", open_editor)
 
+    def test_settings_session_reserves_server_editor_window_before_api_awaits(self) -> None:
+        source = (app.STATIC / "app.js").read_text(encoding="utf-8")
+        session = source[source.index("async function openPlatformSession("):source.index("async function savePlatforms(")]
+        self.assertLess(session.index("window.open('about:blank'"), session.index("await api('/api/config')"))
+        self.assertLess(session.index("window.open('about:blank'"), session.index("await api('/api/editor-transfer'"))
+        self.assertIn("reservedEditorWindow.location.replace(browserUrl)", session)
+        self.assertIn("새 창이 차단되었습니다", session)
+        self.assertIn("renderReservedEditorStatus(reservedEditorWindow, kind, 'failed'", session)
+
     def test_category_mapping_does_not_treat_cosmetic_cream_as_medicine(self) -> None:
         self.assertNotIn("의약품", app.matched_categories("제로이드 선크림"))
         self.assertNotIn("의약품", app.matched_categories("핸드크림 사용법"))
