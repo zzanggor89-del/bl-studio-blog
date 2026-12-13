@@ -13,12 +13,14 @@ PostDot의 작업 흐름을 참고해 새로 구성한 로그인 없는 로컬 �
 ```
 
 신규 VPS의 서버 작업 큐와 생성 기능을 사용할 때는 `start-remote.bat`을 실행합니다.
-이 실행기는 SSH (configured port) 포트로 로컬 전용 터널을 연 뒤 데스크톱 UI를 서버에 연결합니다.
-공개 관리 화면은 `https://blogflow.example.invalid`에서 비밀번호 로그인 후
+이 실행기는 설정된 SSH 포트로 로컬 전용 터널을 연 뒤 데스크톱 UI를 서버에 연결합니다.
+공개 관리 화면은 배포 시 지정한 HTTPS 주소에서 비밀번호 로그인 후
 사용할 수 있습니다. 화면·API·미디어는 모두 서명된 12시간 세션으로 보호됩니다.
 네이버·티스토리 글쓰기 화면과 초안 입력은 VPS의 전용 브라우저에서 실행됩니다.
 관리 화면의 `서버 에디터 열기`를 누르면 인증된 원격 편집 화면이 열리며, 최초 한
 번 플랫폼에 로그인하면 VPS의 플랫폼별 브라우저 프로필에 세션이 유지됩니다.
+
+원격 실행 전에 로컬 환경변수 `BLOGFLOW_SSH_HOST`, `BLOGFLOW_SSH_USER`, `BLOGFLOW_SSH_IDENTITY_FILE`(개인키의 절대 경로)을 설정하고, 기본 SSH 포트 22가 아닌 경우 `BLOGFLOW_SSH_PORT`도 설정합니다. 실제 접속 정보와 개인키는 Git에 저장하지 않습니다. Nginx 설정은 `scripts/blogflow.nginx.conf`를 저장소 외부의 배포용 설정으로 복사해 예시 도메인과 인증서 경로를 변경합니다.
 
 ```powershell
 .\start-remote.ps1

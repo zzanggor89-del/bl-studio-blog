@@ -22,6 +22,13 @@ data/local-secrets.json
 **/*.key
 **/*.p12
 **/*.pfx
+**/*.ppk
+**/.ssh/
+**/.htpasswd
+**/id_rsa
+**/id_ed25519
+**/id_ecdsa
+**/id_dsa
 !configure-local-secrets.ps1
 !scripts/local-secrets.ps1
 
@@ -34,6 +41,10 @@ data/*
 *.sqlite
 *.sqlite3
 *.session
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite-wal
+*.sqlite-shm
 **/Cookies*
 **/Trust Tokens*
 
@@ -45,6 +56,8 @@ tmp/
 *.log
 *.out
 *.err
+blogflow-*.tar.gz*
+*.local.conf
 
 # Bundled/runtime/build artifacts
 _runtime/

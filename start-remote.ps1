@@ -4,11 +4,25 @@ Set-Location $PSScriptRoot
 . (Join-Path $PSScriptRoot 'scripts\local-secrets.ps1')
 Import-BlogFlowLocalSecrets | Out-Null
 
-$remoteHost = '192.0.2.1'
-$remoteUser = 'example-user'
+# Deployment-specific settings must remain outside version control.
+$remoteHost = $env:BLOGFLOW_SSH_HOST
+$remoteUser = $env:BLOGFLOW_SSH_USER
+$identityFile = $env:BLOGFLOW_SSH_IDENTITY_FILE
+if ([string]::IsNullOrWhiteSpace($remoteHost) -or [string]::IsNullOrWhiteSpace($remoteUser) -or [string]::IsNullOrWhiteSpace($identityFile)) {
+    throw 'Set BLOGFLOW_SSH_HOST, BLOGFLOW_SSH_USER and BLOGFLOW_SSH_IDENTITY_FILE before starting remote mode.'
+}
+if ($remoteHost.StartsWith('-') -or $remoteUser.StartsWith('-')) {
+    throw 'Invalid SSH host or user.'
+}
 $remotePort = 22
+if ($env:BLOGFLOW_SSH_PORT) {
+    $parsedPort = 0
+    if (-not [int]::TryParse($env:BLOGFLOW_SSH_PORT, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+        throw 'BLOGFLOW_SSH_PORT must be between 1 and 65535.'
+    }
+    $remotePort = $parsedPort
+}
 $localPort = 8877
-$identityFile = Join-Path $HOME '.ssh\id_example'
 $serverUrl = "http://127.0.0.1:$localPort/"
 
 if (-not (Test-Path -LiteralPath $identityFile)) {
