@@ -686,10 +686,10 @@ class NaverAdapterTests(unittest.TestCase):
 
         adapter = NaverPlatformAdapter(
             Path("."),
-            lambda: {"account": {"blogId": "fredby", "loginId": "jungminfred"}},
+            lambda: {"account": {"blogId": "example_public_blog", "loginId": "example_login_id"}},
         )
-        self.assertIn("blogId=fredby", adapter.editor_url())
-        self.assertNotIn("jungminfred", adapter.editor_url())
+        self.assertIn("blogId=example_public_blog", adapter.editor_url())
+        self.assertNotIn("example_login_id", adapter.editor_url())
 
 
 class BuddyScriptContractTests(unittest.TestCase):
