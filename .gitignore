@@ -10,6 +10,11 @@ env/
 ENV/
 
 # Local secrets and credentials
+.env
+.env.*
+**/.env
+**/.env.*
+*.env
 data/local-secrets.json
 **/*secret*
 **/*credential*
